@@ -35,17 +35,23 @@
  *   `ask_person` here hands over the *desktop* (RD-05's Open desktop card and its fixed
  *   sentences), not RD-01's page screencast.
  */
+import { realpathSync } from "node:fs";
 import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import type { DesktopBoxId, ErrorInfo } from "@bokybot/protocol";
-import { DESKTOP_HELP_DONE, DESKTOP_HELP_TIMEOUT } from "@bokybot/protocol";
+import {
+  DESKTOP_HELP_DONE,
+  DESKTOP_HELP_TIMEOUT,
+  sandboxDesktopBoxId,
+} from "@bokybot/protocol";
 import type { z } from "zod";
 import { RefStore } from "../a11y/index.ts";
 import {
   type DesktopHandoffResult,
   waitForDesktopHandoff,
 } from "../desktop-box/handoff.ts";
+import { confinementFor, type PathContext } from "../files/paths.ts";
 import type { Node } from "../node.ts";
 import type { ToolContext, ToolOutput } from "../registry.ts";
 import { type AskPersonResult, askPerson } from "./ask-person.ts";
@@ -122,6 +128,12 @@ export interface BrowserToolOptions {
   desktop?: DesktopBrowser;
   refStore?: RefStore;
   redact?: (text: string) => string;
+  /** Platform for sandbox scratch confinement resolution. */
+  platform?: NodeJS.Platform;
+  /** Protected node credential paths for sandbox scratch confinement checks. */
+  protectedPaths?: readonly string[];
+  /** Strict descendants of protected paths carved out for workspaces. */
+  allowedSubpaths?: readonly string[];
 }
 
 /** RD-04: a desktop-box failure the bot can act on, already in fixed words. */
@@ -154,6 +166,11 @@ export interface DesktopBrowser {
   open(options: {
     timeoutMs: number;
     signal: AbortSignal;
+    sandbox?: {
+      boxId: DesktopBoxId;
+      workDir: string;
+      publicOrigin?: string | undefined;
+    };
   }): Promise<BrowserContext>;
   /** RD-06: the box a hand-off from the bot's tab hands over, and its idle hold. */
   handoff: DesktopBoxHandoff;
@@ -212,6 +229,8 @@ export interface BrowserContext {
    * `close` after it is a no-op.
    */
   cancel?(): Promise<void>;
+  /** Desktop box id when connected to a desktop box browser (avoids cross-bot races). */
+  boxId?: DesktopBoxId | undefined;
 }
 
 /** How long a cancel waits for the box's tab to close before it disconnects anyway. */
@@ -487,6 +506,9 @@ export function registerBrowserTool(
   options: BrowserToolOptions = {},
 ): void {
   const home = options.home ?? homedir();
+  const platform = options.platform ?? process.platform;
+  const protectedPaths = options.protectedPaths ?? [];
+  const allowedSubpaths = options.allowedSubpaths ?? [];
   const profilesDir =
     options.profilesDir ?? join(home, ".bokybot", "browser-profiles");
   const launch = options.launch ?? defaultLaunch;
@@ -495,6 +517,10 @@ export function registerBrowserTool(
   const refStore = options.refStore ?? new RefStore();
   node.registerTool(browserTool, (args, ctx) =>
     runBrowser(args, ctx, {
+      home,
+      platform,
+      protectedPaths,
+      allowedSubpaths,
       profilesDir,
       launch,
       actionTimeoutMs,
@@ -507,6 +533,10 @@ export function registerBrowserTool(
 }
 
 interface RunDeps {
+  home: string;
+  platform: NodeJS.Platform;
+  protectedPaths: readonly string[];
+  allowedSubpaths: readonly string[];
   profilesDir: string;
   launch: BrowserLauncher;
   actionTimeoutMs: number;
@@ -646,7 +676,9 @@ async function runBrowser(
     }
   }
 
-  if (args.desktop === true) return runInDesktop(args, ctx, deps, url);
+  if (args.desktop === true || ctx.sandbox !== undefined) {
+    return runInDesktop(args, ctx, deps, url);
+  }
 
   const profileDir = resolve(deps.profilesDir, bot, profile);
   // Backstop: the bot id and the profile name cannot carry separators (a bot id is
@@ -736,13 +768,79 @@ async function runBrowser(
  * the box (the chat's Open desktop card) and works the page in the bot's own tab, so the
  * result is the desktop tool's fixed sentence and never anything the person typed.
  */
-function runInDesktop(
+async function resolveSandboxBoxTarget(
+  sandbox: NonNullable<ToolContext["sandbox"]>,
+  deps: RunDeps,
+): Promise<
+  | {
+      ok: true;
+      target: {
+        boxId: DesktopBoxId;
+        workDir: string;
+        publicOrigin?: string | undefined;
+      };
+    }
+  | { ok: false; result: ToolOutput }
+> {
+  const protectedReal = deps.protectedPaths.map((entry) => {
+    try {
+      return realpathSync(entry);
+    } catch {
+      return entry;
+    }
+  });
+  const pathCtx: PathContext = {
+    home: deps.home,
+    platform: deps.platform,
+    pid: process.pid,
+    protectedPaths: deps.protectedPaths,
+    allowedSubpaths: deps.allowedSubpaths,
+  };
+  const confined = await confinementFor(
+    { ...sandbox, roots: [] },
+    pathCtx,
+    protectedReal,
+  );
+  if ("code" in confined) {
+    return {
+      ok: false,
+      result: { status: "error", output: "", error: confined },
+    };
+  }
+  const boxId = await sandboxDesktopBoxId(sandbox.bot, sandbox.user);
+  return {
+    ok: true,
+    target: {
+      boxId,
+      workDir: confined.roots[0].path,
+      ...(sandbox.publicOrigin !== undefined
+        ? { publicOrigin: sandbox.publicOrigin }
+        : {}),
+    },
+  };
+}
+
+async function runInDesktop(
   args: z.output<typeof browserTool.params>,
   ctx: ToolContext,
   deps: RunDeps,
   url: string | undefined,
 ): Promise<ToolOutput> {
-  if (args.action === "ask_person") return askPersonInBox(args, ctx, deps);
+  let sandboxTarget:
+    | {
+        boxId: DesktopBoxId;
+        workDir: string;
+        publicOrigin?: string | undefined;
+      }
+    | undefined;
+  if (ctx.sandbox !== undefined) {
+    const resolved = await resolveSandboxBoxTarget(ctx.sandbox, deps);
+    if (!resolved.ok) return resolved.result;
+    sandboxTarget = resolved.target;
+  }
+  if (args.action === "ask_person") {
+    return askPersonInBox(args, ctx, deps, sandboxTarget);
+  }
   const desktop = deps.desktop;
   if (desktop === undefined) {
     return fail({
@@ -750,7 +848,10 @@ function runInDesktop(
       message: "browser: this device can't run a desktop box",
     });
   }
-  return withProfileLock(DESKTOP_LOCK, async () => {
+  const lockKey = sandboxTarget
+    ? `${DESKTOP_LOCK}:${sandboxTarget.boxId}`
+    : DESKTOP_LOCK;
+  return withProfileLock(lockKey, async () => {
     if (ctx.signal.aborted) {
       return { status: "cancelled", output: "" } satisfies ToolOutput;
     }
@@ -759,6 +860,7 @@ function runInDesktop(
       context = await desktop.open({
         timeoutMs: args.timeoutMs ?? DEFAULT_BROWSER_TIMEOUT_MS,
         signal: ctx.signal,
+        ...(sandboxTarget !== undefined ? { sandbox: sandboxTarget } : {}),
       });
     } catch (e) {
       if (ctx.signal.aborted) {
@@ -793,7 +895,9 @@ function runInDesktop(
     }
     ctx.signal.addEventListener("abort", onAbort, { once: true });
     try {
-      const scopeKey = `browser-box:${desktop.handoff.boxId() ?? "default"}`;
+      const boxId =
+        sandboxTarget?.boxId ?? context.boxId ?? desktop.handoff.boxId();
+      const scopeKey = `browser-box:${boxId ?? "default"}`;
       return await drive(args, ctx, context, url, deps, scopeKey);
     } catch (e) {
       if (ctx.signal.aborted) {
@@ -812,19 +916,15 @@ function runInDesktop(
   });
 }
 
-/**
- * RD-06: an `ask_person` in the box. The same wait and the same fixed sentences as the
- * `desktop` tool's `ask_person` (`waitForDesktopHandoff`, RD-05's machinery), on the box
- * the browser is in: the browser context is opened first so the bot's tab is brought to
- * the front — the person sees the page the bot is on, which is the point of sharing one
- * window — and the idle hold keeps the box up while they have it. The hand-off needs the
- * call's `desktop` slot (RD-05's `DesktopHandoff`, routed by the call manager like the
- * desktop tool's), so a context without one says it cannot ask rather than pretending.
- */
 async function askPersonInBox(
   args: z.output<typeof browserTool.params>,
   ctx: ToolContext,
   deps: RunDeps,
+  sandboxTarget?: {
+    boxId: DesktopBoxId;
+    workDir: string;
+    publicOrigin?: string | undefined;
+  },
 ): Promise<ToolOutput> {
   const handoff = ctx.desktop;
   if (handoff === undefined) {
@@ -840,7 +940,10 @@ async function askPersonInBox(
       message: "browser: this device can't run a desktop box",
     });
   }
-  return withProfileLock(DESKTOP_LOCK, async () => {
+  const lockKey = sandboxTarget
+    ? `${DESKTOP_LOCK}:${sandboxTarget.boxId}`
+    : DESKTOP_LOCK;
+  return withProfileLock(lockKey, async () => {
     if (ctx.signal.aborted) {
       return { status: "cancelled", output: "" } satisfies ToolOutput;
     }
@@ -849,6 +952,7 @@ async function askPersonInBox(
       context = await desktop.open({
         timeoutMs: args.timeoutMs ?? DEFAULT_BROWSER_TIMEOUT_MS,
         signal: ctx.signal,
+        ...(sandboxTarget !== undefined ? { sandbox: sandboxTarget } : {}),
       });
     } catch (e) {
       if (ctx.signal.aborted) {
@@ -872,7 +976,8 @@ async function askPersonInBox(
       // person who opens the desktop lands on the page the bot is on. The tab stays theirs
       // to work in; nothing here is driven.
       await context.newPage();
-      const boxId = desktop.handoff.boxId();
+      const boxId =
+        sandboxTarget?.boxId ?? context.boxId ?? desktop.handoff.boxId();
       if (boxId === undefined) {
         return fail({
           code: "no_desktop",

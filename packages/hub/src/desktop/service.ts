@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
+  type BotId,
   type ClientToHub,
   DESKTOP_COOKIE_TTL_MS,
   DESKTOP_MAX_TUNNELS,
@@ -12,14 +13,17 @@ import {
   type DesktopTunnelId,
   type DeviceId,
   ErrorCode,
+  isSandboxDesktopBoxId,
   type NodeToHub,
   RpcError,
+  sandboxDesktopBoxId,
   type UserId,
 } from "@bokybot/protocol";
 import type { ClientConnection, NodeConnection } from "../connection.ts";
 import type { PeerHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
 import type { NodeRegistry } from "../nodes/registry.ts";
+import type { BotsRepo } from "../storage/bots.ts";
 import type { DevicesRepo } from "../storage/devices.ts";
 import type { EventStream } from "../stream/index.ts";
 
@@ -36,6 +40,8 @@ export interface DesktopGrant extends DesktopCookie {
 }
 export interface DesktopServiceOptions {
   devices: DevicesRepo;
+  bots?: Pick<BotsRepo, "listVisible" | "getVisible"> | undefined;
+  resolveSandboxHostDevice?: () => DeviceId | null;
   registry: Pick<NodeRegistry, "get">;
   stream: Pick<EventStream, "publish">;
   logger: Logger;
@@ -58,9 +64,16 @@ export interface DesktopService {
     node: PeerHandler<typeof NodeToHub, NodeConnection>;
   };
   state(userId: UserId, deviceId: DeviceId): Promise<DesktopDeviceView>;
+  registerSandboxBox(entry: {
+    boxId: DesktopBoxId;
+    userId: UserId;
+    botId: BotId;
+    deviceId: DeviceId;
+  }): void;
+  revokeSandboxBot(botId: BotId): void;
   mint(
     userId: UserId,
-    deviceId: DeviceId,
+    deviceId: DeviceId | undefined,
     boxId: string,
   ): Promise<{ cookie: string; path: string }>;
   verify(cookieHeader: string | undefined, boxId: string): DesktopCookie | null;
@@ -173,6 +186,10 @@ export function createDesktop(options: DesktopServiceOptions): DesktopService {
     { runtime: DesktopRuntime | null; boxes: DesktopBoxView[] }
   >();
   const owners = new Map<string, UserId>();
+  const sandboxBoxes = new Map<
+    DesktopBoxId,
+    { userId: UserId; botId: BotId; deviceId: DeviceId }
+  >();
   const tunnels = new Map<string, HubTunnel>();
   const sockets = new Map<string, DesktopSocket>();
   let closed = false;
@@ -606,9 +623,89 @@ export function createDesktop(options: DesktopServiceOptions): DesktopService {
       },
     },
     state,
+    registerSandboxBox(entry) {
+      if (!isSandboxDesktopBoxId(entry.boxId)) return;
+      sandboxBoxes.set(entry.boxId, {
+        userId: entry.userId,
+        botId: entry.botId,
+        deviceId: entry.deviceId,
+      });
+    },
+    revokeSandboxBot(botId) {
+      for (const [boxId, entry] of [...sandboxBoxes.entries()]) {
+        if (entry.botId !== botId) continue;
+        sandboxBoxes.delete(boxId);
+        for (const t of [...tunnels.values()]) {
+          if (t.boxId !== boxId) continue;
+          t.socket?.close(1008, "access revoked");
+          sendEnd(t, "done");
+          forget(t);
+        }
+      }
+    },
     async mint(userId, deviceId, rawBoxId) {
-      ownDevice(userId, deviceId);
       const boxId = boxIdOf(rawBoxId);
+      if (isSandboxDesktopBoxId(boxId)) {
+        // Strict per-(userId, botId) authorization for isolated sandbox desktop boxes.
+        // Same-origin safety (C2): interactive viewing is limited to bots owned by the
+        // viewer so a shared bot owned by another user cannot serve same-origin HTML.
+        let targetDeviceId: DeviceId | undefined;
+        const registered = sandboxBoxes.get(boxId);
+        if (registered) {
+          const ownedBot = options.bots?.getVisible(userId, registered.botId);
+          if (
+            registered.userId !== userId ||
+            (options.bots && (!ownedBot || ownedBot.userId !== userId))
+          ) {
+            if (registered.userId === userId) {
+              sandboxBoxes.delete(boxId);
+              for (const t of [...tunnels.values()]) {
+                if (t.boxId !== boxId) continue;
+                t.socket?.close(1008, "access revoked");
+                sendEnd(t, "done");
+                forget(t);
+              }
+            }
+            throw new RpcError(ErrorCode.NotFound, "no such desktop");
+          }
+          targetDeviceId = registered.deviceId;
+        } else if (options.bots && options.resolveSandboxHostDevice) {
+          // Recover mapping after a Hub restart by matching against bots owned by this user.
+          const visible = options.bots
+            .listVisible(userId)
+            .filter((b) => b.userId === userId);
+          for (const bot of visible) {
+            const expected = await sandboxDesktopBoxId(bot.id, userId);
+            if (expected === boxId) {
+              const hostId = options.resolveSandboxHostDevice();
+              if (hostId) {
+                targetDeviceId = hostId;
+                sandboxBoxes.set(boxId, {
+                  userId,
+                  botId: bot.id,
+                  deviceId: hostId,
+                });
+              }
+              break;
+            }
+          }
+        }
+        if (targetDeviceId === undefined) {
+          throw new RpcError(ErrorCode.NotFound, "no such desktop");
+        }
+        if (!live(targetDeviceId)) {
+          throw new RpcError(ErrorCode.Conflict, "device_offline");
+        }
+        const payload = `${boxId}.${userId}.${targetDeviceId}.${now() + cookieTtlMs}`;
+        return {
+          cookie: `${payload}.${hmac(secret, payload)}`,
+          path: `/desktop/${boxId}/`,
+        };
+      }
+      if (deviceId === undefined) {
+        throw new RpcError(ErrorCode.NotFound, "no such desktop");
+      }
+      ownDevice(userId, deviceId);
       if (!live(deviceId))
         throw new RpcError(ErrorCode.Conflict, "device_offline");
       let known = cached.get(deviceId);

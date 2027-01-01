@@ -118,15 +118,18 @@ export function supportsPlatform(spec: ToolSpec, platform: Platform): boolean {
 }
 
 /**
- * The tools a confined run may use (SB-03b, INV-26): the container (`sandbox`) and the
- * `files_*` tools, which keep to the bot's own folders. Every other tool — `shell`,
- * `coding_cli`, `browser`, the GUI tools, an MCP server — runs as the node's own user on
- * the host, so a `sandboxed` or `scoped` run refuses it rather than let it reach past the
- * confinement. The Hub and the node share this list, so the two never disagree about
- * what a confined call may run.
+ * The tools a confined run may use (SB-03b, INV-26): the container (`sandbox`),
+ * the bot's own isolated sandbox `desktop` box and `browser` inside it, and the
+ * `files_*` tools, which keep to the bot's own folders. Every other tool — host `shell`,
+ * `coding_cli`, the host GUI tools, `terminal_*`, an MCP server — runs as the node's own
+ * user on the host, so a `sandboxed` or `scoped` run refuses it rather than let it reach
+ * past the confinement. The Hub and the node share this list, so the two never disagree
+ * about what a confined call may run.
  */
 export const CONFINABLE_TOOLS: ReadonlySet<string> = new Set([
   "sandbox",
+  "browser",
+  "desktop",
   "files_read",
   "files_write",
   "files_edit",
@@ -134,6 +137,15 @@ export const CONFINABLE_TOOLS: ReadonlySet<string> = new Set([
   "files_glob",
   "files_grep",
   "files_stat",
+]);
+
+/**
+ * Tools a Sandboxed bot can run directly inside its own isolated sandbox without needing
+ * any paired device access (`shell` is rewritten to `sandbox` inside the container).
+ */
+export const SANDBOX_LINKED_TOOLS: ReadonlySet<string> = new Set([
+  "shell",
+  ...CONFINABLE_TOOLS,
 ]);
 
 /**
@@ -177,12 +189,16 @@ export type DeviceToolName = (typeof DEVICE_TOOL_NAMES)[number];
 export function llmParamsSchema(
   spec: ToolSpec,
   devices?: readonly string[],
+  options?: { sandboxDefault?: boolean },
 ): Record<string, unknown> {
   if (!spec.targetable) return spec.params;
+  const sandboxDefault =
+    options?.sandboxDefault === true && SANDBOX_LINKED_TOOLS.has(spec.name);
   const device: Record<string, unknown> = {
     type: "string",
-    description:
-      "Which device to run on. Omit to use the device the user is chatting from.",
+    description: sandboxDefault
+      ? "Optional. Omit to run inside your own isolated sandbox; pass a device handle only to target a specific assigned device."
+      : "Which device to run on. Omit to use the device the user is chatting from.",
   };
   if (devices && devices.length > 0) device.enum = [...devices];
   return {

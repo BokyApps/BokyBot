@@ -12,7 +12,14 @@
  * - pushes the box list on every change (`desktop.boxes`), so Devices and chat see a pull
  *   progress without polling.
  */
-import type { DesktopBoxId, DesktopBoxView } from "@bokybot/protocol";
+import {
+  type DesktopBoxId,
+  type DesktopBoxView,
+  ErrorCode,
+  isSandboxDesktopBoxId,
+  NODE_FEATURE_SANDBOX_DESKTOP,
+  RpcError,
+} from "@bokybot/protocol";
 import type { DesktopBrowser } from "../browser/browser.ts";
 import type { Node, NodeLink } from "../node.ts";
 import { httpOriginOf, hubOrigin } from "./argv.ts";
@@ -55,6 +62,14 @@ export interface DesktopBoxOptions
   browser?: Omit<BoxBrowserOptions, "manager">;
   /** Optional redactor hook forwarded to `desktop` snapshots. */
   redact?: (text: string) => string;
+  /** Home directory for confined per-(userId, botId) sandbox scratch folders. */
+  home?: string;
+  /** Platform for sandbox scratch path resolution. */
+  platform?: NodeJS.Platform;
+  /** Protected node credential paths that a sandbox scratch folder may never overlap. */
+  protectedPaths?: readonly string[];
+  /** Strict descendants of protected paths carved out for workspaces. */
+  allowedSubpaths?: readonly string[];
 }
 
 export interface DesktopBoxHandle {
@@ -161,12 +176,20 @@ export function registerDesktopBox(
       ),
     };
   });
-  node.onHubRequest("desktop.stop", async (params) => ({
-    box: await manager.stop(params.boxId as DesktopBoxId),
-  }));
-  node.onHubRequest("desktop.delete", async (params) => ({
-    deleted: await manager.remove(params.boxId as DesktopBoxId),
-  }));
+  node.onHubRequest("desktop.stop", async (params) => {
+    const id = params.boxId as DesktopBoxId;
+    if (isSandboxDesktopBoxId(id)) {
+      throw new RpcError(ErrorCode.NotFound, "no such desktop");
+    }
+    return { box: await manager.stop(id) };
+  });
+  node.onHubRequest("desktop.delete", async (params) => {
+    const id = params.boxId as DesktopBoxId;
+    if (isSandboxDesktopBoxId(id)) {
+      throw new RpcError(ErrorCode.NotFound, "no such desktop");
+    }
+    return { deleted: await manager.remove(id) };
+  });
 
   const sinkFor = (link: NodeLink): TunnelSink => ({
     data: async (params) => {
@@ -190,6 +213,7 @@ export function registerDesktopBox(
   });
 
   if (options.tools !== false) {
+    node.advertiseFeature(NODE_FEATURE_SANDBOX_DESKTOP);
     registerDesktopTool(node, {
       manager,
       ...(options.display ? { display: options.display } : {}),
@@ -197,6 +221,14 @@ export function registerDesktopBox(
         ? { screenshotDir: options.screenshotDir }
         : {}),
       ...(options.redact ? { redact: options.redact } : {}),
+      ...(options.home ? { home: options.home } : {}),
+      ...(options.platform ? { platform: options.platform } : {}),
+      ...(options.protectedPaths
+        ? { protectedPaths: options.protectedPaths }
+        : {}),
+      ...(options.allowedSubpaths
+        ? { allowedSubpaths: options.allowedSubpaths }
+        : {}),
       // RD-05: the idle sweep reads this set through the manager's viewer check.
       onHandoffActive: (boxId, active) => {
         if (active) handoffBoxes.add(boxId);

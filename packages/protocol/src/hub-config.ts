@@ -33,6 +33,7 @@ export const RUNTIME_CONFIG_KEYS = [
   "fileMaxBytes",
   "uploadMaxBytes",
   "projectHostDevice",
+  "sandboxHostDevice",
 ] as const;
 
 export const RuntimeConfigKey = z.enum(RUNTIME_CONFIG_KEYS);

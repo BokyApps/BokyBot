@@ -3,7 +3,13 @@
  * file-path validation (SB-03, INV-26).
  */
 import path from "node:path";
-import type { Bot, BotSandbox, DeviceId, UserId } from "@bokybot/protocol";
+import type {
+  Bot,
+  BotSandbox,
+  DeviceId,
+  ToolCallSandbox,
+  UserId,
+} from "@bokybot/protocol";
 import { CONFINABLE_TOOLS } from "@bokybot/protocol";
 import type { DispatchRewrite } from "../nodes/router.ts";
 
@@ -178,18 +184,44 @@ export function sandboxDispatch(input: {
   liveBot?: Pick<Bot, "id" | "sandbox"> | undefined;
   mode: Exclude<SandboxMode, "host">;
   deviceId: DeviceId;
+  userId?: UserId | undefined;
+  isolated?: boolean | undefined;
+  publicOrigin?: string | undefined;
 }): DispatchRewrite {
   const { bot } = input;
   const roots =
-    input.mode === "scoped"
+    input.mode === "scoped" && input.isolated !== true
       ? effectiveScopedRoots(bot, input.liveBot, input.deviceId)
       : [];
-  const sandbox = { bot: bot.id, roots };
+  const needsOrigin = input.tool === "desktop" || input.tool === "browser";
+  const sandbox: ToolCallSandbox = {
+    bot: bot.id,
+    ...(input.userId !== undefined ? { user: input.userId } : {}),
+    roots,
+    ...(input.isolated === true ? { isolated: true } : {}),
+    ...(needsOrigin && input.publicOrigin !== undefined
+      ? { publicOrigin: input.publicOrigin }
+      : {}),
+  };
   if (input.tool === SANDBOX_TOOL) {
     const { mounts: _asked, cwd: _cwd, ...rest } = input.args;
     return {
       tool: input.tool,
       args: { ...rest, ...confinementArgs(roots) },
+      sandbox,
+    };
+  }
+  if (input.tool === "browser") {
+    // Strip host-browser selection fields and force sandboxed desktop-box Chromium.
+    const {
+      browser: _browser,
+      headless: _headless,
+      profile: _profile,
+      ...rest
+    } = input.args;
+    return {
+      tool: "browser",
+      args: { ...rest, desktop: true },
       sandbox,
     };
   }
@@ -268,7 +300,15 @@ export function checkConfinedFileCall(input: {
   if (rawPath.includes("\0")) {
     return { code: "invalid_path", message: "path: contains a NUL character" };
   }
-  const slashed = rawPath.replaceAll("\\", "/");
+  const rawSlashed = rawPath.replaceAll("\\", "/");
+  // Normalize container-relative `/work` or `/work/...` to scratch-relative paths so
+  // Sandboxed bots can address `/work` uniformly while `..` escapes remain blocked.
+  const slashed =
+    rawSlashed === "/work" || rawSlashed === "/work/"
+      ? "~"
+      : rawSlashed.startsWith("/work/")
+        ? rawSlashed.slice("/work/".length) || "~"
+        : rawSlashed;
   if (slashed.startsWith("//") || WIN_DRIVE_REL_RE.test(rawPath)) {
     return {
       code: "path_outside_sandbox",

@@ -154,13 +154,16 @@ conversation so a sequence of Computer Use actions asks once; Stop ends it immed
 
 Each bot has one sandbox mode, and the device's own ceiling can lower it:
 
-- **Sandboxed** (the default): commands run in an isolated container (via **Docker or rootless
-  Podman**) with a per-bot scratch directory, and `files_*` tools are confined strictly to that
-  scratch directory (relative paths and `~` resolve there, never to the host home directory).
-  Even with **zero device or shell access**, a Sandboxed bot can call host-scoped Vault HTTPS
-  APIs directly from the Hub via `secret_http_request` (offered automatically alongside
-  `vault_list`), fetch or download public files via `web_fetch` (`saveTo`), save responses
-  safely into its own isolated Hub scratch folder, and share them with the user via `send_file`.
+- **Sandboxed** (the default): commands (`sandbox` / `shell`), the bot's own Chromium
+  `browser`, its own full containerized Linux `desktop` box, and `files_*` all run natively
+  inside the bot's own isolated sandbox (via **Docker or rootless Podman**) with a private
+  per-`(user, bot)` `/work` scratch directory — **zero paired device access required**.
+  Omit `device` on those tools to run directly inside the bot's sandbox; files created or
+  downloaded in `/work` are shared across `sandbox`, `browser`, `desktop`, `files_*`, and
+  `send_file` (even when the Hub runs inside a container and delegates containers to its
+  Sandbox Runtime Host under **Settings → Security and Approvals**). Sandboxed bots also
+  call host-scoped Vault HTTPS APIs directly from the Hub via `secret_http_request`
+  (offered automatically alongside `vault_list`) and fetch public files via `web_fetch`.
 - **Folders** (the protocol's `scoped`): that container plus chosen host folders, each
   read-only or read-write, with `files_*` confined to the scratch directory and those folders
   only. Both the Hub and the device node enforce folder boundaries fail-closed, blocking

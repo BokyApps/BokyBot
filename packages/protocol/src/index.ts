@@ -32,6 +32,7 @@ export * from "./recipe.ts";
 export * from "./rooms.ts";
 export * from "./routines.ts";
 export * from "./rpc.ts";
+export * from "./sandbox-files.ts";
 export * from "./secret-mask.ts";
 export * from "./secrets.ts";
 export * from "./sharing-risk.ts";

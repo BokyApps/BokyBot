@@ -1,6 +1,10 @@
 /** RF-12: Hub signing key, Hub-as-node, node service, browser/desktop help, desktop broker, pairing. */
 import { join } from "node:path";
-import { type HubFeature, toolCallSigningInput } from "@bokybot/protocol";
+import {
+  type HubFeature,
+  toolCallSigningInput,
+  type UserId,
+} from "@bokybot/protocol";
 import type { Accounts } from "../accounts/index.ts";
 import type { Approvals } from "../approvals/service.ts";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
@@ -24,6 +28,11 @@ import {
   type TerminalSessions,
 } from "../nodes/terminal-sessions.ts";
 import { createPairing, loadHubKey } from "../pairing/index.ts";
+import {
+  type ResolvedSandboxHost,
+  resolveSandboxHost,
+  type SandboxHostDeps,
+} from "../sandbox/host.ts";
 import type { WireContext } from "./common.ts";
 import type { WireStorage } from "./storage.ts";
 
@@ -46,6 +55,9 @@ export interface WireNodes {
   desktop: DesktopService;
   pairing: ReturnType<typeof createPairing>;
   terminalSessions: TerminalSessions;
+  sandboxHostDeps: SandboxHostDeps;
+  resolveSandboxHost: (callerUserId?: UserId) => ResolvedSandboxHost;
+  publicOrigin: () => string | undefined;
 }
 
 export async function wireNodes(deps: WireNodesDeps): Promise<WireNodes> {
@@ -128,13 +140,33 @@ export async function wireNodes(deps: WireNodesDeps): Promise<WireNodes> {
       grant.conversationId,
     );
   });
+  const publicOrigin = () => hubPageOrigin(config, livePort());
+  const sandboxHostDeps: SandboxHostDeps = {
+    ownerId: BOOTSTRAP_USER_ID,
+    devices: storage.devices,
+    registry: nodes.registry,
+    hubDeviceId: hubNode.deviceId,
+    envDeviceId:
+      process.env.BOKY_SANDBOX_HOST_DEVICE !== undefined
+        ? config.sandboxHostDevice
+        : undefined,
+    settings: storage.hubConfigSettings,
+  };
+  const resolveSandboxHostFn = (callerUserId?: UserId) =>
+    resolveSandboxHost(sandboxHostDeps, callerUserId);
+
   const desktop = createDesktop({
     devices: storage.devices,
+    bots: storage.bots,
+    resolveSandboxHostDevice: () => {
+      const host = resolveSandboxHostFn();
+      return host.ok ? host.deviceId : null;
+    },
     registry: nodes.registry,
     stream,
     logger,
     secureCookies: config.tlsTerminatedUpstream,
-    publicOrigin: () => hubPageOrigin(config, livePort()),
+    publicOrigin,
   });
   const pairing = createPairing({
     devices: storage.devices,
@@ -177,6 +209,9 @@ export async function wireNodes(deps: WireNodesDeps): Promise<WireNodes> {
     desktop,
     pairing,
     terminalSessions,
+    sandboxHostDeps,
+    resolveSandboxHost: resolveSandboxHostFn,
+    publicOrigin,
   };
 }
 

@@ -229,20 +229,54 @@ export interface Confinement {
  * overlaps the node's own files: the Hub checked the path as written, a symlink can lead
  * anywhere.
  */
+const SANDBOX_BOT_ID_RE = /^bot_[A-Za-z0-9]{6,64}$/;
+const SANDBOX_USER_ID_RE = /^usr_[A-Za-z0-9]{6,64}$/;
+
+/**
+ * Rewrites a container-relative `/work` or `/work/...` path to a scratch-relative path
+ * for confined tool calls, so a Sandboxed bot can address files uniformly across
+ * `sandbox` (`/work/...`), `desktop`, `browser` downloads, `files_*`, and `send_file`.
+ * Any `..` escape is still caught by `resolveToolPath` / `confinedError` after `realpath`.
+ */
+export function normalizeSandboxWorkPath(raw: string): string {
+  if (raw === "/work" || raw === "/work/") return "~";
+  if (raw.startsWith("/work/")) return raw.slice("/work/".length) || "~";
+  return raw;
+}
+
 export async function confinementFor(
   sandbox: ToolCallSandbox,
   ctx: PathContext,
   protectedReal: readonly string[],
 ): Promise<Confinement | ErrorInfo> {
+  if (
+    !SANDBOX_BOT_ID_RE.test(sandbox.bot) ||
+    (sandbox.user !== undefined && !SANDBOX_USER_ID_RE.test(sandbox.user))
+  ) {
+    return {
+      code: "sandbox_unavailable",
+      message: "invalid sandbox scope",
+    };
+  }
   const p = flavour(ctx.platform);
-  const dir = p.join(ctx.home, SCRATCH_DIR, sandbox.bot);
+  const segments =
+    sandbox.user !== undefined
+      ? [SCRATCH_DIR, sandbox.user, sandbox.bot]
+      : [SCRATCH_DIR, sandbox.bot];
+  const dir = p.join(ctx.home, ...segments);
   let scratch: string;
   let home: string;
   try {
+    if (sandbox.user !== undefined) {
+      await mkdir(p.join(ctx.home, SCRATCH_DIR, sandbox.user), {
+        recursive: true,
+        mode: 0o700,
+      });
+    }
     await mkdir(dir, { recursive: true, mode: 0o700 });
     scratch = await realpath(dir);
     home = await realpath(ctx.home);
-    if (scratch !== p.join(home, SCRATCH_DIR, sandbox.bot)) {
+    if (scratch !== p.join(home, ...segments)) {
       throw new Error("moved");
     }
   } catch {

@@ -8,6 +8,7 @@ import {
   type DesktopHelpId,
   type DeviceId,
   ErrorCode,
+  isSandboxDesktopBoxId,
   type NodeToHub,
   RpcError,
   type ToolCallId,
@@ -32,12 +33,16 @@ export interface DesktopHelpOptions {
   ttlMs?: number;
 }
 
+export interface RegisteredDesktopHelpCall extends DesktopHelpCall {
+  expectedBoxId?: DesktopBoxId | undefined;
+}
+
 export interface DesktopHelpService {
   readonly handler: {
     node: PeerHandler<typeof NodeToHub, NodeConnection>;
     client: PeerHandler<typeof ClientToHub, ClientConnection>;
   };
-  registerCall(call: DesktopHelpCall): void;
+  registerCall(call: RegisteredDesktopHelpCall): void;
   endCall(callId: ToolCallId): void;
   deviceGone(deviceId: DeviceId): void;
   get(helpId: DesktopHelpId): DesktopHelp | undefined;
@@ -52,7 +57,7 @@ export function createDesktopHelp(
   options: DesktopHelpOptions,
 ): DesktopHelpService {
   return createHelpBroker<
-    DesktopHelpCall,
+    RegisteredDesktopHelpCall,
     DesktopHelp,
     { callId: ToolCallId; boxId: DesktopBoxId; reason: string }
   >({
@@ -68,7 +73,20 @@ export function createDesktopHelp(
     logger: options.logger,
     now: options.now,
     ttlMs: options.ttlMs,
-    validateOpen: (call) => {
+    validateOpen: (call, params) => {
+      if (call.sandbox === true) {
+        if (
+          !isSandboxDesktopBoxId(params.boxId) ||
+          (call.expectedBoxId !== undefined &&
+            params.boxId !== call.expectedBoxId)
+        ) {
+          throw new RpcError(
+            ErrorCode.Forbidden,
+            "sandbox hand-off box does not match this bot's sandbox",
+          );
+        }
+        return;
+      }
       const device = options.storage.devices.get(call.userId, call.deviceId);
       if (!device || device.revokedAt !== undefined) {
         throw new RpcError(
@@ -83,7 +101,9 @@ export function createDesktopHelp(
       runId: call.runId,
       conversationId: call.conversationId,
       botId: call.botId,
-      deviceId: call.deviceId,
+      ...(call.sandbox === true
+        ? { sandbox: true }
+        : { deviceId: call.deviceId }),
       boxId: params.boxId,
       reason: params.reason,
       status: "waiting",

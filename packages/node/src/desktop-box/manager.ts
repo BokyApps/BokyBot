@@ -21,10 +21,12 @@ import {
   DESKTOP_IDLE_STOP_MS,
   DESKTOP_IMAGE,
   DESKTOP_MAX_BOXES,
+  DESKTOP_MAX_SANDBOX_BOXES,
   type DesktopBoxId,
   type DesktopBoxState,
   type DesktopBoxView,
   type DesktopRuntime,
+  isSandboxDesktopBoxId,
   newId,
 } from "@bokybot/protocol";
 import type { Logger } from "../log.ts";
@@ -111,6 +113,8 @@ export interface DesktopManagerOptions {
   idleMs?: number;
   /** Default 4. */
   maxBoxes?: number;
+  /** Maximum isolated sandbox desktop boxes on this node. Default 16. */
+  maxSandboxBoxes?: number;
   /** Box-id randomness. Default 16 bytes from `crypto`. */
   randomBytes?: (size: number) => Uint8Array;
   /** A free loopback port. Default: bind 127.0.0.1:0 and read the port. */
@@ -149,6 +153,10 @@ interface Box {
    * Hub names now. Its named volume is kept, so logins inside it survive.
    */
   origin: string | undefined;
+  /** True for an isolated per-(userId, botId) sandbox desktop box (`dsb_sb...`). */
+  sandbox: boolean;
+  /** Verified host scratch directory mounted at `/work` (sandbox boxes only). */
+  workDir: string | undefined;
 }
 
 export interface DesktopManager {
@@ -167,11 +175,18 @@ export interface DesktopManager {
   setHubOrigin(origin: string): void;
   /** Rebuilds the box map from the runtime (after a node restart). Idempotent. */
   reconcile(): Promise<void>;
-  /** The current views, for `desktop.boxes` and `desktop.list`. */
+  /** The current non-sandbox device box views, for `desktop.boxes` and `desktop.list`. */
   views(): DesktopBoxView[];
+  /** View of one isolated sandbox desktop box by its deterministic `dsb_sb…` id. */
+  sandboxView(id: DesktopBoxId): DesktopBoxView | undefined;
   /** The port of a running box, for the tunnel. */
   target(id: DesktopBoxId): BoxTarget;
   start(boxId?: DesktopBoxId): Promise<DesktopBoxView>;
+  /**
+   * Starts (or creates) an isolated per-(userId, botId) sandbox desktop box with its
+   * deterministic `dsb_sb…` id and verified `/work` scratch bind mount.
+   */
+  startSandbox(boxId: DesktopBoxId, workDir: string): Promise<DesktopBoxView>;
   stop(boxId: DesktopBoxId): Promise<DesktopBoxView>;
   remove(boxId: DesktopBoxId): Promise<boolean>;
   /** A viewer or a bot used the box: the idle timer restarts. */
@@ -202,6 +217,7 @@ export function createDesktopManager(
   const timers = options.timers ?? SYSTEM_TIMERS;
   const idleMs = options.idleMs ?? DESKTOP_IDLE_STOP_MS;
   const maxBoxes = options.maxBoxes ?? DESKTOP_MAX_BOXES;
+  const maxSandboxBoxes = options.maxSandboxBoxes ?? DESKTOP_MAX_SANDBOX_BOXES;
   const log = options.logger;
   const randomBytes =
     options.randomBytes ??
@@ -246,8 +262,9 @@ export function createDesktopManager(
   const view = (box: Box): DesktopBoxView => ({
     id: box.id,
     deviceId: deviceId as DesktopBoxView["deviceId"],
-    name: "Desktop",
+    name: box.sandbox ? "Sandbox Desktop" : "Desktop",
     state: box.state,
+    ...(box.sandbox ? { sandbox: true } : {}),
     ...(box.progress !== undefined && box.state === "pulling"
       ? { progress: box.progress }
       : {}),
@@ -257,7 +274,15 @@ export function createDesktopManager(
   });
 
   const list = (): DesktopBoxView[] =>
-    [...boxes.values()].sort((a, b) => a.createdAt - b.createdAt).map(view);
+    [...boxes.values()]
+      .filter((b) => !b.sandbox)
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map(view);
+
+  const sandboxView = (id: DesktopBoxId): DesktopBoxView | undefined => {
+    const box = boxes.get(id);
+    return box?.sandbox ? view(box) : undefined;
+  };
 
   const run = async (
     argv: readonly string[],
@@ -278,24 +303,37 @@ export function createDesktopManager(
 
   const inspected = async (
     id: string,
-  ): Promise<{ state: string; port?: number } | null> => {
+  ): Promise<{
+    state: string;
+    port?: number;
+    sandbox?: boolean;
+    workDir?: string;
+  } | null> => {
     const result = await run(
       [
         "inspect",
         "--format",
-        "{{.State.Status}}|{{json .NetworkSettings.Ports}}",
+        '{{.State.Status}}|{{json .NetworkSettings.Ports}}|{{index .Config.Labels "bokybot.sandbox"}}|{{range .Mounts}}{{if eq .Destination "/work"}}{{.Source}}{{end}}{{end}}',
         boxName(id),
       ],
       { timeoutMs: 20_000 },
     );
     if (result.code !== 0) return null;
     const text = new TextDecoder().decode(result.stdout).trim();
-    const bar = text.indexOf("|");
-    if (bar < 0) return null;
-    const state = text.slice(0, bar).trim();
-    const ports = text.slice(bar + 1);
+    const parts = text.split("|");
+    if (parts.length < 2) return null;
+    const state = (parts[0] ?? "").trim();
+    const ports = parts[1] ?? "";
+    const sandboxLabel = (parts[2] ?? "").trim();
+    const workDirRaw = (parts[3] ?? "").trim();
     const port = hostPortOf(ports);
-    return port === undefined ? { state } : { state, port };
+    const sandbox = sandboxLabel === "1" || isSandboxDesktopBoxId(id);
+    return {
+      state,
+      sandbox,
+      ...(port !== undefined ? { port } : {}),
+      ...(workDirRaw !== "" ? { workDir: workDirRaw } : {}),
+    };
   };
 
   const reconcile = async (): Promise<void> => {
@@ -337,6 +375,8 @@ export function createDesktopManager(
         // Unknown: a container found after a restart may have been built for an older Hub
         // origin, so its next start rebuilds it (RD-03).
         origin: undefined,
+        sandbox: found.sandbox === true,
+        workDir: found.workDir,
       });
     }
   };
@@ -446,6 +486,7 @@ export function createDesktopManager(
     const gid =
       options.gid ??
       (typeof process.getgid === "function" ? process.getgid() : 1000);
+    const rtKind = runtime?.kind;
     let argv: string[];
     try {
       argv = desktopRunArgv({
@@ -455,6 +496,9 @@ export function createDesktopManager(
         puid: uid,
         pgid: gid,
         image,
+        ...(box.sandbox ? { sandbox: true } : {}),
+        ...(box.workDir !== undefined ? { workDir: box.workDir } : {}),
+        ...(rtKind === "podman" && uid !== 0 ? { rootlessPodman: true } : {}),
       });
     } catch {
       fail("runtime_failed");
@@ -464,12 +508,20 @@ export function createDesktopManager(
     box.origin = hubOriginValue;
   };
 
+  const hostBoxCount = () =>
+    [...boxes.values()].filter((b) => !b.sandbox).length;
+  const sandboxBoxCount = () =>
+    [...boxes.values()].filter((b) => b.sandbox).length;
+
   const start = async (id?: DesktopBoxId): Promise<DesktopBoxView> => {
     const rt = await ensureRuntime();
     if (rt === null) fail("no_runtime");
     await reconcile();
-    if (id !== undefined && !boxes.has(id)) fail("not_found");
-    if (id === undefined && boxes.size >= maxBoxes) fail("too_many_boxes");
+    if (id !== undefined) {
+      const existing = boxes.get(id);
+      if (!existing || existing.sandbox) fail("not_found");
+    }
+    if (id === undefined && hostBoxCount() >= maxBoxes) fail("too_many_boxes");
 
     let box: Box;
     if (id !== undefined) {
@@ -549,6 +601,8 @@ export function createDesktopManager(
       lastUsedAt: now(),
       port: undefined,
       origin: undefined,
+      sandbox: false,
+      workDir: undefined,
     };
     boxes.set(created, boxNew);
     notify();
@@ -604,6 +658,175 @@ export function createDesktopManager(
     notify();
     log?.info("a desktop box is running", { box: box.id });
     return view(box);
+  };
+
+  const sandboxStarts = new Map<DesktopBoxId, Promise<DesktopBoxView>>();
+
+  const evictOldestStoppedSandbox = async (): Promise<boolean> => {
+    const stopped = [...boxes.values()]
+      .filter(
+        (b) => b.sandbox && (b.state === "stopped" || b.state === "error"),
+      )
+      .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    const victim = stopped[0];
+    if (!victim) return false;
+    boxes.delete(victim.id);
+    log?.info("evicting stopped sandbox desktop box to free a slot", {
+      box: victim.id,
+    });
+    for (const argv of desktopRemoveArgv(victim.id)) {
+      await run(argv, { timeoutMs: 60_000 }).catch(() => undefined);
+    }
+    return true;
+  };
+
+  const startSandbox = (
+    id: DesktopBoxId,
+    workDir: string,
+  ): Promise<DesktopBoxView> => {
+    const inFlight = sandboxStarts.get(id);
+    if (inFlight) return inFlight;
+    const promise = startSandboxImpl(id, workDir).finally(() => {
+      if (sandboxStarts.get(id) === promise) {
+        sandboxStarts.delete(id);
+      }
+    });
+    sandboxStarts.set(id, promise);
+    return promise;
+  };
+
+  const startSandboxImpl = async (
+    id: DesktopBoxId,
+    workDir: string,
+  ): Promise<DesktopBoxView> => {
+    if (!isSandboxDesktopBoxId(id)) fail("not_found");
+    const rt = await ensureRuntime();
+    if (rt === null) fail("no_runtime");
+    await reconcile();
+
+    const existing = boxes.get(id);
+    if (existing) {
+      if (!existing.sandbox) fail("not_found");
+      if (
+        existing.state === "running" &&
+        existing.port !== undefined &&
+        existing.origin === hubOriginValue &&
+        existing.workDir === workDir
+      ) {
+        existing.lastUsedAt = now();
+        return view(existing);
+      }
+      if (existing.state === "pulling" || existing.state === "starting") {
+        fail("busy");
+      }
+      const needsRebuild =
+        existing.origin !== hubOriginValue || existing.workDir !== workDir;
+      existing.workDir = workDir;
+      existing.state = "starting";
+      existing.detail = undefined;
+      log?.info("a sandbox desktop box is starting", { box: existing.id });
+      if (needsRebuild) {
+        await run(["rm", "-f", boxName(existing.id)], {
+          timeoutMs: 20_000,
+        }).catch(() => undefined);
+        if (!(await ensureNetwork(existing.id))) {
+          setError(existing);
+          fail("runtime_failed");
+        }
+        try {
+          await runContainer(existing);
+        } catch (error) {
+          setError(existing);
+          throw error;
+        }
+      } else {
+        const result = await run(["start", boxName(existing.id)], {
+          timeoutMs: 60_000,
+        });
+        if (result.code !== 0) {
+          setError(existing);
+          fail("runtime_failed");
+        }
+        const restored = await readPort(existing.id);
+        if (restored === undefined) {
+          setError(existing);
+          fail("no_port");
+        }
+        existing.port = restored;
+      }
+      try {
+        await waitForReady(existing);
+      } catch (error) {
+        setError(existing);
+        throw error;
+      }
+      existing.state = "running";
+      existing.lastUsedAt = now();
+      log?.info("a sandbox desktop box is running", { box: existing.id });
+      return view(existing);
+    }
+
+    while (sandboxBoxCount() >= maxSandboxBoxes) {
+      if (!(await evictOldestStoppedSandbox())) {
+        fail("too_many_boxes");
+      }
+    }
+    const boxNew: Box = {
+      id,
+      state: "pulling",
+      progress: undefined,
+      detail: undefined,
+      createdAt: now(),
+      lastUsedAt: now(),
+      port: undefined,
+      origin: undefined,
+      sandbox: true,
+      workDir,
+    };
+    boxes.set(id, boxNew);
+    log?.info("a sandbox desktop box is being created", { box: id });
+
+    const exists = await run(imageExistsArgv(image), { timeoutMs: 20_000 });
+    if (exists.code !== 0) {
+      log?.info("the desktop image is being pulled for sandbox", { box: id });
+      const pulled = await pullImage(rt, image, (percent) => {
+        if (percent === undefined) return;
+        boxNew.progress = percent;
+      });
+      if (pulled.code !== 0) {
+        boxes.delete(id);
+        log?.warn("the desktop image could not be pulled", { box: id });
+        fail("runtime_failed");
+      }
+    }
+
+    boxNew.state = "starting";
+    boxNew.progress = undefined;
+
+    if (!(await ensureNetwork(id))) {
+      boxes.delete(id);
+      fail("runtime_failed");
+    }
+
+    try {
+      await runContainer(boxNew);
+    } catch (error) {
+      await run(desktopRemoveArgv(id)[0] ?? [], {
+        timeoutMs: 20_000,
+      }).catch(() => undefined);
+      boxes.delete(id);
+      throw error;
+    }
+    try {
+      await waitForReady(boxNew);
+    } catch (error) {
+      setError(boxNew);
+      throw error;
+    }
+    boxNew.state = "running";
+    boxNew.lastUsedAt = now();
+    log?.info("a sandbox desktop box is running", { box: id });
+    return view(boxNew);
   };
 
   const stop = async (id: DesktopBoxId): Promise<DesktopBoxView> => {
@@ -734,8 +957,10 @@ export function createDesktopManager(
     },
     reconcile,
     views: () => list(),
+    sandboxView,
     target,
     start,
+    startSandbox,
     stop,
     remove,
     touch,

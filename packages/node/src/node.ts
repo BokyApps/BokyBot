@@ -13,6 +13,7 @@ import {
   folderSigningInput,
   HubToNode,
   LIMITS,
+  NODE_FEATURE_SANDBOX_FILES,
   NODE_FEATURE_SELF_UPDATE,
   NODE_FEATURE_SHELL_SUDO,
   NODE_FEATURE_TERMINAL_SECRET,
@@ -29,6 +30,7 @@ import {
   type ResultOf,
   RpcError,
   type RpcId,
+  sandboxFileSigningInput,
   sign,
   type ToolCallParams,
   toolCallSigningInput,
@@ -62,6 +64,7 @@ import {
   type ToolHandler,
   ToolRegistry,
 } from "./registry.ts";
+import { createSandboxFileHandlers } from "./sandbox/scratch-files.ts";
 import type { RestartMode, SelfUpdater } from "./self-update.ts";
 import { resolveHubUrl } from "./url.ts";
 
@@ -236,6 +239,8 @@ interface Conn {
   /** For a device-key connection: what the Hub's `tool.call` signatures are bound to. */
   sessionId?: string;
   folderNonces?: Set<string>;
+  /** Nonces already used on `sandbox.stat` / `sandbox.readChunk` mapped to expiry ms. */
+  sandboxFileNonces?: Map<string, number>;
   /** NU-01: `node.update` nonces already used on this connection. */
   updateNonces?: Set<string>;
   /** Aborts when this connection closes; a long-lived tunnel or request listens to it. */
@@ -308,6 +313,7 @@ export class Node {
   private updateRestart: RestartMode | undefined;
   private readonly folderBrowser;
   private readonly folderPolicy: NodePolicy;
+  private readonly sandboxFiles;
 
   constructor(options: NodeOptions) {
     this.url = resolveHubUrl(options.hubUrl);
@@ -323,6 +329,18 @@ export class Node {
     this.folderBrowser = options.folderPaths
       ? createFolderBrowser(options.folderPaths)
       : undefined;
+    this.sandboxFiles = createSandboxFileHandlers(
+      options.folderPaths
+        ? {
+            home: options.folderPaths.home,
+            platform: options.folderPaths.platform,
+            protectedPaths: options.folderPaths.protectedPaths,
+            ...(options.folderPaths.allowedSubpaths
+              ? { allowedSubpaths: options.folderPaths.allowedSubpaths }
+              : {}),
+          }
+        : {},
+    );
     if (device !== undefined) {
       // A joined device talks to the address it joined, nothing else (T2.02, H-12 review M2):
       // a relay at another address would see every call even though it holds no key.
@@ -470,6 +488,8 @@ export class Node {
       | "ping"
       | "fs.listDirs"
       | "fs.mkdir"
+      | "sandbox.stat"
+      | "sandbox.readChunk"
       | "node.update"
     >,
   >(
@@ -863,6 +883,7 @@ export class Node {
         ),
         // NU-01: only a joined device can check the Hub's signature on an update.
         ...(this.selfUpdater && this.joined ? [NODE_FEATURE_SELF_UPDATE] : []),
+        NODE_FEATURE_SANDBOX_FILES,
       ];
       // Validates the hello now, so a bad device report is a clear local error.
       encodeRequest(NodeToHub, "node.hello", 0, {
@@ -1275,6 +1296,10 @@ export class Node {
       case "fs.mkdir":
         void this.onFolderRequest(conn, msg);
         return;
+      case "sandbox.stat":
+      case "sandbox.readChunk":
+        void this.onSandboxFileRequest(conn, msg);
+        return;
       case "node.update":
         void this.onNodeUpdate(conn, msg.id, msg.params);
         return;
@@ -1446,6 +1471,80 @@ export class Node {
             : rpcError(ErrorCode.Internal, "internal error"),
         ),
       );
+    }
+  }
+
+  private async onSandboxFileRequest(
+    conn: Conn,
+    msg: Extract<
+      import("@bokybot/protocol").Inbound<typeof HubToNode>,
+      { method: "sandbox.stat" | "sandbox.readChunk" }
+    >,
+  ): Promise<void> {
+    try {
+      const p = msg.params;
+      const nowMs = this.now();
+      conn.sandboxFileNonces ??= new Map();
+      const seen = conn.sandboxFileNonces;
+      // Lazily prune expired nonces so long-lived connections never permanently lock out.
+      if (seen.size >= 1000) {
+        for (const [k, exp] of seen) {
+          if (exp < nowMs) seen.delete(k);
+        }
+      }
+      if (
+        p.deviceId !== this.identity?.deviceId ||
+        p.expiresAt < nowMs ||
+        p.expiresAt > nowMs + 60_000 ||
+        seen.has(p.nonce) ||
+        seen.size >= 50_000
+      ) {
+        throw new RpcError(ErrorCode.Forbidden, "not allowed");
+      }
+      if (this.joined) {
+        if (
+          !conn.sessionId ||
+          !p.sig ||
+          !(await verify(
+            this.joined.hubPublicKey,
+            sandboxFileSigningInput(msg.method, p, conn.sessionId),
+            p.sig,
+          ))
+        ) {
+          throw new RpcError(ErrorCode.Forbidden, "not allowed");
+        }
+      }
+      if (seen.has(p.nonce)) {
+        throw new RpcError(ErrorCode.Forbidden, "not allowed");
+      }
+      seen.set(p.nonce, p.expiresAt);
+      if (msg.method === "sandbox.stat") {
+        const result = await this.sandboxFiles.stat({
+          sandbox: msg.params.sandbox,
+          paths: msg.params.paths,
+        });
+        this.sendText(
+          conn,
+          encodeResult(HubToNode, msg.method, msg.id, result),
+        );
+      } else {
+        const result = await this.sandboxFiles.readChunk({
+          sandbox: msg.params.sandbox,
+          relPath: msg.params.relPath,
+          offset: msg.params.offset,
+          length: msg.params.length,
+        });
+        this.sendText(
+          conn,
+          encodeResult(HubToNode, msg.method, msg.id, result),
+        );
+      }
+    } catch (error) {
+      const rpcErr =
+        error instanceof RpcError
+          ? error
+          : new RpcError(ErrorCode.Internal, "sandbox file request failed");
+      this.sendText(conn, encodeError(msg.id, rpcErr));
     }
   }
 

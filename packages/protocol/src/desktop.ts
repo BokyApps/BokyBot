@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { LIMITS, Timestamp, UntrustedLabel } from "./common.ts";
-import { DesktopBoxId, DeviceId } from "./ids.ts";
+import { type BotId, DesktopBoxId, DeviceId, type UserId } from "./ids.ts";
+import { sha256Hex } from "./signing.ts";
 
 /*
  * RD-02: a desktop box a person can open, and that a bot can drive.
@@ -30,6 +31,31 @@ export const DESKTOP_INNER_PORT = 3000;
 export const DESKTOP_DISPLAY = ":1";
 /** How many boxes one device may hold at once. */
 export const DESKTOP_MAX_BOXES = 4;
+/** Maximum per-(userId, botId) sandbox desktop boxes one node may hold at once. */
+export const DESKTOP_MAX_SANDBOX_BOXES = 16;
+/** Prefix distinguishing per-(userId, botId) isolated sandbox desktop boxes from host device boxes. */
+export const SANDBOX_DESKTOP_BOX_PREFIX = "dsb_sb";
+
+/** True when `boxId` is a deterministic per-(userId, botId) sandbox desktop box id. */
+export function isSandboxDesktopBoxId(boxId: string): boolean {
+  return /^dsb_sb[0-9a-f]{20}$/.test(boxId);
+}
+
+/**
+ * Deterministic, collision-resistant `DesktopBoxId` strictly scoped to `(userId, botId)`.
+ * Keeps every user's sandboxed bot desktop container, volume, network, and browser profile
+ * isolated from host device desktops and from every other user or bot.
+ */
+export async function sandboxDesktopBoxId(
+  botId: BotId,
+  userId?: UserId,
+): Promise<DesktopBoxId> {
+  const input = new TextEncoder().encode(
+    `bokybot-sandbox-desktop-v1:${userId ?? ""}:${botId}`,
+  );
+  const hex = await sha256Hex(input);
+  return `${SANDBOX_DESKTOP_BOX_PREFIX}${hex.slice(0, 20)}` as DesktopBoxId;
+}
 /** How long a box may sit with no viewer and no bot action before it stops (volume kept). */
 export const DESKTOP_IDLE_STOP_MS = 30 * 60_000;
 /** The desktop cookie's life; it is renewed while a viewer keeps using the box. */
@@ -88,6 +114,8 @@ export const DesktopBoxView = z.object({
    * container runtime refused it"). Never the runtime's own stderr.
    */
   detail: z.string().min(1).max(300).optional(),
+  /** True when this box is an isolated per-(userId, botId) sandbox desktop. */
+  sandbox: z.boolean().optional(),
   createdAt: Timestamp,
   /** The last time a viewer or a bot used it (the idle timer's anchor). */
   lastUsedAt: Timestamp.optional(),
@@ -174,8 +202,11 @@ export const MAX_MESSAGE_DESKTOPS = 4;
  * `POST /desktop/session` so device ownership and box state are enforced.
  */
 export const MessageDesktop = z.object({
-  deviceId: DeviceId,
+  /** Host device id; omitted for sandbox-linked desktops so non-owners never see the Sandbox Host id. */
+  deviceId: DeviceId.optional(),
   boxId: DesktopBoxId,
+  /** True when this desktop is the bot's own isolated sandbox desktop box. */
+  sandbox: z.boolean().optional(),
   /** Human-readable device label captured when the reply was created. */
   deviceName: UntrustedLabel.min(1).optional(),
 });

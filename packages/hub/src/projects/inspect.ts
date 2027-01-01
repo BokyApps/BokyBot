@@ -135,7 +135,7 @@ export interface DesktopHelpLookup {
     conversationId: ConversationId,
   ): ReadonlyArray<{
     id: string;
-    deviceId: DeviceId;
+    deviceId?: DeviceId | undefined;
     reason: string;
     status: string;
     createdAt: number;
@@ -381,9 +381,15 @@ export function inspectTaskSnapshot(
   ) ?? []) {
     pendingPrompts.push({
       kind: "desktop_help",
-      summary: cleanLine(h.reason || `Desktop handoff on ${h.deviceId}`, 200),
+      summary: cleanLine(
+        h.reason ||
+          (h.deviceId
+            ? `Desktop handoff on ${h.deviceId}`
+            : "Sandbox desktop handoff"),
+        200,
+      ),
       status: cleanLine(h.status, 32),
-      deviceId: h.deviceId,
+      ...(h.deviceId !== undefined ? { deviceId: h.deviceId } : {}),
       waitingSeconds: Math.max(0, Math.floor((at - h.createdAt) / 1000)),
       expiresAt: new Date(h.expiresAt).toISOString(),
     });

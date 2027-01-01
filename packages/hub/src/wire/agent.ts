@@ -113,6 +113,7 @@ import {
   hubSendFolders,
 } from "../runtimes/folders.ts";
 import { runtimeLimits } from "../runtimes/limits.ts";
+import { createSandboxFileBridge } from "../sandbox/file-bridge.ts";
 import { skillReadTool } from "../skills/index.ts";
 import type { EventInput } from "../stream/index.ts";
 import { thinkTool, todoTool, webFetchTool } from "../tools/index.ts";
@@ -143,6 +144,9 @@ export interface WireAgentDeps extends WireContext {
   hubKey: WireNodes["hubKey"];
   browserHelp: WireNodes["browserHelp"];
   desktopHelp: WireNodes["desktopHelp"];
+  desktop: WireNodes["desktop"];
+  resolveSandboxHost: WireNodes["resolveSandboxHost"];
+  publicOrigin: WireNodes["publicOrigin"];
   screenPreview?: WireNodes["screenPreview"];
   terminalSessions: WireNodes["terminalSessions"];
   capabilities: WireCapabilities;
@@ -710,6 +714,12 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     changePowerNeedsStepUp(call.tool, call.args, configState, userId),
   );
 
+  const sandboxFileBridge = createSandboxFileBridge({
+    resolveHost: deps.resolveSandboxHost,
+    sign: (input) => deps.hubKey.sign(input),
+    now,
+  });
+
   const hubTools = [
     ...configToolObjects,
     ...bossRecipes.tools,
@@ -734,6 +744,12 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
           deny: sandbox.deny,
           allow: sandbox.allowRead ?? [],
         };
+      },
+      sandboxFiles: {
+        stat: (userId, bot, paths) =>
+          sandboxFileBridge.stat(userId, bot.id, paths),
+        readStream: (userId, bot, relPath, size) =>
+          sandboxFileBridge.readStream(userId, bot.id, relPath, size),
       },
       attachments,
       maxBytes: config.fileMaxBytes,
@@ -1009,6 +1025,9 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       projects.hasPendingCheckin(userId, taskId),
     browserHelp,
     desktopHelp,
+    resolveSandboxHost: deps.resolveSandboxHost,
+    publicOrigin: deps.publicOrigin,
+    registerSandboxDesktop: (entry) => deps.desktop.registerSandboxBox(entry),
     computerUse,
     ...(screenPreview ? { screenPreview } : {}),
     hasActiveScreenSession: (userId, deviceId, conversationId) =>

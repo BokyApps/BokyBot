@@ -169,6 +169,7 @@ export interface ToolSpec {
 /** The tools a node reports on `node.hello` (N-04). */
 export const TOOL_SPECS: readonly ToolSpec[] = [
   { name: "git", commands: ["git"] },
+  { name: "podman", commands: ["podman"] },
   { name: "docker", commands: ["docker"] },
   { name: "node", commands: ["node"] },
   { name: "python", commands: ["python3", "python"] },
@@ -699,6 +700,20 @@ export async function collectDeviceInfo(
     options.selfUpdate === false
       ? undefined
       : await collectSelfUpdateInfo(options.selfUpdate ?? hostSelfUpdateProbe);
+  const shells = detectShells(shellCandidates(platform, env), probe);
+  const detectedTools = await detectTools(
+    TOOL_SPECS,
+    probe,
+    options.probeTimeoutMs ?? PROBE_TIMEOUT_MS,
+    options.now ?? monotonicNow,
+  );
+  const hasPodman = detectedTools.some((t) => t.name === "podman");
+  const hasDocker = detectedTools.some((t) => t.name === "docker");
+  const containerRuntime: "podman" | "docker" | null = hasPodman
+    ? "podman"
+    : hasDocker
+      ? "docker"
+      : null;
   return DeviceInfo.parse({
     os,
     osVersion: cleanLabel(release()),
@@ -706,14 +721,10 @@ export async function collectDeviceInfo(
     hostname: cleanLabel(hostname()),
     username: cleanLabel(username()),
     homeDir: cleanLabel(homedir(), 1024),
-    shells: detectShells(shellCandidates(platform, env), probe),
-    tools: await detectTools(
-      TOOL_SPECS,
-      probe,
-      options.probeTimeoutMs ?? PROBE_TIMEOUT_MS,
-      options.now ?? monotonicNow,
-    ),
+    shells,
+    tools: detectedTools,
     nodeVersion: cleanLabel(NODE_VERSION),
+    containerRuntime,
     desktop: {
       session: desktop.session,
       ...(desktop.name ? { name: cleanLabel(desktop.name, 64) } : {}),

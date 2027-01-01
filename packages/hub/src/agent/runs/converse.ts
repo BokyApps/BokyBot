@@ -166,6 +166,7 @@ export interface ExecuteApiConversationParams {
   access?: RunAccess | undefined;
   ownOnline: DeviceHandle[];
   devicePrompt: string;
+  sandboxAvailable?: boolean;
   reach: string;
   skillsSection: string;
   pinnedWiki?: string;
@@ -215,6 +216,7 @@ export async function executeApiConversation(
     llmTools,
     ownOnline,
     devicePrompt,
+    sandboxAvailable,
     reach,
     skillsSection,
     pinnedWiki,
@@ -445,6 +447,9 @@ export async function executeApiConversation(
     ...(pinnedWiki ? { pinnedWiki } : {}),
     tools: enabled.map((s) => s.name),
     ...(primaryBotName ? { primaryBotName } : {}),
+    ...((sandboxAvailable ?? params.access?.prepared().sandboxAvailable)
+      ? { sandboxAvailable: true }
+      : {}),
     now,
   });
   const messages: LlmMessage[] = [

@@ -23,7 +23,7 @@ export class DesktopOpenError extends Error {
 }
 
 export interface OpenDesktopOptions {
-  deviceId: DeviceId;
+  deviceId?: DeviceId | undefined;
   boxId: DesktopBoxId;
   /** The Hub's origin for a client that isn't served by it. Default this page's origin. */
   baseUrl?: string;
@@ -44,7 +44,9 @@ export async function openDesktop(
       credentials: "same-origin",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        deviceId: options.deviceId,
+        ...(options.deviceId !== undefined
+          ? { deviceId: options.deviceId }
+          : {}),
         boxId: options.boxId,
       }),
     });

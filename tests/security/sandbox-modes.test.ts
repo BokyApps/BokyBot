@@ -97,8 +97,8 @@ const hostOnlyTools = [
     risk: "exec",
   }),
   defineTool({
-    name: "browser",
-    description: "Drive a browser on the device.",
+    name: "terminal_open",
+    description: "Open an interactive terminal on the host device.",
     params: thinkDef.params,
     targetable: true,
     risk: "exec",
@@ -731,7 +731,12 @@ describe("the effective mode at dispatch (SB-03, INV-26)", () => {
       {
         tool: "sandbox",
         args: { command: "cat ~/.ssh/id_ed25519" },
-        sandbox: { bot: h.alice.bot.id, roots: [] },
+        sandbox: {
+          bot: h.alice.bot.id,
+          user: h.alice.user.id,
+          roots: [],
+          isolated: true,
+        },
       },
     ]);
     // The audit row still names what the model asked for, and the mode it ran in.
@@ -750,7 +755,12 @@ describe("the effective mode at dispatch (SB-03, INV-26)", () => {
     expect(h.sent).toEqual([
       expect.objectContaining({
         tool: "sandbox",
-        sandbox: { bot: h.alice.bot.id, roots: [] },
+        sandbox: {
+          bot: h.alice.bot.id,
+          user: h.alice.user.id,
+          roots: [],
+          isolated: true,
+        },
       }),
     ]);
     expect(h.audit()).toContainEqual(
@@ -804,6 +814,7 @@ describe("the effective mode at dispatch (SB-03, INV-26)", () => {
         args: { path: "/srv/projects" },
         sandbox: {
           bot: h.alice.bot.id,
+          user: h.alice.user.id,
           roots: [
             { path: "/srv/projects", ro: false },
             { path: "/srv/docs", ro: true },
@@ -839,6 +850,7 @@ describe("the effective mode at dispatch (SB-03, INV-26)", () => {
         },
         sandbox: {
           bot: h.alice.bot.id,
+          user: h.alice.user.id,
           roots: [
             { path: "/srv/projects", ro: false },
             { path: "/srv/docs", ro: true },
@@ -879,7 +891,12 @@ describe("the effective mode at dispatch (SB-03, INV-26)", () => {
       {
         tool: "sandbox",
         args: { command: "cat ~/.ssh/id_ed25519" },
-        sandbox: { bot: h.alice.bot.id, roots: [] },
+        sandbox: {
+          bot: h.alice.bot.id,
+          user: h.alice.user.id,
+          roots: [],
+          isolated: true,
+        },
       },
     ]);
     expect(h.audit()).toContainEqual(
@@ -905,7 +922,12 @@ describe("the effective mode at dispatch (SB-03, INV-26)", () => {
       expect.objectContaining({
         tool: "sandbox",
         args: { command: "cat ~/.ssh/id_ed25519" },
-        sandbox: { bot: h.alice.bot.id, roots: [] },
+        sandbox: {
+          bot: h.alice.bot.id,
+          user: h.alice.user.id,
+          roots: [],
+          isolated: true,
+        },
       }),
     ]);
     expect(h.audit()).toContainEqual(

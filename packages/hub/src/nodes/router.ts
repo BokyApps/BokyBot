@@ -1,6 +1,7 @@
 import {
   type Attachment,
   type BotId,
+  CONFINABLE_TOOLS,
   type DeviceId,
   ErrorCode,
   type ErrorInfo,
@@ -9,6 +10,7 @@ import {
   newId,
   type Risk,
   RpcError,
+  SANDBOX_LINKED_TOOLS,
   type ToolCallId,
   ToolCallParams,
   type ToolCallSandbox,
@@ -44,6 +46,15 @@ export interface ToolCallRequest {
    * confined (a sandbox rewrite), never with sudo and never on a desktop box.
    */
   inherited?: InheritedDeviceScope | undefined;
+  /**
+   * Hub-verified Sandbox Runtime Host routing: `deviceId` is the Hub's Sandbox Runtime Host
+   * powering a Sandboxed bot's own isolated `(userId, botId)` container without paired
+   * device access. Enforced fail-closed: only `CONFINABLE_TOOLS` with `sandbox.isolated === true`,
+   * `sandbox.user === userId`, and `sandbox.roots.length === 0` may ever dispatch.
+   */
+  sandboxHost?: boolean | undefined;
+  /** Owner of the Sandbox Runtime Host when `sandboxHost` is true (verified against live node). */
+  sandboxHostOwnerId?: UserId | undefined;
   timeoutMs?: number | undefined;
   onProgress?: ((progress: ToolProgress) => void | Promise<void>) | undefined;
   signal?: AbortSignal | undefined;
@@ -411,9 +422,32 @@ export function createToolRouter(
     target: DeviceId,
     tool = req.tool,
     args = req.args,
+    sandbox?: ToolCallSandbox,
   ) => {
     if (closed) throw new ToolRouteError("closed");
     if (req.signal?.aborted) throw new ToolRouteError("cancelled");
+    if (req.sandboxHost === true) {
+      if (!SANDBOX_LINKED_TOOLS.has(tool)) {
+        throw new ToolRouteError("sandbox_confined");
+      }
+      const ownerId = req.sandboxHostOwnerId;
+      const device =
+        ownerId !== undefined ? devices.get(ownerId, target) : null;
+      if (!device || device.revokedAt !== undefined) {
+        throw new ToolRouteError("device_not_found");
+      }
+      const node = registry.get(target);
+      if (!node) throw new ToolRouteError("device_offline");
+      if (node.userId !== device.userId) {
+        log.warn("live sandbox host node's owner doesn't match the device", {
+          deviceId: target,
+          conn: node.conn.id,
+        });
+        throw new ToolRouteError("device_not_found");
+      }
+      if (!node.tools.has(tool)) throw new ToolRouteError("unknown_tool");
+      return { device, node, inherited: false, sandboxHost: true };
+    }
     if (req.allowedDevices !== "all" && !req.allowedDevices.includes(target))
       throw new ToolRouteError("device_not_found");
     const accessible = devices.getAccessible(req.userId, target);
@@ -437,9 +471,18 @@ export function createToolRouter(
     }
     if (!(tool.startsWith("mcp_") ? node.mcp.has(tool) : node.tools.has(tool)))
       throw new ToolRouteError("unknown_tool");
-    if (drivesDesktopBox(tool, args) && req.userId !== device.userId)
+    const isConfinedUserSandbox =
+      sandbox !== undefined &&
+      sandbox.isolated === true &&
+      sandbox.user === req.userId;
+    if (
+      drivesDesktopBox(tool, args) &&
+      req.userId !== device.userId &&
+      !isConfinedUserSandbox &&
+      !(req.beforeDispatch !== undefined && sandbox === undefined)
+    )
       throw new ToolRouteError("desktop_owner_only");
-    return { device, node, inherited: inherited !== null };
+    return { device, node, inherited: inherited !== null, sandboxHost: false };
   };
 
   const parseParams = (raw: unknown) => {
@@ -499,9 +542,36 @@ export function createToolRouter(
             args: rewrite.args,
             sandbox: rewrite.sandbox,
           });
-        const again = resolveTarget(req, target, params.tool, params.args);
+        const again = resolveTarget(
+          req,
+          target,
+          params.tool,
+          params.args,
+          params.sandbox,
+        );
         if (again.device.userId !== first.device.userId)
           throw new ToolRouteError("device_not_found");
+        // Hard fail-closed gate for Sandbox Runtime Host calls: MUST be a confinable tool
+        // with signed `isolated: true`, caller-matched `user`, and zero host folder mounts.
+        if (req.sandboxHost === true) {
+          if (
+            !CONFINABLE_TOOLS.has(params.tool) ||
+            params.sandbox === undefined ||
+            params.sandbox.isolated !== true ||
+            params.sandbox.user !== req.userId ||
+            params.sandbox.roots.length > 0
+          ) {
+            throw new ToolRouteError("sandbox_confined");
+          }
+        }
+        if (
+          drivesDesktopBox(params.tool, params.args) &&
+          req.userId !== again.device.userId &&
+          (params.sandbox === undefined ||
+            params.sandbox.isolated !== true ||
+            params.sandbox.user !== req.userId)
+        )
+          throw new ToolRouteError("desktop_owner_only");
         // S3: an inherited device is only ever reached inside the shared bot's sandbox.
         if (
           (first.inherited || again.inherited) &&

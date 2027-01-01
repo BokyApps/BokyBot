@@ -8,9 +8,17 @@ sources: []
 
 ## What it is
 
-A **desktop box** is a small Linux desktop (XFCE, with a browser) running in a container on one
-of your devices. It is for the jobs that need a whole desktop rather than a web page: an app that
-only has a desktop version, or a long manual session where you want to keep working somewhere.
+A **desktop box** is a small Linux desktop (XFCE, with a browser) running in a container. It is
+for the jobs that need a whole desktop rather than a web page: an app that only has a desktop
+version, or a long manual session where you want to keep working somewhere.
+
+- **Sandboxed bots** get their own dedicated, isolated per-`(user, bot)` sandbox desktop box
+  automatically — **zero paired device access needed** (just omit `device`). Its `/work` folder
+  is mounted strictly to that bot's private scratch directory (shared with `sandbox`, `browser`
+  downloads, `files_*`, and `send_file`), and the container is resource-capped (`2 GB` RAM,
+  `512` PIDs, `2` CPUs). When a personal sandboxed bot starts its desktop box, chat shows an
+  **Open sandbox desktop** button.
+- **Full-access bots** on paired devices can start and drive that device's desktop box directly.
 
 You control it directly from the **Desktop** monitor button in the top header of any bot's chat
 window. When no desktop is running, click **Turn on desktop** to start one (creating it on the

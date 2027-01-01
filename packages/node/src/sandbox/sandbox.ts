@@ -87,6 +87,7 @@ import { whichFor } from "../device.ts";
 import {
   confinementFor,
   inside,
+  normalizeSandboxWorkPath,
   type PathContext,
   protectedError,
   resolveToolPath,
@@ -119,7 +120,7 @@ export const CONTAINER_PREFIX = "bokybot-sb-";
 export const sandboxTool = defineTool({
   name: "sandbox",
   description:
-    "Run a command line in a throwaway container via Docker or Podman (default image, /work is the mounted working directory, other folders the run may use are mounted under /mnt, no network unless asked) and return its output and exit code. The container is removed when the command ends. stdin is closed.",
+    "Run a command line in an isolated throwaway container via Docker or Podman (default image, /work is your private scratch working directory, no network unless asked) and return its output and exit code. For a Sandboxed bot, omit `device` to run directly inside your own isolated sandbox without needing any paired device access. The container is removed when the command ends. stdin is closed.",
   params: z.object({
     command: z
       .string()
@@ -784,7 +785,9 @@ async function confinedArgs(
     return { ...rest, strictCwd: true };
   }
   const scratch = confinement.roots[0].path;
-  const where = resolveToolPath(args.cwd ?? "~", { ...ctx, home: scratch });
+  const normalizedCwd =
+    args.cwd !== undefined ? normalizeSandboxWorkPath(args.cwd) : "~";
+  const where = resolveToolPath(normalizedCwd, { ...ctx, home: scratch });
   if (!where.ok) return where.error;
   let real: string;
   try {

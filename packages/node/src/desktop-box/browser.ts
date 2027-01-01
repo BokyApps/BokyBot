@@ -28,6 +28,7 @@ import {
   boxBrowserPortArgv,
   boxBrowserResetArgv,
   boxForwardArgv,
+  hubOrigin,
 } from "./argv.ts";
 import { openCdpBridge, parseDevToolsActivePort } from "./cdp-bridge.ts";
 import { DesktopError, type DesktopManager } from "./manager.ts";
@@ -111,9 +112,39 @@ export function createBoxBrowser(options: BoxBrowserOptions): DesktopBrowser {
     throw new DesktopBrowserError({ code, message });
   };
 
-  const pickBox = async (): Promise<DesktopBoxId> => {
+  const pickBox = async (sandbox?: {
+    boxId: DesktopBoxId;
+    workDir: string;
+    publicOrigin?: string | undefined;
+  }): Promise<DesktopBoxId> => {
     if ((await manager.runtime()) === null) fail("no_runtime", NO_RUNTIME);
     await manager.reconcile();
+    if (sandbox !== undefined) {
+      if (sandbox.publicOrigin !== undefined) {
+        try {
+          manager.setHubOrigin(hubOrigin(sandbox.publicOrigin));
+        } catch {
+          // Ignore invalid origin; manager keeps its own safe Hub origin.
+        }
+      }
+      const existing = manager.sandboxView(sandbox.boxId);
+      if (existing?.state === "running") {
+        manager.touch(sandbox.boxId);
+        return sandbox.boxId;
+      }
+      try {
+        await manager.startSandbox(sandbox.boxId, sandbox.workDir);
+      } catch (error) {
+        if (error instanceof DesktopError) {
+          fail(`desktop_${error.code}`, error.message);
+        }
+        fail(
+          "desktop_failed",
+          "The sandbox desktop box could not start. Try again.",
+        );
+      }
+      return sandbox.boxId;
+    }
     const boxes = manager.views();
     const running = boxes.filter((box) => box.state === "running");
     if (running.length > 1) fail("ambiguous_desktop", SEVERAL_RUNNING);
@@ -191,6 +222,7 @@ export function createBoxBrowser(options: BoxBrowserOptions): DesktopBrowser {
     target: { port: number; wsPath: string },
     timeoutMs: number,
     signal: AbortSignal,
+    downloadPath?: string,
   ): Promise<BrowserContext | null> => {
     if (signal.aborted) cancelled();
     let bridge: Awaited<ReturnType<typeof openCdpBridge>>;
@@ -233,24 +265,52 @@ export function createBoxBrowser(options: BoxBrowserOptions): DesktopBrowser {
       await bridge.close();
       cancelled();
     }
-    return adapt(browser, {
+    if (downloadPath !== undefined) {
+      try {
+        const cdp = await (
+          browser as unknown as {
+            newBrowserCDPSession?: () => Promise<{
+              send(
+                method: string,
+                params?: Record<string, unknown>,
+              ): Promise<unknown>;
+              detach?: () => Promise<void>;
+            }>;
+          }
+        ).newBrowserCDPSession?.();
+        if (cdp) {
+          await cdp.send("Browser.setDownloadBehavior", {
+            behavior: "allow",
+            downloadPath,
+            eventsEnabled: false,
+          });
+          await cdp.detach?.().catch(() => {});
+        }
+      } catch {
+        // Best effort: XDG_DOWNLOAD_DIR=/work is also configured on the sandbox container.
+      }
+    }
+    const adapted = adapt(browser, {
       tabId: botTabs.get(id),
       onTab: (tabId) => {
         botTabs.set(id, tabId);
       },
       release: () => bridge.close(),
     });
+    adapted.boxId = id;
+    return adapted;
   };
 
   return {
-    async open({ timeoutMs, signal }) {
+    async open({ timeoutMs, signal, sandbox }) {
       if (signal.aborted) cancelled();
-      const id = await pickBox();
+      const id = await pickBox(sandbox);
       lastBoxId = id;
       // Starting a stopped box isn't interrupted (the manager owns it), but nothing after it
       // runs for a cancelled call.
       if (signal.aborted) cancelled();
       manager.touch(id);
+      const downloadPath = sandbox !== undefined ? "/work" : undefined;
       const existing = await readPort(id, signal);
       if (existing !== null) {
         const context = await attach(
@@ -258,12 +318,13 @@ export function createBoxBrowser(options: BoxBrowserOptions): DesktopBrowser {
           existing,
           Math.min(timeoutMs, 10_000),
           signal,
+          downloadPath,
         );
         if (context !== null) return context;
       }
       if (signal.aborted) cancelled();
       const fresh = await launch(id, signal);
-      const context = await attach(id, fresh, timeoutMs, signal);
+      const context = await attach(id, fresh, timeoutMs, signal, downloadPath);
       if (context === null) fail("browser_unreachable", BROWSER_UNREACHABLE);
       return context as BrowserContext;
     },

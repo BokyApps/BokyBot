@@ -136,7 +136,6 @@ import {
   Run,
   SafetyPreset,
   SandboxMode,
-  SandboxPath,
   SkillCuratorConfig,
   SkillCuratorEntry,
   SkillCuratorProposal,
@@ -283,6 +282,14 @@ import {
   SubscriptionUsage,
 } from "./runtimes.ts";
 import {
+  SandboxHostStatus,
+  SandboxReadChunkParams,
+  SandboxReadChunkResult,
+  SandboxStatParams,
+  SandboxStatResult,
+  ToolCallSandbox,
+} from "./sandbox-files.ts";
+import {
   MAX_TERMINAL_SECRET_CHARS,
   QuarantineStatus,
   SECRET_VALUE_MAX,
@@ -394,20 +401,7 @@ const HelloResult = z.object({
 
 // ── Hub ↔ Node ──────────────────────────────────────────────────────────────────
 
-/**
- * How a `sandboxed` or `scoped` call is confined (SB-03, INV-26). The Hub sets it from the
- * run's effective mode, never from a model argument; absent, the call runs as the node's own
- * user (`host`). A node runs `shell` work in the `sandbox` tool with the bot's own scratch
- * folder as `/work`, and keeps `files_*` under that folder and `roots` (writing only where
- * `ro` is false), each re-checked after `realpath`.
- */
-export const ToolCallSandbox = z.object({
-  /** Whose scratch folder: the node keeps one per bot. */
-  bot: BotId,
-  /** The bot's `scoped` folders on this device. Empty for `sandboxed`. */
-  roots: z.array(SandboxPath.omit({ device: true })).max(LIMITS.list),
-});
-export type ToolCallSandbox = z.infer<typeof ToolCallSandbox>;
+export { ToolCallSandbox };
 
 export const ToolCallParams = z.object({
   callId: ToolCallId,
@@ -868,6 +862,16 @@ export const HubToNode = {
     ListDirsResult,
   ),
   "fs.mkdir": request(MkdirParams.extend(FolderProof.shape), MkdirResult),
+  /**
+   * Signed Hub→Node scratch file listing for `send_file` on a Sandbox Runtime Host.
+   * Strictly confined node-side to the bot's own `(userId, botId)` scratch folder.
+   */
+  "sandbox.stat": request(SandboxStatParams, SandboxStatResult),
+  /**
+   * Signed Hub→Node chunked scratch file read for `send_file` on a Sandbox Runtime Host.
+   * Strictly confined node-side to the bot's own `(userId, botId)` scratch folder.
+   */
+  "sandbox.readChunk": request(SandboxReadChunkParams, SandboxReadChunkResult),
   /**
    * NU-01: replace this node's binary with the Hub's build named `targetName`, whose digest is
    * `sha256`. Signed by the Hub key the node pinned, over `nodeUpdateSigningInput` with this
@@ -3995,6 +3999,8 @@ export const ClientToHub = {
     z.object({ key: RuntimeConfigKey, value: ConfigSettingValue }),
     HubConfigDiagnostics,
   ),
+  /** Live Hub Sandbox Runtime Host status and container-capable candidate devices (owner only). */
+  "sandbox.host.status": request(z.object({}), SandboxHostStatus),
   /** Current Hub software update state (owner only). */
   "hub.update.status": request(z.object({}), HubUpdateStatus),
   /** Starts an immediate Hub software update scan (owner only). */

@@ -12,6 +12,7 @@ import type {
   ClientToHub,
   ConversationExternalApp,
   ConversationId,
+  DesktopBoxId,
   DesktopHelpCall,
   DeviceId,
   ErrorInfo,
@@ -61,6 +62,7 @@ import type {
 import type { Quarantine } from "../../quarantine/index.ts";
 import type { RuntimeRegistry } from "../../runtimes/index.ts";
 import type { RuntimeLimits } from "../../runtimes/limits.ts";
+import type { ResolvedSandboxHost } from "../../sandbox/host.ts";
 import type { RunSudoStore } from "../../secrets/sudo-store.ts";
 import type { Skill } from "../../skills/index.ts";
 import type { Storage } from "../../storage/index.ts";
@@ -341,9 +343,22 @@ export interface AgentLoopOptions {
     endCall(callId: ToolCallId): void;
   };
   desktopHelp?: {
-    registerCall(call: DesktopHelpCall): void;
+    registerCall(
+      call: DesktopHelpCall & { expectedBoxId?: DesktopBoxId | undefined },
+    ): void;
     endCall(callId: ToolCallId): void;
   };
+  /** Resolves the Hub Sandbox Runtime Host powering isolated containers for Sandboxed bots. */
+  resolveSandboxHost?: (callerUserId?: UserId) => ResolvedSandboxHost;
+  /** Hub's public page origin for sandbox desktop box Selkies viewer origins. */
+  publicOrigin?: () => string | undefined;
+  /** Registers an isolated per-(userId, botId) sandbox desktop box for `/desktop/session` auth. */
+  registerSandboxDesktop?: (entry: {
+    boxId: DesktopBoxId;
+    userId: UserId;
+    botId: BotId;
+    deviceId: DeviceId;
+  }) => void;
   computerUse?: ComputerUseResolver | undefined;
   screenPreview?: Pick<ScreenPreviewService, "beginScreenCall"> | undefined;
   hasActiveScreenSession?:

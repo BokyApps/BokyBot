@@ -49,7 +49,7 @@ describe("DesktopLinkList & MessageRow inline Open desktop button", () => {
 
   test("tapping Open desktop mints the box session and opens a new tab", async () => {
     const opened: string[] = [];
-    const minted: Array<{ deviceId: string; boxId: string }> = [];
+    const minted: Array<{ deviceId?: string | undefined; boxId: string }> = [];
     const hilda = { ...f.pc, name: "Hilda", status: "online" as const };
 
     const view = rtl.render(
@@ -125,5 +125,34 @@ describe("DesktopLinkList & MessageRow inline Open desktop button", () => {
     );
     const alert = await view.findByRole("alert");
     expect(alert.textContent).toContain("That desktop is stopped");
+  });
+
+  test("renders Sandbox desktop card without a host deviceId and mints by boxId alone", async () => {
+    const sandboxBox = DesktopBoxId.parse("dsb_sb1234567890abcdef12");
+    const minted: Array<{ deviceId?: string | undefined; boxId: string }> = [];
+    const opened: string[] = [];
+
+    const view = rtl.render(
+      <DesktopLinkList
+        desktops={[{ boxId: sandboxBox, sandbox: true, deviceName: "Sandbox" }]}
+        devices={[]}
+        openBox={async (ref) => {
+          minted.push(ref);
+          return { url: `/desktop/${ref.boxId}/` };
+        }}
+        openWindow={(url) => {
+          opened.push(url);
+          return {} as Window;
+        }}
+      />,
+    );
+
+    expect(view.getByText("Sandbox desktop")).toBeTruthy();
+    const btn = view.getByRole("button", { name: "Open sandbox desktop" });
+    rtl.fireEvent.click(btn);
+    await rtl.waitFor(() => {
+      expect(minted).toEqual([{ boxId: sandboxBox }]);
+      expect(opened).toEqual([`/desktop/${sandboxBox}/`]);
+    });
   });
 });

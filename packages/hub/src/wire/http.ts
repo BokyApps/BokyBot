@@ -52,6 +52,7 @@ import type { ProviderService } from "../providers/index.ts";
 import { runtimeAccountHandler } from "../runtimes/accounts.ts";
 import { runtimeHandler } from "../runtimes/handler.ts";
 import { usageHandler } from "../runtimes/usage.ts";
+import { sandboxHostHandler } from "../sandbox/host.ts";
 import type {
   HubUpdatesService,
   NodeUpdatesService,
@@ -113,6 +114,7 @@ export interface WireHandlerDeps extends WireContext {
   hubKey: WireNodes["hubKey"];
   pairing: WireNodes["pairing"];
   desktop: WireNodes["desktop"];
+  sandboxHostDeps: WireNodes["sandboxHostDeps"];
   agent: WireAgent;
   providers: ProviderService;
   runtimes: WireRuntimes;
@@ -297,6 +299,10 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
       validateSettings: deps.boot.validateConfigSettings,
       stepUp: (conn) => assertRecentAuth(conn, authDeps),
       now,
+    }),
+    sandboxHostHandler({
+      ...deps.sandboxHostDeps,
+      storage,
     }),
   );
   const stepUpState: StepUpState = {

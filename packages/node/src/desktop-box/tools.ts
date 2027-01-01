@@ -18,13 +18,17 @@
  * `ask_person` hands the box to the run's owner through the Hub and answers one fixed
  * sentence — nothing the person does inside the desktop comes back.
  */
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import {
   DESKTOP_HELP_DONE,
   DESKTOP_HELP_TIMEOUT,
   type DesktopBoxId,
   type DesktopBoxView,
+  sandboxDesktopBoxId,
 } from "@bokybot/protocol";
 import { RefStore } from "../a11y/index.ts";
+import { confinementFor, type PathContext } from "../files/paths.ts";
 import type { Node } from "../node.ts";
 import type { ToolArgs, ToolContext, ToolOutput } from "../registry.ts";
 import {
@@ -32,6 +36,7 @@ import {
   executeDesktopBatch,
   pngSize,
 } from "./actions.ts";
+import { hubOrigin } from "./argv.ts";
 import { desktopTool } from "./def.ts";
 import { type DesktopHandoffResult, waitForDesktopHandoff } from "./handoff.ts";
 import { DesktopError, type DesktopManager } from "./manager.ts";
@@ -58,6 +63,14 @@ export interface DesktopBoxToolOptions {
   refStore?: RefStore;
   /** Optional redactor hook for belt-and-suspenders snapshot sanitization. */
   redact?: (text: string) => string;
+  /** Home directory for confined per-(userId, botId) sandbox scratch folders. */
+  home?: string;
+  /** Platform for sandbox scratch path resolution. */
+  platform?: NodeJS.Platform;
+  /** Protected node credential paths that a sandbox scratch folder may never overlap. */
+  protectedPaths?: readonly string[];
+  /** Strict descendants of protected paths carved out for workspaces. */
+  allowedSubpaths?: readonly string[];
 }
 
 type DesktopArgs = ToolArgs<typeof desktopTool>;
@@ -154,17 +167,58 @@ export function registerDesktopTool(
   const manager = options.manager;
   const display = options.display ?? ":1";
   const refStore = options.refStore ?? new RefStore();
+  const home = options.home ?? homedir();
+  const platform = options.platform ?? process.platform;
+  const protectedPaths = options.protectedPaths ?? [];
+  const allowedSubpaths = options.allowedSubpaths ?? [];
+
+  const resolveSandboxTarget = async (
+    sandbox: NonNullable<ToolContext["sandbox"]>,
+  ): Promise<
+    | { ok: true; boxId: DesktopBoxId; workDir: string }
+    | { ok: false; result: ToolOutput }
+  > => {
+    const protectedReal = protectedPaths.map((entry) => {
+      try {
+        return realpathSync(entry);
+      } catch {
+        return entry;
+      }
+    });
+    const pathCtx: PathContext = {
+      home,
+      platform,
+      pid: process.pid,
+      protectedPaths,
+      allowedSubpaths,
+    };
+    // Desktop boxes mount ONLY the bot's own isolated scratch folder at `/work`.
+    const confined = await confinementFor(
+      { ...sandbox, roots: [] },
+      pathCtx,
+      protectedReal,
+    );
+    if ("code" in confined) {
+      return { ok: false, result: fail(confined.code, confined.message) };
+    }
+    if (sandbox.publicOrigin !== undefined) {
+      try {
+        manager.setHubOrigin(hubOrigin(sandbox.publicOrigin));
+      } catch {
+        // Ignore invalid origin; manager keeps its own safe Hub origin.
+      }
+    }
+    const boxId = await sandboxDesktopBoxId(sandbox.bot, sandbox.user);
+    return { ok: true, boxId, workDir: confined.roots[0].path };
+  };
 
   node.registerTool(
     desktopTool,
     async (args: DesktopArgs, ctx: ToolContext) => {
-      if (ctx.sandbox) {
-        return fail(
-          "sandboxed",
-          "The desktop tool runs on the device, so it is not offered in a sandboxed run.",
-        );
-      }
       try {
+        if (ctx.sandbox) {
+          return await actSandboxed(args, ctx, ctx.sandbox);
+        }
         return await act(args, ctx);
       } catch (error) {
         if (error instanceof DesktopError) {
@@ -177,6 +231,155 @@ export function registerDesktopTool(
       }
     },
   );
+
+  async function actSandboxed(
+    args: DesktopArgs,
+    ctx: ToolContext,
+    sandbox: NonNullable<ToolContext["sandbox"]>,
+  ): Promise<ToolOutput> {
+    const resolved = await resolveSandboxTarget(sandbox);
+    if (!resolved.ok) return resolved.result;
+    const { boxId, workDir } = resolved;
+
+    if (args.boxId !== undefined && args.boxId !== boxId) {
+      return fail(
+        "not_found",
+        "There is no desktop with that name in this sandbox.",
+      );
+    }
+
+    if (args.action === "status") {
+      if ((await manager.runtime()) === null) {
+        return { status: "ok", output: NO_RUNTIME };
+      }
+      await manager.reconcile();
+      const box = manager.sandboxView(boxId);
+      if (!box) {
+        return {
+          status: "ok",
+          output:
+            "No sandbox desktop has been started yet. Call start to launch your isolated desktop box.",
+        };
+      }
+      const progress =
+        box.state === "pulling" && box.progress !== undefined
+          ? `, ${box.progress}% downloaded`
+          : "";
+      return {
+        status: "ok",
+        output: `Sandbox desktop:\n- ${box.id}: ${box.state}${progress}`,
+      };
+    }
+
+    if ((await manager.runtime()) === null) {
+      return fail("no_runtime", NO_RUNTIME);
+    }
+    await manager.reconcile();
+
+    if (args.action === "start") {
+      return await startSandboxBox(boxId, workDir, ctx);
+    }
+    if (args.action === "open") {
+      const existing = manager.sandboxView(boxId);
+      if (existing?.state === "running") {
+        manager.touch(boxId);
+        return ok(
+          `The desktop is running (${boxId}). An Open desktop button is shown to the user right in chat. ` +
+            "To pause and wait while the person finishes something themselves " +
+            "(a CAPTCHA, a 2FA code, a sign-in), call ask_person with a one-line reason.",
+        );
+      }
+      return await startSandboxBox(boxId, workDir, ctx);
+    }
+    if (args.action === "ask_person") {
+      return await askPersonForBox(boxId, args.reason, ctx, true);
+    }
+
+    const existing = manager.sandboxView(boxId);
+    if (existing?.state !== "running") {
+      return fail(
+        "not_found",
+        "Your sandbox desktop is not running yet. Call start first, then try again.",
+      );
+    }
+    manager.touch(boxId);
+
+    const actionDeps = {
+      manager,
+      boxId,
+      display,
+      callId: ctx.callId,
+      signal: ctx.signal,
+      screenshotDir: options.screenshotDir,
+      refStore,
+      redact: options.redact,
+    };
+
+    if (args.action === "batch") {
+      if (args.steps === undefined) {
+        return fail("invalid_args", "batch needs 1–8 steps.");
+      }
+      return await executeDesktopBatch(actionDeps, args.steps);
+    }
+
+    return await executeDesktopAction(actionDeps, {
+      ...args,
+      action: args.action,
+    });
+  }
+
+  async function startSandboxBox(
+    boxId: DesktopBoxId,
+    workDir: string,
+    ctx: ToolContext,
+  ): Promise<ToolOutput> {
+    const existing = manager.sandboxView(boxId);
+    if (existing !== undefined) {
+      if (existing.state === "running") {
+        manager.touch(boxId);
+        return ok(
+          `The desktop is already running (${boxId}). An Open desktop button is shown to the user right in chat.`,
+        );
+      }
+      if (existing.state === "pulling" || existing.state === "starting") {
+        return ok(startProgress(existing));
+      }
+    }
+    const settled = manager
+      .startSandbox(boxId, workDir)
+      .then((box) => ({ ready: true as const, box }))
+      .catch((error: unknown) => ({ error }));
+    const waitMs = options.startWaitMs ?? DEFAULT_START_WAIT_MS;
+    const outcome = await Promise.race([
+      settled,
+      waitOrAbort(waitMs, ctx.signal).then(() => undefined),
+    ]);
+    if (outcome === undefined) {
+      const settling = manager.sandboxView(boxId);
+      if (settling !== undefined && settling.state === "error") {
+        return fail("start_failed", "The desktop did not start. Check status.");
+      }
+      return ok(
+        settling === undefined
+          ? "The desktop box is still starting. Call status to check on it."
+          : startProgress(settling),
+      );
+    }
+    if ("error" in outcome) {
+      if (outcome.error instanceof DesktopError) {
+        return fail(outcome.error.code, outcome.error.message);
+      }
+      return fail(
+        "start_failed",
+        "The desktop did not start. Nothing changed.",
+      );
+    }
+    manager.touch(boxId);
+    return ok(
+      `The desktop box is running (${boxId}). An Open desktop button is shown to the user right in chat, ` +
+        "or you can work it with screenshot, click, type, key and scroll. Files in /work are shared with your sandbox and send_file.",
+    );
+  }
 
   async function act(args: DesktopArgs, ctx: ToolContext): Promise<ToolOutput> {
     if (args.action === "status") {
@@ -343,20 +546,26 @@ export function registerDesktopTool(
    * idle-exempt hold around the wait (PR #524 round 1: one try/finally releases it on every
    * path out — Done, Cancel, the window, a refused ask, a cancelled run).
    */
-  async function askPerson(
-    args: Pick<DesktopArgs, "boxId" | "reason">,
+  async function askPersonForBox(
+    id: DesktopBoxId,
+    reason: string | undefined,
     ctx: ToolContext,
+    sandboxed: boolean,
   ): Promise<ToolOutput> {
-    if (args.reason === undefined)
+    if (reason === undefined)
       return fail("invalid_args", "ask_person needs a one-line reason.");
     const handoff = ctx.desktop;
     if (handoff === undefined)
       return fail("unsupported", "this node cannot ask a person");
-    const picked = pickBox(manager, args.boxId);
-    if (!picked.ok) return picked.result;
-    const id = picked.box.id as DesktopBoxId;
-    // The box is about to be the person's: the idle sweep must not stop it mid-hand-off,
-    // and the rest of the wait is under the ten-minute window anyway.
+    if (sandboxed) {
+      const box = manager.sandboxView(id);
+      if (box?.state !== "running") {
+        return fail(
+          "not_found",
+          "Your sandbox desktop is not running yet. Call start first, then try again.",
+        );
+      }
+    }
     manager.touch(id);
     options.onHandoffActive?.(id, true);
     let result: DesktopHandoffResult;
@@ -364,7 +573,7 @@ export function registerDesktopTool(
       result = await waitForDesktopHandoff({
         handoff,
         boxId: id,
-        reason: args.reason,
+        reason,
         signal: ctx.signal,
       });
     } finally {
@@ -385,5 +594,23 @@ export function registerDesktopTool(
     if (result === "cancelled")
       return fail("cancelled", "The run stopped before the person was asked.");
     return fail("help_expired", DESKTOP_HELP_TIMEOUT);
+  }
+
+  async function askPerson(
+    args: Pick<DesktopArgs, "boxId" | "reason">,
+    ctx: ToolContext,
+  ): Promise<ToolOutput> {
+    if (args.reason === undefined)
+      return fail("invalid_args", "ask_person needs a one-line reason.");
+    if (ctx.desktop === undefined)
+      return fail("unsupported", "this node cannot ask a person");
+    const picked = pickBox(manager, args.boxId);
+    if (!picked.ok) return picked.result;
+    return await askPersonForBox(
+      picked.box.id as DesktopBoxId,
+      args.reason,
+      ctx,
+      false,
+    );
   }
 }
