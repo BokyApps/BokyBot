@@ -57,6 +57,7 @@ class AppUpdateManager(
   private val prefs: KeyValue,
   baseHttpClient: OkHttpClient,
   private val currentVersionCode: Int,
+  private val currentVersionName: String = "",
   private val allowLoopbackHttp: Boolean,
   private val notificationsEnabledProvider: () -> Boolean = { true },
 ) {
@@ -171,7 +172,12 @@ class AppUpdateManager(
         operationMutex.withLock {
           val existing = verifiedCachedApk(release)
           if (existing != null) {
-            _state.value = AppUpdateState.ReadyToInstall(release, existing.absolutePath)
+            _state.value =
+              AppUpdateState.ReadyToInstall(
+                release,
+                existing.absolutePath,
+                isOptionalMaintenance = isOptionalMaintenance(release),
+              )
             launchInstallerOnMain(activity, release, existing)
             return@withLock
           }
@@ -198,7 +204,11 @@ class AppUpdateManager(
     val file = File(apkPath)
     if (!file.isFile || !isSameVerifiedFile(file, release)) {
       pendingInstall = null
-      _state.value = AppUpdateState.Available(release)
+      _state.value =
+        AppUpdateState.Available(
+          release,
+          isOptionalMaintenance = isOptionalMaintenance(release),
+        )
       return
     }
     if (activity.packageManager.canRequestPackageInstalls()) {
@@ -268,20 +278,32 @@ class AppUpdateManager(
       return
     }
 
-    val cached = verifiedCachedApk(release)
-    if (cached != null) {
-      _state.value = AppUpdateState.ReadyToInstall(release, cached.absolutePath)
-      if (fromBackground) maybePostUpdateNotification(hub, release)
+    val optionalMaintenance = isOptionalMaintenance(release)
+    // Suppress passive reminders, notifications, and background pre-downloads for
+    // `a`-level maintenance updates; manual "Check for updates" still reveals and installs them.
+    if (!manual && optionalMaintenance) {
       return
     }
 
-    _state.value = AppUpdateState.Available(release)
+    val cached = verifiedCachedApk(release)
+    if (cached != null) {
+      _state.value =
+        AppUpdateState.ReadyToInstall(
+          release,
+          cached.absolutePath,
+          isOptionalMaintenance = optionalMaintenance,
+        )
+      if (fromBackground && !optionalMaintenance) maybePostUpdateNotification(hub, release)
+      return
+    }
 
-    if (fromBackground) {
+    _state.value = AppUpdateState.Available(release, isOptionalMaintenance = optionalMaintenance)
+
+    if (fromBackground && !optionalMaintenance) {
       maybePostUpdateNotification(hub, release)
     }
 
-    if (_autoDownloadOnWifi.value && isUnmeteredNetwork()) {
+    if (!optionalMaintenance && _autoDownloadOnWifi.value && isUnmeteredNetwork()) {
       downloadAndVerify(release)
     }
   }
@@ -385,7 +407,12 @@ class AppUpdateManager(
       }
 
       cleanupOtherCachedApks(keepVersionCode = release.versionCode)
-      _state.value = AppUpdateState.ReadyToInstall(release, finalFile.absolutePath)
+      _state.value =
+        AppUpdateState.ReadyToInstall(
+          release,
+          finalFile.absolutePath,
+          isOptionalMaintenance = isOptionalMaintenance(release),
+        )
       return finalFile
     } catch (_: Exception) {
       runCatching { partFile.delete() }
@@ -412,7 +439,11 @@ class AppUpdateManager(
     apkFile: File,
   ) {
     if (!apkFile.isFile || !isSameVerifiedFile(apkFile, release)) {
-      _state.value = AppUpdateState.Available(release)
+      _state.value =
+        AppUpdateState.Available(
+          release,
+          isOptionalMaintenance = isOptionalMaintenance(release),
+        )
       return
     }
     if (!activity.packageManager.canRequestPackageInstalls()) {
@@ -428,7 +459,12 @@ class AppUpdateManager(
     }
 
     pendingInstall = null
-    _state.value = AppUpdateState.ReadyToInstall(release, apkFile.absolutePath)
+    _state.value =
+      AppUpdateState.ReadyToInstall(
+        release,
+        apkFile.absolutePath,
+        isOptionalMaintenance = isOptionalMaintenance(release),
+      )
     val uri =
       FileProvider.getUriForFile(
         activity,
@@ -573,6 +609,9 @@ class AppUpdateManager(
       },
     )
   }
+
+  private fun isOptionalMaintenance(release: RemoteApkRelease): Boolean =
+    AppUpdatePolicy.isAOnlyUpdate(currentVersionName, release.versionName)
 
   private fun readAutoDownloadOnWifi(): Boolean = prefs.get(PREF_AUTO_WIFI) != "false"
 

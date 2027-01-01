@@ -90,6 +90,7 @@ class AppContainer(context: Context) {
       prefs = prefs,
       baseHttpClient = baseHttpClient,
       currentVersionCode = BuildConfig.VERSION_CODE,
+      currentVersionName = BuildConfig.VERSION_NAME,
       allowLoopbackHttp = BuildConfig.DEBUG,
       notificationsEnabledProvider = { notifier.isEnabled() },
     )

@@ -113,9 +113,12 @@ inline approvals. See [[bokybot-gateways]].
 
 Updates use a slim decoupled Hub container image (typically sub-60s), with automatic
 **pre-flight migration checks**, **rollback image snapshots**, `/healthz` verification, and
-5-phase live update progress. Device-node binaries ship separately via GitHub Releases
-(`vx.y.z.a` + rolling `node-edge`) with SHA-256 verification and an on-demand Hub cache proxy.
-See [[bokybot-updates-and-architecture]].
+5-phase live update progress. Passive in-app update reminders appear for `z`, `y`, and `x`
+releases (and `main` branch-tracking installs), while tiny `a`-level maintenance updates stay
+quiet and roll into the next regular update unless you pull them manually via **Check for
+updates**. Device-node binaries ship separately via GitHub Releases (`vx.y.z.a` + rolling
+`node-edge`) with SHA-256 verification and an on-demand Hub cache proxy. See
+[[bokybot-updates-and-architecture]].
 
 ## How do I back up?
 

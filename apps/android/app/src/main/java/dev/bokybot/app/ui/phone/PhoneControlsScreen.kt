@@ -332,13 +332,23 @@ private fun UpdatesCard(state: PhoneControlsState, actions: PhoneControlsActions
         AppUpdateState.Idle -> "Updates are checked automatically from your active Hub."
         AppUpdateState.Checking -> "Checking your Hub for updates…"
         is AppUpdateState.UpToDate -> "You're on the latest version your Hub offers."
-        is AppUpdateState.Available -> "Update available: v${update.release.versionName}"
+        is AppUpdateState.Available ->
+          if (update.isOptionalMaintenance) {
+            "Optional maintenance update available: v${update.release.versionName}. It will also be included in the next regular update."
+          } else {
+            "Update available: v${update.release.versionName}"
+          }
         is AppUpdateState.Downloading -> {
           val pct =
             if (update.totalBytes > 0L) ((update.bytesDownloaded * 100L) / update.totalBytes).toInt().coerceIn(0, 100) else 0
           "Downloading v${update.release.versionName} ($pct%)…"
         }
-        is AppUpdateState.ReadyToInstall -> "Ready to install: v${update.release.versionName}"
+        is AppUpdateState.ReadyToInstall ->
+          if (update.isOptionalMaintenance) {
+            "Optional maintenance update ready to install: v${update.release.versionName}"
+          } else {
+            "Ready to install: v${update.release.versionName}"
+          }
         is AppUpdateState.PermissionRequired ->
           "Allow installs from BokyBot in Android settings to finish updating to v${update.release.versionName}."
         is AppUpdateState.Error -> update.message

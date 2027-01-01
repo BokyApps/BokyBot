@@ -40,6 +40,7 @@ import { RuntimeLogin } from "./runtimes.ts";
 import { SecretHandle, SecretQuarantine, SecretRequest } from "./secrets.ts";
 import { UiPreferences } from "./ui-preferences.ts";
 import { VaultItem } from "./vault.ts";
+import { VersionBumpLevel } from "./version.ts";
 
 /*
  * The client event stream (P-01). The Hub appends every event to a per-user log and
@@ -333,6 +334,13 @@ export const HubUpdateStatus = z.object({
   progressMessage: modelText(200).nullable(),
   progress: HubUpdateProgress.nullable().optional(),
   requestId: modelText(64).nullable(),
+  /** Semantic bump level from currentVersion to latestVersion on the release channel. */
+  bumpLevel: VersionBumpLevel.nullable().optional(),
+  /**
+   * Whether passive in-app reminders/badges/banners should be shown for this update.
+   * Suppressed (`false`) for `a`-only maintenance bumps while manual checks still reveal them.
+   */
+  notifyInApp: z.boolean().optional(),
 });
 export type HubUpdateStatus = z.infer<typeof HubUpdateStatus>;
 

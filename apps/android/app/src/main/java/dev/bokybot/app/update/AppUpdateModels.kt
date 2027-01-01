@@ -16,7 +16,10 @@ sealed interface AppUpdateState {
 
   data class UpToDate(val checkedAtMs: Long) : AppUpdateState
 
-  data class Available(val release: RemoteApkRelease) : AppUpdateState
+  data class Available(
+    val release: RemoteApkRelease,
+    val isOptionalMaintenance: Boolean = false,
+  ) : AppUpdateState
 
   data class Downloading(
     val release: RemoteApkRelease,
@@ -27,6 +30,7 @@ sealed interface AppUpdateState {
   data class ReadyToInstall(
     val release: RemoteApkRelease,
     val apkPath: String,
+    val isOptionalMaintenance: Boolean = false,
   ) : AppUpdateState
 
   data class PermissionRequired(

@@ -552,4 +552,143 @@ describe("HubUpdateControl UI", () => {
       q.getByText("Building (3/4): bundling web UI & Hub (abc1234)"),
     ).toBeTruthy();
   });
+
+  test("HubUpdateButton suppresses passive reminder/badge/popup for a-only updates while showing z/y/branch updates", async () => {
+    // Explicit a-only bump with Hub metadata (0.9.0.0 -> 0.9.0.1)
+    const aOnly = makeMockClient(
+      baseStatus({
+        state: "available",
+        channel: "release",
+        currentVersion: "v0.9.0.0",
+        latestVersion: "v0.9.0.1",
+        bumpLevel: "a",
+        notifyInApp: false,
+      }),
+    );
+    const viewA = rtl.render(
+      <HubUpdateButton client={aOnly.client} isOwner={true} rail={false} />,
+    );
+    await rtl.act(async () => {});
+    expect(viewA.container.textContent).toBe("");
+    await rtl.act(async () => rtl.cleanup());
+
+    // Legacy Hub fallback: omits bumpLevel/notifyInApp on 3-part -> 4-part a-only bump (0.8.2 -> 0.8.2.1)
+    const legacyA = makeMockClient(
+      baseStatus({
+        state: "available",
+        channel: "release",
+        currentVersion: "v0.8.2",
+        latestVersion: "v0.8.2.1",
+      }),
+    );
+    const viewLegacyA = rtl.render(
+      <HubUpdateButton client={legacyA.client} isOwner={true} rail={false} />,
+    );
+    await rtl.act(async () => {});
+    expect(viewLegacyA.container.textContent).toBe("");
+    await rtl.act(async () => rtl.cleanup());
+
+    // z-level bump (0.9.0.1 -> 0.9.1.0) DOES show reminder & auto-open dialog
+    const zBump = makeMockClient(
+      baseStatus({
+        state: "available",
+        channel: "release",
+        currentVersion: "v0.9.0.1",
+        latestVersion: "v0.9.1.0",
+        bumpLevel: "z",
+        notifyInApp: true,
+      }),
+    );
+    const viewZ = rtl.render(
+      <HubUpdateButton client={zBump.client} isOwner={true} rail={false} />,
+    );
+    const qZ = rtl.within(viewZ.container);
+    await qZ.findByText("Update available");
+    await rtl.act(async () => rtl.cleanup());
+
+    // Branch channel (main) commit update still shows reminder normally
+    const branchUpdate = makeMockClient(
+      baseStatus({
+        state: "available",
+        channel: "branch",
+        currentVersion: "dev-1111111",
+        currentCommit: "1111111",
+        latestVersion: "main@2222222",
+        latestCommit: "2222222",
+        bumpLevel: null,
+        notifyInApp: true,
+      }),
+    );
+    const viewBranch = rtl.render(
+      <HubUpdateButton
+        client={branchUpdate.client}
+        isOwner={true}
+        rail={false}
+      />,
+    );
+    const qBranch = rtl.within(viewBranch.container);
+    await qBranch.findByText("Update available");
+    await rtl.act(async () => rtl.cleanup());
+
+    // If owner manually starts installing an a-only update, live progress still shows in HubUpdateButton
+    const applyingA = makeMockClient(
+      baseStatus({
+        state: "applying",
+        channel: "release",
+        currentVersion: "v0.9.0.0",
+        latestVersion: "v0.9.0.1",
+        bumpLevel: "a",
+        notifyInApp: false,
+        progressMessage: "Pulling update…",
+        requestId: "req-a-1",
+      }),
+    );
+    const viewApplyingA = rtl.render(
+      <HubUpdateButton client={applyingA.client} isOwner={true} rail={false} />,
+    );
+    const qApplyingA = rtl.within(viewApplyingA.container);
+    await qApplyingA.findByText("Updating…");
+  });
+
+  test("HubUpdatesPanel manual Check for updates reveals optional a-only update and allows installing it", async () => {
+    const m = makeMockClient(
+      baseStatus({
+        state: "idle",
+        channel: "release",
+        currentVersion: "v0.9.0.0",
+        latestVersion: "v0.9.0.0",
+        bumpLevel: "none",
+        notifyInApp: false,
+      }),
+    );
+    m.setCheckResultOverride(
+      baseStatus({
+        state: "available",
+        channel: "release",
+        currentVersion: "v0.9.0.0",
+        latestVersion: "v0.9.0.1",
+        releaseNotes: "Minor copy polish",
+        bumpLevel: "a",
+        notifyInApp: false,
+      }),
+    );
+
+    const view = rtl.render(<HubUpdatesPanel client={m.client} totp={false} />);
+    const q = rtl.within(view.container);
+
+    await q.findByText("Up to date");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Check for updates" }));
+    });
+
+    await q.findByText("Optional update");
+    await q.findByText("Optional maintenance update: v0.9.0.1");
+    expect(q.getByText("Minor copy polish")).toBeTruthy();
+
+    const updateBtn = q.getByRole("button", { name: "Update now" });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(updateBtn);
+    });
+    expect(m.calls).toContain("hub.update.apply");
+  });
 });
