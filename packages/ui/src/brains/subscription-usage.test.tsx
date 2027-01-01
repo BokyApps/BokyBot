@@ -723,6 +723,22 @@ describe("API brain compact 3x4 usage grid", () => {
     expect(view.getAllByRole("columnheader")).toHaveLength(8);
     expect(view.getAllByRole("row")).toHaveLength(8);
 
+    // Cost, Tokens and Cache values share one style; only empty dashes are muted.
+    const valueCells = [...view.container.querySelectorAll("td")].filter((td) =>
+      td.querySelector("bdi"),
+    );
+    expect(valueCells).toHaveLength(24);
+    for (const td of valueCells) {
+      const empty = td.textContent === "—";
+      expect(td.className).toContain("font-normal");
+      expect(td.className).not.toContain("font-medium");
+      expect(td.className).toContain(empty ? "text-muted" : "text-fg");
+      expect(td.className).not.toContain(empty ? "text-fg" : "text-muted");
+    }
+    for (const th of view.getAllByRole("rowheader")) {
+      expect(th.className).toContain("text-muted");
+    }
+
     // All numeric cells use <bdi dir="ltr"> for RTL safety.
     expect(view.container.querySelectorAll('td bdi[dir="ltr"]')).toHaveLength(
       24,

@@ -135,28 +135,20 @@ export function ApiBrainMark({ mark }: { mark: BrainMark }) {
 type MetricRow = {
   label: string;
   format: (window: ApiBrainUsageWindow) => string;
-  cellClass: (empty: boolean) => string;
 };
 
 const METRICS: readonly MetricRow[] = [
-  {
-    label: "Cost",
-    format: formatApiCost,
-    cellClass: (empty) =>
-      empty ? "font-normal text-muted" : "font-medium text-fg",
-  },
-  {
-    label: "Tokens",
-    format: formatApiTokens,
-    cellClass: (empty) =>
-      empty ? "font-normal text-muted" : "font-normal text-fg",
-  },
-  {
-    label: "Cache",
-    format: formatApiCacheHit,
-    cellClass: () => "font-normal text-muted",
-  },
+  { label: "Cost", format: formatApiCost },
+  { label: "Tokens", format: formatApiTokens },
+  { label: "Cache", format: formatApiCacheHit },
 ];
+
+/**
+ * Every metric value reads the same (Sarel 2027-01-01: "Same style for all"); only empty
+ * `—` cells are muted.
+ */
+const valueCellClass = (empty: boolean) =>
+  empty ? "font-normal text-muted" : "font-normal text-fg";
 
 /**
  * Day / Week / Month / Year header cells: small, italic and semibold over a faint hairline
@@ -230,7 +222,7 @@ function ApiBrainTable({ brain }: { brain: ApiBrainUsage }) {
               return (
                 <td
                   key={w.id}
-                  className={`whitespace-nowrap text-end ${metric.cellClass(text === "—")}`}
+                  className={`whitespace-nowrap text-end ${valueCellClass(text === "—")}`}
                 >
                   <bdi dir="ltr">{text}</bdi>
                 </td>
