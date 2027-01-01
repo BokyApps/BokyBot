@@ -650,6 +650,14 @@ body {
   image-rendering: pixelated;
 }
 
+/* Experimental non-pixelated layered Anime avatar (`BotAvatar.tsx`), rendered crisp and smooth. */
+.anime-sprite {
+  background-size: 100% 100%;
+  background-position: center;
+  background-repeat: no-repeat;
+  image-rendering: auto;
+}
+
 /* U-12: a chat message as a pixel speech bubble: a notched 4px ink border, a light-blue
    lower edge, a stepped tail towards the speaker's avatar and a hard drop shadow. The
    bubble is white in both themes, so the text tokens inside it are the light theme's —

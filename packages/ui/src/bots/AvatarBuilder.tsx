@@ -1,13 +1,26 @@
 /**
- * U-12: the pixel avatar builder from Sarel's POC (2026-10-12), in the bot form: a preview
- * with its state sheet, one drawer per part, and the preset shelf. It edits a set of parts;
- * the form saves them as the bot's `preset:px1-…` code (`pixel-avatar.ts`).
+ * U-12: the avatar builder in the bot form and profile card: a live preview with its
+ * 8-state sheet, one drawer per customizable part, Randomize support, and the preset shelf.
  *
- * The POC's code box, Randomize and Reset are left out: the bot form's Save is where a look
- * is kept, and no custom uploads in V1.
+ * Supports four avatar styles encoded cleanly into `preset:<code >` without protocol changes:
+ * - Human & Robot (`px1-<base36>`, 32x32 pixel art)
+ * - Monster (`pxm1-<base36>`, 32x32 pixel art)
+ * - Experimental Anime (`an1-<base36>`, smooth non-pixelated layered parts)
  */
 import { PixelSprite } from "./BotAvatar.tsx";
 import {
+  ANIME_ACCS,
+  ANIME_BASE,
+  ANIME_EYEC,
+  ANIME_EYES,
+  ANIME_HAIRC,
+  ANIME_HAIRS,
+  ANIME_HEADS,
+  ANIME_MOUTHS,
+  ANIME_PRESETS,
+  ANIME_SKINS,
+  animeStillBackground,
+  BASE,
   BEARDC,
   BEARDS,
   BROWS,
@@ -20,11 +33,24 @@ import {
   HAIRS,
   HATC,
   HATS,
+  isAnimeParts,
+  isMonsterParts,
+  MONSTER_BASE,
+  MONSTER_EYEC,
+  MONSTER_EYES,
+  MONSTER_HEADS,
+  MONSTER_MARKS,
+  MONSTER_MOUTHS,
+  MONSTER_PRESETS,
+  MONSTER_SKINS,
+  MONSTER_TOPC,
+  MONSTER_TOPS,
   MOUTHS,
   type Opt,
   type Parts,
   PRESETS,
   ROBOT_MOUTHS,
+  randomParts,
   SKINS,
   STATES,
   still,
@@ -32,29 +58,27 @@ import {
 } from "./pixel-avatar.ts";
 
 type Swatch = Opt & { c?: string | readonly string[] };
+type AvatarKind = "human" | "robot" | "monster" | "anime";
+
 interface Group {
   t: string;
-  /** Robots skip it. */
+  /** Robots skip it (for human/robot style). */
   human?: true;
   chips?: {
     f: string;
     list: readonly Opt[];
-    /** Robot-specific chip labels/options for the same field. */
     robotList?: readonly Opt[];
     label: string;
-    /** The thumbnail's crop, an SVG viewBox; the whole head when absent. */
     box?: string;
-    /** What the thumbnail leaves off so the part can be seen. */
+    animeCrop?: "eyes" | "mouth";
     tweak?: Parts;
   };
   swatches?: {
     f: string;
     list: readonly Swatch[];
     label: string;
-    /** Robot-specific swatch palette & label for the same field (e.g. metal chassis finishes). */
     robotList?: readonly Swatch[];
     robotLabel?: string;
-    /** Subtle visible sub-label above swatches when the section changes meaning by head type. */
     showLabel?: true;
   };
   toggles?: true;
@@ -62,26 +86,15 @@ interface Group {
 
 const FACE = "6 12 20 20";
 const EYE_BOX = "6 14 20 10";
-const GROUPS: readonly Group[] = [
-  {
-    t: "Head",
-    chips: {
-      f: "robot",
-      label: "Head type",
-      list: [
-        { k: 0, n: "Human" },
-        { k: 1, n: "Robot" },
-      ],
-    },
-    swatches: {
-      f: "skin",
-      list: SKINS,
-      label: "Skin tone",
-      robotList: CHASSIS,
-      robotLabel: "Chassis",
-      showLabel: true,
-    },
-  },
+
+const KIND_OPTS: readonly { k: AvatarKind; n: string; badge?: string }[] = [
+  { k: "human", n: "Human" },
+  { k: "robot", n: "Robot" },
+  { k: "monster", n: "Monster" },
+  { k: "anime", n: "Anime", badge: "Beta" },
+];
+
+const PIXEL_GROUPS: readonly Group[] = [
   {
     t: "Hair",
     human: true,
@@ -149,11 +162,160 @@ const GROUPS: readonly Group[] = [
   { t: "Extras", toggles: true },
 ];
 
+const MONSTER_GROUPS: readonly Group[] = [
+  {
+    t: "Horns & hair",
+    chips: {
+      f: "mtop",
+      list: MONSTER_TOPS,
+      label: "Horns & hair",
+      tweak: { hat: "none" },
+    },
+    swatches: { f: "mtopc", list: MONSTER_TOPC, label: "Horn / hair color" },
+  },
+  {
+    t: "Eyes",
+    chips: {
+      f: "meyes",
+      list: MONSTER_EYES,
+      label: "Eyes",
+      box: EYE_BOX,
+      tweak: { eyewear: "none" },
+    },
+    swatches: { f: "meyec", list: MONSTER_EYEC, label: "Eye color" },
+  },
+  {
+    t: "Mouth",
+    chips: {
+      f: "mmouth",
+      list: MONSTER_MOUTHS,
+      label: "Mouth",
+      box: FACE,
+    },
+  },
+  {
+    t: "Markings",
+    chips: {
+      f: "mmark",
+      list: MONSTER_MARKS,
+      label: "Markings",
+      box: FACE,
+    },
+  },
+  {
+    t: "Eyewear",
+    chips: {
+      f: "eyewear",
+      list: WEAR,
+      label: "Eyewear",
+      box: EYE_BOX,
+    },
+  },
+  {
+    t: "Headwear",
+    chips: { f: "hat", list: HATS, label: "Headwear" },
+    swatches: { f: "hatc", list: HATC, label: "Headwear color" },
+  },
+];
+
+const ANIME_GROUPS: readonly Group[] = [
+  {
+    t: "Hair",
+    chips: {
+      f: "ahair",
+      list: ANIME_HAIRS,
+      label: "Hairstyle",
+      tweak: { aacc: "none" },
+    },
+    swatches: { f: "ahairc", list: ANIME_HAIRC, label: "Hair color" },
+  },
+  {
+    t: "Eyes",
+    chips: {
+      f: "aeyes",
+      list: ANIME_EYES,
+      label: "Eyes",
+      animeCrop: "eyes",
+      tweak: { aacc: "none" },
+    },
+    swatches: { f: "aeyec", list: ANIME_EYEC, label: "Eye color" },
+  },
+  {
+    t: "Mouth",
+    chips: {
+      f: "amouth",
+      list: ANIME_MOUTHS,
+      label: "Mouth",
+      animeCrop: "mouth",
+      tweak: { aacc: "none" },
+    },
+  },
+  {
+    t: "Accessories",
+    chips: {
+      f: "aacc",
+      list: ANIME_ACCS,
+      label: "Accessories",
+    },
+  },
+];
+
 const chip =
   "flex w-20 flex-col items-center gap-1 rounded-card border-2 border-border bg-surface p-1 text-xs aria-pressed:border-accent disabled:opacity-40";
 
-/** A still thumbnail, sized to the crop at a whole multiple of its pixels. */
-function Thumb({ parts, box }: { parts: Parts; box?: string | undefined }) {
+function kindOf(parts: Parts): AvatarKind {
+  if (isAnimeParts(parts)) return "anime";
+  if (isMonsterParts(parts)) return "monster";
+  return parts.robot ? "robot" : "human";
+}
+
+function previewForKind(parts: Parts, target: AvatarKind): Parts {
+  const current = kindOf(parts);
+  if (current === target) return parts;
+  if (target === "monster") return MONSTER_BASE;
+  if (target === "anime") return ANIME_BASE;
+  if (current === "human" || current === "robot") {
+    return { ...parts, robot: target === "robot" ? 1 : 0 };
+  }
+  return { ...BASE, robot: target === "robot" ? 1 : 0 };
+}
+
+/** A still thumbnail, pixel-crisp for pixel styles and smooth high-DPI for Anime. */
+function Thumb({
+  parts,
+  box,
+  animeCrop,
+}: {
+  parts: Parts;
+  box?: string | undefined;
+  animeCrop?: "eyes" | "mouth" | undefined;
+}) {
+  if (isAnimeParts(parts)) {
+    const size = animeCrop === "eyes" ? "h-[34px] w-[64px]" : "size-16";
+    const bgSize =
+      animeCrop === "eyes"
+        ? "180% auto"
+        : animeCrop === "mouth"
+          ? "210% 210%"
+          : "100% 100%";
+    const bgPos =
+      animeCrop === "eyes"
+        ? "50% 54%"
+        : animeCrop === "mouth"
+          ? "50% 72%"
+          : "center";
+    return (
+      <span
+        aria-hidden="true"
+        className={`anime-sprite block rounded-sm ${size}`}
+        style={{
+          backgroundImage: animeStillBackground(parts),
+          backgroundSize: bgSize,
+          backgroundPosition: bgPos,
+        }}
+      />
+    );
+  }
   const size =
     box === EYE_BOX ? "h-[30px] w-[60px]" : box ? "size-[60px]" : "size-16";
   return (
@@ -165,6 +327,56 @@ function Thumb({ parts, box }: { parts: Parts; box?: string | undefined }) {
   );
 }
 
+function SwatchRow({
+  list,
+  label,
+  value,
+  isMetal,
+  disabled,
+  onPick,
+}: {
+  list: readonly Swatch[];
+  label: string;
+  value: string | number | undefined;
+  isMetal?: boolean;
+  disabled?: boolean;
+  onPick: (k: string | number) => void;
+}) {
+  return (
+    <fieldset aria-label={label} className="flex flex-wrap gap-1.5">
+      {list.map((o) => {
+        const fill = typeof o.c === "string" ? o.c : o.c?.[2];
+        const sheen =
+          isMetal && Array.isArray(o.c) && o.c[1] && o.c[2] && o.c[3]
+            ? `linear-gradient(135deg, ${o.c[3]} 0%, ${o.c[2]} 52%, ${o.c[1]} 100%)`
+            : undefined;
+        return (
+          <button
+            key={o.k}
+            type="button"
+            title={o.n}
+            aria-label={`${label}: ${o.n}`}
+            aria-pressed={value === o.k}
+            disabled={disabled}
+            onClick={() => onPick(o.k)}
+            className={`min-h-8 min-w-8 rounded-md border-2 border-border px-1 text-xs aria-pressed:border-accent disabled:opacity-40 ${fill ? "" : "bg-surface"}`}
+            style={
+              fill
+                ? {
+                    backgroundColor: fill,
+                    ...(sheen ? { backgroundImage: sheen } : {}),
+                  }
+                : undefined
+            }
+          >
+            {fill ? null : o.n}
+          </button>
+        );
+      })}
+    </fieldset>
+  );
+}
+
 export function AvatarBuilder({
   parts,
   onChange,
@@ -172,8 +384,12 @@ export function AvatarBuilder({
   parts: Parts;
   onChange: (parts: Parts) => void;
 }) {
-  const robot = !!parts.robot;
-  // The POC's one rule between parts: a star over the eye and eyewear don't mix.
+  const kind = kindOf(parts);
+  const robot = kind === "robot";
+  const monster = kind === "monster";
+  const anime = kind === "anime";
+
+  // Human/Robot rule: a star over the eye and eyewear don't mix.
   const set = (patch: Parts) =>
     onChange({
       ...parts,
@@ -183,18 +399,42 @@ export function AvatarBuilder({
         ? { stareye: 0 }
         : {}),
     });
+
   const hat = HATS.find((h) => h.k === parts.hat);
-  const preset = PRESETS.find((p) => encode(p.s) === encode(parts));
+  const currentCode = encode(parts);
+  const activePreset =
+    PRESETS.find((p) => encode(p.s) === currentCode) ??
+    MONSTER_PRESETS.find((p) => encode(p.s) === currentCode) ??
+    ANIME_PRESETS.find((p) => encode(p.s) === currentCode);
+
+  const groups = anime ? ANIME_GROUPS : monster ? MONSTER_GROUPS : PIXEL_GROUPS;
 
   return (
     <fieldset className="flex min-w-0 flex-col gap-3">
       <legend className="text-sm text-muted">Avatar</legend>
       <div className="grid min-w-0 gap-3 md:grid-cols-[auto_minmax(0,1fr)] md:items-start">
         <div className="flex flex-col items-center gap-2 rounded-card border border-border bg-bg p-3">
-          <PixelSprite parts={parts} className="size-32" />
-          <p className="text-sm font-medium">
-            {preset ? preset.n : "Your own mix"}
-          </p>
+          <PixelSprite
+            parts={parts}
+            className="size-32 rounded-md bg-surface-2"
+          />
+          <div className="flex items-center gap-2">
+            <p className="text-sm font-medium">
+              {activePreset ? activePreset.n : "Your own mix"}
+            </p>
+            <button
+              type="button"
+              onClick={() => onChange(randomParts(parts))}
+              className="rounded-md border border-border bg-surface px-2 py-0.5 text-xs font-medium text-fg hover:border-accent"
+            >
+              Randomize
+            </button>
+          </div>
+          {anime ? (
+            <p className="text-center text-xs text-muted">
+              Experimental non-pixelated Anime builder
+            </p>
+          ) : null}
           <ul aria-label="States" className="grid grid-cols-4 gap-2">
             {STATES.map((st) => (
               <li
@@ -210,13 +450,129 @@ export function AvatarBuilder({
         </div>
 
         <div className="flex min-w-0 flex-col gap-2">
-          {GROUPS.map((g, i) => {
+          <details
+            open
+            className="rounded-card border border-border bg-bg px-3"
+          >
+            <summary className="flex min-h-11 cursor-pointer items-center gap-2 text-sm font-medium">
+              Head
+            </summary>
+            <div className="flex flex-col gap-2 pb-3">
+              <fieldset aria-label="Head type" className="flex flex-wrap gap-2">
+                {KIND_OPTS.map((o) => {
+                  const next = previewForKind(parts, o.k);
+                  return (
+                    <button
+                      key={o.k}
+                      type="button"
+                      className={chip}
+                      aria-label={`Head type: ${o.n}`}
+                      aria-pressed={kind === o.k}
+                      onClick={() => onChange(next)}
+                    >
+                      <Thumb parts={next} />
+                      <span className="flex items-center gap-1">
+                        {o.n}
+                        {o.badge ? (
+                          <span className="rounded bg-accent/15 px-1 text-[10px] font-medium text-accent">
+                            {o.badge}
+                          </span>
+                        ) : null}
+                      </span>
+                    </button>
+                  );
+                })}
+              </fieldset>
+
+              {monster ? (
+                <>
+                  <div className="flex flex-col gap-1">
+                    <span className="text-xs text-muted">Monster head</span>
+                    <fieldset
+                      aria-label="Monster head"
+                      className="flex flex-wrap gap-2"
+                    >
+                      {MONSTER_HEADS.map((o) => (
+                        <button
+                          key={o.k}
+                          type="button"
+                          className={chip}
+                          aria-label={`Monster head: ${o.n}`}
+                          aria-pressed={parts.mhead === o.k}
+                          onClick={() => set({ mhead: o.k })}
+                        >
+                          <Thumb parts={{ ...parts, mhead: o.k }} />
+                          {o.n}
+                        </button>
+                      ))}
+                    </fieldset>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <span className="text-xs text-muted">Monster color</span>
+                    <SwatchRow
+                      list={MONSTER_SKINS}
+                      label="Monster color"
+                      value={parts.mskin}
+                      onPick={(k) => set({ mskin: k })}
+                    />
+                  </div>
+                </>
+              ) : anime ? (
+                <>
+                  <div className="flex flex-col gap-1">
+                    <span className="text-xs text-muted">Face shape</span>
+                    <fieldset
+                      aria-label="Face shape"
+                      className="flex flex-wrap gap-2"
+                    >
+                      {ANIME_HEADS.map((o) => (
+                        <button
+                          key={o.k}
+                          type="button"
+                          className={chip}
+                          aria-label={`Face shape: ${o.n}`}
+                          aria-pressed={parts.ahead === o.k}
+                          onClick={() => set({ ahead: o.k })}
+                        >
+                          <Thumb parts={{ ...parts, ahead: o.k }} />
+                          {o.n}
+                        </button>
+                      ))}
+                    </fieldset>
+                  </div>
+                  <div className="flex flex-col gap-1">
+                    <span className="text-xs text-muted">Skin tone</span>
+                    <SwatchRow
+                      list={ANIME_SKINS}
+                      label="Skin tone"
+                      value={parts.askin}
+                      onPick={(k) => set({ askin: k })}
+                    />
+                  </div>
+                </>
+              ) : (
+                <div className="flex flex-col gap-1">
+                  <span className="text-xs text-muted">
+                    {robot ? "Chassis" : "Skin tone"}
+                  </span>
+                  <SwatchRow
+                    list={robot ? CHASSIS : SKINS}
+                    label={robot ? "Chassis" : "Skin tone"}
+                    value={parts.skin}
+                    isMetal={robot}
+                    onPick={(k) => set({ skin: k })}
+                  />
+                </div>
+              )}
+            </div>
+          </details>
+
+          {groups.map((g) => {
             const off = !!g.human && robot;
             const { chips: c, swatches: s } = g;
             return (
               <details
-                key={g.t}
-                open={i === 0}
+                key={`${kind}-${g.t}`}
                 className="rounded-card border border-border bg-bg px-3"
               >
                 <summary className="flex min-h-11 cursor-pointer items-center gap-2 text-sm font-medium">
@@ -246,6 +602,7 @@ export function AvatarBuilder({
                           >
                             <Thumb
                               box={c.box}
+                              animeCrop={c.animeCrop}
                               parts={{
                                 ...parts,
                                 ...c.tweak,
@@ -268,58 +625,18 @@ export function AvatarBuilder({
                           {robot && s.robotLabel ? s.robotLabel : s.label}
                         </span>
                       ) : null}
-                      <fieldset
-                        aria-label={
-                          robot && s.robotLabel ? s.robotLabel : s.label
+                      <SwatchRow
+                        list={robot && s.robotList ? s.robotList : s.list}
+                        label={robot && s.robotLabel ? s.robotLabel : s.label}
+                        value={parts[s.f]}
+                        isMetal={robot && !!s.robotList}
+                        disabled={
+                          off ||
+                          (s.f === "hatc" &&
+                            (parts.hat === "none" || !!hat?.fixed))
                         }
-                        className="flex flex-wrap gap-1.5"
-                      >
-                        {(robot && s.robotList ? s.robotList : s.list).map(
-                          (o) => {
-                            const swatchLabel =
-                              robot && s.robotLabel ? s.robotLabel : s.label;
-                            const isMetal = robot && !!s.robotList;
-                            const fill =
-                              typeof o.c === "string" ? o.c : o.c?.[2];
-                            const sheen =
-                              isMetal &&
-                              Array.isArray(o.c) &&
-                              o.c[1] &&
-                              o.c[2] &&
-                              o.c[3]
-                                ? `linear-gradient(135deg, ${o.c[3]} 0%, ${o.c[2]} 52%, ${o.c[1]} 100%)`
-                                : undefined;
-                            return (
-                              <button
-                                key={o.k}
-                                type="button"
-                                title={o.n}
-                                aria-label={`${swatchLabel}: ${o.n}`}
-                                aria-pressed={parts[s.f] === o.k}
-                                disabled={
-                                  off ||
-                                  (s.f === "hatc" &&
-                                    (parts.hat === "none" || !!hat?.fixed))
-                                }
-                                onClick={() => set({ [s.f]: o.k })}
-                                className={`min-h-8 min-w-8 rounded-md border-2 border-border px-1 text-xs aria-pressed:border-accent disabled:opacity-40 ${fill ? "" : "bg-surface"}`}
-                                style={
-                                  fill
-                                    ? {
-                                        backgroundColor: fill,
-                                        ...(sheen
-                                          ? { backgroundImage: sheen }
-                                          : {}),
-                                      }
-                                    : undefined
-                                }
-                              >
-                                {fill ? null : o.n}
-                              </button>
-                            );
-                          },
-                        )}
-                      </fieldset>
+                        onPick={(k) => set({ [s.f]: k })}
+                      />
                     </div>
                   ) : null}
                   {g.toggles ? (
@@ -353,22 +670,60 @@ export function AvatarBuilder({
         </div>
       </div>
 
-      <fieldset className="flex flex-wrap gap-2">
-        <legend className="mb-1 text-sm text-muted">Presets</legend>
-        {PRESETS.map((p) => (
-          <button
-            key={p.id}
-            type="button"
-            className={chip}
-            aria-label={`Load preset ${p.n}`}
-            aria-pressed={p === preset}
-            onClick={() => onChange(p.s)}
-          >
-            <Thumb parts={p.s} />
-            {p.n}
-          </button>
-        ))}
-      </fieldset>
+      <div className="flex flex-col gap-3">
+        <fieldset className="flex flex-wrap gap-2">
+          <legend className="mb-1 text-sm text-muted">Presets</legend>
+          {PRESETS.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              className={chip}
+              aria-label={`Load preset ${p.n}`}
+              aria-pressed={p === activePreset}
+              onClick={() => onChange(p.s)}
+            >
+              <Thumb parts={p.s} />
+              {p.n}
+            </button>
+          ))}
+        </fieldset>
+
+        <fieldset className="flex flex-wrap gap-2">
+          <legend className="mb-1 text-sm text-muted">Monster presets</legend>
+          {MONSTER_PRESETS.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              className={chip}
+              aria-label={`Load preset ${p.n}`}
+              aria-pressed={p === activePreset}
+              onClick={() => onChange(p.s)}
+            >
+              <Thumb parts={p.s} />
+              {p.n}
+            </button>
+          ))}
+        </fieldset>
+
+        <fieldset className="flex flex-wrap gap-2">
+          <legend className="mb-1 text-sm text-muted">
+            Anime presets (Beta)
+          </legend>
+          {ANIME_PRESETS.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              className={chip}
+              aria-label={`Load preset ${p.n}`}
+              aria-pressed={p === activePreset}
+              onClick={() => onChange(p.s)}
+            >
+              <Thumb parts={p.s} />
+              {p.n}
+            </button>
+          ))}
+        </fieldset>
+      </div>
     </fieldset>
   );
 }

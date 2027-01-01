@@ -2,9 +2,23 @@
  * U-12: the avatar code is Hub-stored text (INV-21), so what decodes, what doesn't, and
  * what the drawing is built from are pinned here.
  */
+
 import { describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { BotFields } from "@bokybot/protocol";
 import {
+  ANIME_ACCS,
+  ANIME_BASE,
+  ANIME_EYEC,
+  ANIME_EYES,
+  ANIME_HAIRC,
+  ANIME_HAIRS,
+  ANIME_HEADS,
+  ANIME_MOUTHS,
+  ANIME_PRESETS,
+  ANIME_SKINS,
+  animeFrameBackground,
   avatarParts,
   BASE,
   BEARDS,
@@ -17,10 +31,19 @@ import {
   frameGrid,
   frameUrl,
   HAIRS,
+  MONSTER_BASE,
+  MONSTER_EYES,
+  MONSTER_HEADS,
+  MONSTER_MARKS,
+  MONSTER_MOUTHS,
+  MONSTER_PRESETS,
+  MONSTER_SKINS,
+  MONSTER_TOPS,
   MOUTHS,
   type Parts,
   PRESETS,
   ROBOT_MOUTHS,
+  randomParts,
   SKINS,
   STATES,
   stateFrame,
@@ -518,6 +541,195 @@ describe("visual regression invariants", () => {
       // Listening lean (frame 1) must never lose pixels off the right edge (e.g. bandana knot).
       const lis1 = frameGrid(p, "listening", 1, false);
       expect(nonEmptyCount(lis1)).toBeGreaterThanOrEqual(nonEmptyCount(idle0));
+    }
+  });
+});
+
+describe("monster pixel avatars (pxm1)", () => {
+  const sig = (g: readonly (readonly [number, number, number] | undefined)[]) =>
+    g.map((c) => (c ? `${c[0]},${c[1]},${c[2]}` : ".")).join("|");
+
+  test("all monster presets round-trip cleanly and satisfy the protocol Avatar schema", () => {
+    const codes = new Set<string>();
+    for (const p of MONSTER_PRESETS) {
+      const code = encode(p.s);
+      expect(code).toMatch(/^pxm1-[0-9a-z]{1,9}$/);
+      expect(decode(code)).toEqual(p.s);
+      expect(avatarParts(`preset:${code}`)).toEqual(p.s);
+      expect(
+        BotFields.safeParse({ name: p.n, avatar: `preset:${code}` }).success,
+      ).toBe(true);
+      codes.add(code);
+    }
+    expect(codes.size).toBe(MONSTER_PRESETS.length);
+  });
+
+  test("invalid monster codes decode to undefined", () => {
+    for (const bad of ["pxm1-", "pxm1-ZZ", "pxm1-zzzzzzzzz", "pxm1--1"]) {
+      expect(decode(bad)).toBeUndefined();
+    }
+  });
+
+  test("every monster head, skin, horn/top, eye, mouth, and marking renders a distinct 32x32 sprite", () => {
+    expect(
+      new Set(
+        MONSTER_HEADS.map((o) =>
+          sig(frameGrid({ ...MONSTER_BASE, mhead: o.k }, "idle", 0, true)),
+        ),
+      ).size,
+    ).toBe(MONSTER_HEADS.length);
+    expect(
+      new Set(
+        MONSTER_SKINS.map((o) =>
+          sig(frameGrid({ ...MONSTER_BASE, mskin: o.k }, "idle", 0, true)),
+        ),
+      ).size,
+    ).toBe(MONSTER_SKINS.length);
+    expect(
+      new Set(
+        MONSTER_TOPS.map((o) =>
+          sig(frameGrid({ ...MONSTER_BASE, mtop: o.k }, "idle", 0, true)),
+        ),
+      ).size,
+    ).toBe(MONSTER_TOPS.length);
+    expect(
+      new Set(
+        MONSTER_EYES.map((o) =>
+          sig(frameGrid({ ...MONSTER_BASE, meyes: o.k }, "idle", 0, true)),
+        ),
+      ).size,
+    ).toBe(MONSTER_EYES.length);
+    expect(
+      new Set(
+        MONSTER_MOUTHS.map((o) =>
+          sig(frameGrid({ ...MONSTER_BASE, mmouth: o.k }, "idle", 0, true)),
+        ),
+      ).size,
+    ).toBe(MONSTER_MOUTHS.length);
+    expect(
+      new Set(
+        MONSTER_MARKS.map((o) =>
+          sig(frameGrid({ ...MONSTER_BASE, mmark: o.k }, "idle", 0, true)),
+        ),
+      ).size,
+    ).toBe(MONSTER_MARKS.length);
+  });
+
+  test("monster animated states stay inside 32x32 bounds and produce valid path-only SVGs", () => {
+    const count = (
+      g: readonly (readonly [number, number, number] | undefined)[],
+    ) => g.filter((c) => c !== undefined).length;
+    for (const p of MONSTER_PRESETS) {
+      const idle0 = frameGrid(p.s, "idle", 0, false);
+      const idle8 = frameGrid(p.s, "idle", 8, false);
+      expect(count(idle8)).toBe(count(idle0));
+      for (const st of STATES) {
+        const svg = svgOf(frameUrl(p.s, st.k, 3, false));
+        expect(svg).toStartWith('<svg xmlns="http://www.w3.org/2000/svg"');
+        expect(svg).not.toMatch(/script|href|on[a-z]+=|url\(/i);
+      }
+    }
+  });
+});
+
+describe("experimental customizable anime avatars (an1)", () => {
+  test("all anime presets round-trip cleanly and satisfy the protocol Avatar schema", () => {
+    const codes = new Set<string>();
+    for (const p of ANIME_PRESETS) {
+      const code = encode(p.s);
+      expect(code).toMatch(/^an1-[0-9a-z]{1,9}$/);
+      expect(decode(code)).toEqual(p.s);
+      expect(avatarParts(`preset:${code}`)).toEqual(p.s);
+      expect(
+        BotFields.safeParse({ name: p.n, avatar: `preset:${code}` }).success,
+      ).toBe(true);
+      codes.add(code);
+    }
+    expect(codes.size).toBe(ANIME_PRESETS.length);
+  });
+
+  test("invalid anime codes decode to undefined", () => {
+    for (const bad of ["an1-", "an1-ZZ", "an1-zzzzzzzzz", "an1--1"]) {
+      expect(decode(bad)).toBeUndefined();
+    }
+  });
+
+  test("every referenced anime part WebP asset exists on disk in public/avatars/anime", () => {
+    const dir = join(import.meta.dir, "../../public/avatars/anime");
+    for (const head of ANIME_HEADS) {
+      for (const skin of ANIME_SKINS) {
+        expect(existsSync(join(dir, `head_${head.k}_${skin.k}.webp`))).toBe(
+          true,
+        );
+      }
+    }
+    for (const hair of ANIME_HAIRS) {
+      for (const hairc of ANIME_HAIRC) {
+        expect(
+          existsSync(join(dir, `hair_front_${hair.k}_${hairc.k}.webp`)),
+        ).toBe(true);
+        expect(
+          existsSync(join(dir, `hair_back_${hair.k}_${hairc.k}.webp`)),
+        ).toBe(true);
+      }
+    }
+    for (const eyes of ANIME_EYES) {
+      if (eyes.k === "happy") {
+        expect(existsSync(join(dir, "eyes_happy.webp"))).toBe(true);
+      } else {
+        for (const eyec of ANIME_EYEC) {
+          expect(existsSync(join(dir, `eyes_${eyes.k}_${eyec.k}.webp`))).toBe(
+            true,
+          );
+        }
+      }
+    }
+    expect(existsSync(join(dir, "eyes_closed.webp"))).toBe(true);
+    for (const mouth of ANIME_MOUTHS) {
+      expect(existsSync(join(dir, `mouth_${mouth.k}.webp`))).toBe(true);
+    }
+    for (const acc of ANIME_ACCS) {
+      if (acc.k !== "none") {
+        expect(existsSync(join(dir, `acc_${acc.k}.webp`))).toBe(true);
+      }
+    }
+  });
+
+  test("anime frames layer smooth WebP parts and non-pixelated state badges without crispEdges", () => {
+    const idleBg = animeFrameBackground(ANIME_BASE, "idle", 0, true);
+    expect(idleBg).toContain('url("/avatars/anime/head_soft_peach.webp")');
+    expect(idleBg).toContain(
+      'url("/avatars/anime/hair_front_short_ocean.webp")',
+    );
+    expect(idleBg).toContain(
+      'url("/avatars/anime/hair_back_short_ocean.webp")',
+    );
+    expect(idleBg).not.toContain("data:image/svg+xml");
+
+    const thinkBg = animeFrameBackground(ANIME_BASE, "thinking", 0, true);
+    expect(thinkBg).toContain("data:image/svg+xml,");
+    expect(thinkBg).not.toContain("crispEdges");
+
+    const talkBg = animeFrameBackground(ANIME_BASE, "talking", 1, false);
+    expect(talkBg).toContain('url("/avatars/anime/mouth_open.webp")');
+  });
+
+  test("randomParts stays within the active style category and produces valid round-tripping codes", () => {
+    const seeds = [0.1, 0.42, 0.77, 0.95];
+    let i = 0;
+    const rand = () => seeds[i++ % seeds.length] ?? 0.5;
+    for (const start of [
+      BASE,
+      { ...BASE, robot: 1 },
+      MONSTER_BASE,
+      ANIME_BASE,
+    ]) {
+      const next = randomParts(start, rand);
+      const code = encode(next);
+      expect(decode(code)).toEqual(next);
+      expect(
+        BotFields.safeParse({ name: "rand", avatar: `preset:${code}` }).success,
+      ).toBe(true);
     }
   });
 });
