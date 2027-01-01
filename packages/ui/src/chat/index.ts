@@ -9,6 +9,16 @@
  * import path for `App.tsx`, the visual proof and the tests.
  */
 
+export {
+  ACTIVE_TASKS_HOVER_CLOSE_DELAY_MS,
+  type ActiveBotTaskItem,
+  ActiveTasksPill,
+  type ActiveTasksPillProps,
+  type ActiveTasksPillSummary,
+  type SelectActiveBotTasksParams,
+  selectActiveBotTasks,
+  summarizeActiveTasksPill,
+} from "./ActiveTasksPill.tsx";
 export type { Activity } from "./activity.ts";
 export {
   avatarState,

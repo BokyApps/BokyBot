@@ -68,6 +68,7 @@ import {
   type ComposerSeed,
   failedSinceSuccess,
   latestBotConversation,
+  selectActiveBotTasks,
 } from "../chat/index";
 import { TakeoverOverlay } from "../devices/BrowserTakeover.tsx";
 import { CONNECTION_NOTE } from "../devices/DevicesView";
@@ -1122,6 +1123,38 @@ export function ChatTab({
   ]);
   // Mobile overhaul: the phone tab bar shows the same Tasks badge as the bar's foot.
   usePublishTaskBadges(workingTaskCount, taskNeedsAttention);
+  const activeBotId = selected?.botId ?? starting?.id;
+  const activeBotTasks = useMemo(
+    () =>
+      selectActiveBotTasks({
+        tasks,
+        botId: activeBotId,
+        currentUserId: isOwner && projectsOn ? me : undefined,
+        runs,
+        runIdsByConv: allRunIds,
+        approvals: allApprovals,
+        secretRequests: allSecretRequests,
+        browserHelps: allBrowserHelps,
+        desktopHelps: allDesktopHelps,
+        quarantines: allQuarantines,
+        now: activityNow ?? Date.now(),
+      }),
+    [
+      tasks,
+      activeBotId,
+      isOwner,
+      projectsOn,
+      me,
+      runs,
+      allRunIds,
+      allApprovals,
+      allSecretRequests,
+      allBrowserHelps,
+      allDesktopHelps,
+      allQuarantines,
+      activityNow,
+    ],
+  );
   const desktop = useIsDesktop();
 
   // Confirming identity for a policy change (H-13): the conversation comes back after,
@@ -1195,7 +1228,7 @@ export function ChatTab({
         selected={selected}
         messages={messages}
         bots={bots}
-        activeBotId={selected?.botId ?? starting?.id}
+        activeBotId={activeBotId}
         // OB-44/OB-81: picking a bot leaves the pane and opens its latest chat (or switches
         // to its main chat when clicking an already-expanded bot card).
         onSelectBot={(botId) => openBot(botId, { toggleToMainIfActive: true })}
@@ -1218,6 +1251,7 @@ export function ChatTab({
         unread={unread}
         taskByConversation={taskByConversation}
         runs={runs}
+        activeBotTasks={activeBotTasks}
         onOpenTask={onOpenTask}
         taskReviewBotIds={taskReviewBotIds}
         userAvatar={currentUser?.avatar ?? (me ? userAvatar(me) : undefined)}

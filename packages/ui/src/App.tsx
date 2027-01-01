@@ -459,16 +459,12 @@ function AppInner({
       onOpenTasks={() => show("tasks")}
       onOpenTask={(taskId) => {
         setOpenTaskId(taskId);
-        if (!desktop) {
-          nav.push({
-            screen: "tasks",
-            taskId,
-            overlay: undefined,
-            page: undefined,
-          });
-          return;
-        }
-        show("tasks");
+        nav.push({
+          screen: "tasks",
+          taskId,
+          overlay: undefined,
+          page: undefined,
+        });
       }}
       onOpenWiki={() => show("wiki")}
       onOpenRooms={() => show("rooms")}

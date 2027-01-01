@@ -130,6 +130,7 @@ export function ChatView({
   mobileNav,
   taskByConversation,
   runs,
+  activeBotTasks,
   onOpenTask,
   taskReviewBotIds,
 }: ChatViewProps) {
@@ -719,6 +720,7 @@ export function ChatView({
             xPosts={xPosts}
             taskByConversation={taskByConversation}
             runs={runs}
+            activeBotTasks={activeBotTasks}
             onOpenTask={onOpenTask}
           />
         )}

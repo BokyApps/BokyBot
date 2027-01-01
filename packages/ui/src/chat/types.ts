@@ -34,6 +34,7 @@ import type { PendingChatShare } from "../android/android-share.ts";
 import type { TopicInput } from "../bots/BotChats.tsx";
 import type { BrainPickerClient } from "../brains/BrainPicker";
 import type { SecretAnswer } from "../vault/SecretCard.tsx";
+import type { ActiveBotTaskItem } from "./ActiveTasksPill.tsx";
 import type { Activity } from "./activity.ts";
 import type { ChatVoice } from "./ChatVoice.tsx";
 import type { Upload } from "./ComposerAttachments.tsx";
@@ -322,6 +323,8 @@ export interface ChatViewProps {
   taskByConversation?: Readonly<Record<string, Task>> | undefined;
   /** Runs by id, used to attribute mirrored held-secret cards to their task. */
   runs?: Readonly<Record<string, Run>> | undefined;
+  /** Active/working background tasks for the currently viewed bot (strictly owned by `me`). */
+  activeBotTasks?: readonly ActiveBotTaskItem[] | undefined;
   /** Opens the Tasks screen focused on a specific task thread. */
   onOpenTask?: ((taskId: TaskId) => void) | undefined;
   /** Bots with unattached background tasks currently awaiting review (draft state). */

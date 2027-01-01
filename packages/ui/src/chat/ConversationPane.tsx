@@ -53,6 +53,7 @@ import { useIsDesktop } from "../shared/ResizableColumn.tsx";
 import { useNav } from "../shell/nav-history.ts";
 import { usePowerUser } from "../shell/power-user-context.tsx";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
+import { ActiveTasksPill } from "./ActiveTasksPill.tsx";
 import { attachmentUrl } from "./AttachmentList.tsx";
 import { BotSwitcherMenu } from "./BotSwitcherMenu.tsx";
 import { brainLabel, runModelInfo } from "./brain-label.ts";
@@ -188,6 +189,7 @@ export function ConversationPane({
   xPosts,
   taskByConversation,
   runs,
+  activeBotTasks,
   onOpenTask,
   visible = true,
 }: {
@@ -233,6 +235,7 @@ export function ConversationPane({
   xPosts: ChatViewProps["xPosts"];
   taskByConversation?: ChatViewProps["taskByConversation"];
   runs?: ChatViewProps["runs"];
+  activeBotTasks?: ChatViewProps["activeBotTasks"];
   onOpenTask?: ChatViewProps["onOpenTask"];
   voice: ChatVoice | undefined;
   selected: Conversation | undefined;
@@ -398,6 +401,27 @@ export function ConversationPane({
         "Your launcher doesn't support adding widgets from apps — add the BokyBot widget from the home screen instead",
       );
   };
+  const isTaskThread =
+    selected !== undefined &&
+    taskByConversation !== undefined &&
+    Object.hasOwn(taskByConversation, selected.id);
+  const currentBotId = selected?.botId ?? starting?.id ?? headerBot?.id;
+  const visibleActiveTasks = useMemo(() => {
+    if (
+      isTaskThread ||
+      !activeBotTasks ||
+      activeBotTasks.length === 0 ||
+      currentBotId === undefined
+    ) {
+      return [];
+    }
+    return activeBotTasks.filter(
+      (item) =>
+        item.task.botId === currentBotId &&
+        (me === undefined || item.task.userId === me),
+    );
+  }, [activeBotTasks, currentBotId, isTaskThread, me]);
+
   // OB-50: the header's Brain button. Only the caller's own bot is theirs to change: a bot
   // shared with them belongs to its owner, and both a client and a save handler are needed.
   const editableBot =
@@ -1754,6 +1778,15 @@ export function ConversationPane({
           onStopRun={missingModel ? onStopRun : undefined}
           onOpenTrace={onOpenTrace}
           onOpenSplitPane={powerUser?.openSupervision}
+        />
+      ) : null}
+
+      {visibleActiveTasks.length > 0 ? (
+        <ActiveTasksPill
+          items={visibleActiveTasks}
+          botId={currentBotId}
+          onOpenTask={onOpenTask}
+          clock={clock}
         />
       ) : null}
 
