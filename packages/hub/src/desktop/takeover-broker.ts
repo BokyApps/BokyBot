@@ -210,7 +210,7 @@ export function createHelpBroker<
         call.userId,
         call.botId as never,
       );
-      if (!bot || (call.sandbox !== true && bot.userId !== call.userId)) {
+      if (!bot || bot.userId !== call.userId) {
         throw new RpcError(
           ErrorCode.Forbidden,
           "only the bot's owner can be asked",
@@ -257,7 +257,7 @@ export function createHelpBroker<
       const s = sessions.get(params.helpId);
       if (
         s &&
-        s.help.deviceId === conn.identity.deviceId &&
+        s.call.deviceId === conn.identity.deviceId &&
         s.call.callId === params.callId
       ) {
         const status = statusForOutcome(params.outcome);
@@ -304,7 +304,7 @@ export function createHelpBroker<
 
   const dropDevice = (deviceId: DeviceId) => {
     for (const s of [...sessions.values()]) {
-      if (s.help.deviceId === deviceId) end(s, "expired", "device_gone", false);
+      if (s.call.deviceId === deviceId) end(s, "expired", "device_gone", false);
     }
   };
 

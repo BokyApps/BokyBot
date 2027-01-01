@@ -185,6 +185,18 @@ export function desktopRunArgv(options: DesktopRunArgvOptions): string[] {
     ...(options.rootlessPodman === true && options.workDir !== undefined
       ? ["--userns=keep-id", "--user", "0:0"]
       : []),
+    ...(options.sandbox === true
+      ? [
+          "--memory",
+          "2g",
+          "--memory-swap",
+          "2g",
+          "--pids-limit",
+          "512",
+          "--cpus",
+          "2",
+        ]
+      : []),
     "--shm-size",
     "1g",
     "-p",

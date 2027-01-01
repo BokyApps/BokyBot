@@ -303,12 +303,17 @@ export function createDesktopManager(
 
   const inspected = async (
     id: string,
-  ): Promise<{ state: string; port?: number; sandbox?: boolean } | null> => {
+  ): Promise<{
+    state: string;
+    port?: number;
+    sandbox?: boolean;
+    workDir?: string;
+  } | null> => {
     const result = await run(
       [
         "inspect",
         "--format",
-        '{{.State.Status}}|{{json .NetworkSettings.Ports}}|{{index .Config.Labels "bokybot.sandbox"}}',
+        '{{.State.Status}}|{{json .NetworkSettings.Ports}}|{{index .Config.Labels "bokybot.sandbox"}}|{{range .Mounts}}{{if eq .Destination "/work"}}{{.Source}}{{end}}{{end}}',
         boxName(id),
       ],
       { timeoutMs: 20_000 },
@@ -320,9 +325,15 @@ export function createDesktopManager(
     const state = (parts[0] ?? "").trim();
     const ports = parts[1] ?? "";
     const sandboxLabel = (parts[2] ?? "").trim();
+    const workDirRaw = (parts[3] ?? "").trim();
     const port = hostPortOf(ports);
     const sandbox = sandboxLabel === "1" || isSandboxDesktopBoxId(id);
-    return port === undefined ? { state, sandbox } : { state, port, sandbox };
+    return {
+      state,
+      sandbox,
+      ...(port !== undefined ? { port } : {}),
+      ...(workDirRaw !== "" ? { workDir: workDirRaw } : {}),
+    };
   };
 
   const reconcile = async (): Promise<void> => {
@@ -365,7 +376,7 @@ export function createDesktopManager(
         // origin, so its next start rebuilds it (RD-03).
         origin: undefined,
         sandbox: found.sandbox === true,
-        workDir: undefined,
+        workDir: found.workDir,
       });
     }
   };
@@ -649,7 +660,42 @@ export function createDesktopManager(
     return view(box);
   };
 
-  const startSandbox = async (
+  const sandboxStarts = new Map<DesktopBoxId, Promise<DesktopBoxView>>();
+
+  const evictOldestStoppedSandbox = async (): Promise<boolean> => {
+    const stopped = [...boxes.values()]
+      .filter(
+        (b) => b.sandbox && (b.state === "stopped" || b.state === "error"),
+      )
+      .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    const victim = stopped[0];
+    if (!victim) return false;
+    boxes.delete(victim.id);
+    log?.info("evicting stopped sandbox desktop box to free a slot", {
+      box: victim.id,
+    });
+    for (const argv of desktopRemoveArgv(victim.id)) {
+      await run(argv, { timeoutMs: 60_000 }).catch(() => undefined);
+    }
+    return true;
+  };
+
+  const startSandbox = (
+    id: DesktopBoxId,
+    workDir: string,
+  ): Promise<DesktopBoxView> => {
+    const inFlight = sandboxStarts.get(id);
+    if (inFlight) return inFlight;
+    const promise = startSandboxImpl(id, workDir).finally(() => {
+      if (sandboxStarts.get(id) === promise) {
+        sandboxStarts.delete(id);
+      }
+    });
+    sandboxStarts.set(id, promise);
+    return promise;
+  };
+
+  const startSandboxImpl = async (
     id: DesktopBoxId,
     workDir: string,
   ): Promise<DesktopBoxView> => {
@@ -720,7 +766,11 @@ export function createDesktopManager(
       return view(existing);
     }
 
-    if (sandboxBoxCount() >= maxSandboxBoxes) fail("too_many_boxes");
+    while (sandboxBoxCount() >= maxSandboxBoxes) {
+      if (!(await evictOldestStoppedSandbox())) {
+        fail("too_many_boxes");
+      }
+    }
     const boxNew: Box = {
       id,
       state: "pulling",

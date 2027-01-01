@@ -109,9 +109,14 @@ function candidateRank(
   return score;
 }
 
-export function resolveSandboxHost(deps: SandboxHostDeps): ResolvedSandboxHost {
+export function resolveSandboxHost(
+  deps: SandboxHostDeps,
+  callerUserId?: UserId,
+): ResolvedSandboxHost {
   const { deviceId: configuredId } = readConfiguredDeviceId(deps);
   const hubLocalId = deps.hubDeviceId?.();
+  const isOwnerCaller =
+    callerUserId === undefined || callerUserId === deps.ownerId;
 
   if (configuredId !== null) {
     const device = deps.devices.get(deps.ownerId, configuredId);
@@ -151,6 +156,11 @@ export function resolveSandboxHost(deps: SandboxHostDeps): ResolvedSandboxHost {
       if (!node?.tools.has("sandbox")) return [];
       const runtime = detectedRuntime(device);
       const isHubLocal = hubLocalId === device.id;
+      // Non-owner callers never auto-land on an owner's personal desktop/laptop without
+      // the owner explicitly pinning a Sandbox Runtime Host (Hub-local and server hosts are OK).
+      if (!isOwnerCaller && !isHubLocal && device.kind !== "server") {
+        return [];
+      }
       return [{ device, node, runtime, isHubLocal }];
     });
 
@@ -210,7 +220,7 @@ export function getSandboxHostStatus(deps: SandboxHostDeps): SandboxHostStatus {
       return {
         deviceId: d.id,
         name: d.name,
-        online: node?.tools.has("sandbox"),
+        online: node?.tools.has("sandbox") === true,
         ...(d.info?.os ? { os: d.info.os } : {}),
         kind: d.kind,
         runtime: detectedRuntime(d),

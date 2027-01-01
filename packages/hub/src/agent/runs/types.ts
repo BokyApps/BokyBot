@@ -349,7 +349,7 @@ export interface AgentLoopOptions {
     endCall(callId: ToolCallId): void;
   };
   /** Resolves the Hub Sandbox Runtime Host powering isolated containers for Sandboxed bots. */
-  resolveSandboxHost?: () => ResolvedSandboxHost;
+  resolveSandboxHost?: (callerUserId?: UserId) => ResolvedSandboxHost;
   /** Hub's public page origin for sandbox desktop box Selkies viewer origins. */
   publicOrigin?: () => string | undefined;
   /** Registers an isolated per-(userId, botId) sandbox desktop box for `/desktop/session` auth. */

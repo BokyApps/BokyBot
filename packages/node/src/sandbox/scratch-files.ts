@@ -26,8 +26,14 @@ import {
   inside,
   normalizeSandboxWorkPath,
   type PathContext,
+  protectedError,
   resolveToolPath,
+  verifyOpened,
 } from "../files/paths.ts";
+
+const MAX_WALK_DEPTH = 32;
+const MAX_WALK_ENTRIES = 10_000;
+const MAX_WALK_MS = 10_000;
 
 export interface SandboxFileHandlersOptions {
   home?: string;
@@ -67,14 +73,21 @@ export function createSandboxFileHandlers(
 
   const resolveScratch = async (
     sandbox: SandboxStatParams["sandbox"],
-  ): Promise<string> => {
-    const protectedReal = protectedPaths.map((entry) => {
-      try {
-        return realpathSync(entry);
-      } catch {
-        return entry;
-      }
-    });
+  ): Promise<{
+    scratch: string;
+    protectedReal: string[];
+    allowedReal: string[];
+  }> => {
+    const resolveAll = (list: readonly string[]) =>
+      list.map((entry) => {
+        try {
+          return realpathSync(entry);
+        } catch {
+          return entry;
+        }
+      });
+    const protectedReal = resolveAll(protectedPaths);
+    const allowedReal = resolveAll(allowedSubpaths);
     // Strip any scoped roots: the scratch bridge ONLY ever reads the bot's own scratch folder.
     const confined = await confinementFor(
       { ...sandbox, roots: [] },
@@ -84,7 +97,11 @@ export function createSandboxFileHandlers(
     if ("code" in confined) {
       throw new RpcError(ErrorCode.Forbidden, confined.message);
     }
-    return confined.roots[0].path;
+    return {
+      scratch: confined.roots[0].path,
+      protectedReal,
+      allowedReal,
+    };
   };
 
   const toRelPosix = (scratch: string, abs: string): string | null => {
@@ -95,14 +112,27 @@ export function createSandboxFileHandlers(
 
   return {
     async stat(params) {
-      const scratch = await resolveScratch(params.sandbox);
+      const { scratch } = await resolveScratch(params.sandbox);
       const scopedCtx: PathContext = { ...baseCtx, home: scratch };
       const files: SandboxStatEntry[] = [];
       const refusals: string[] = [];
       const seen = new Set<string>();
       let folderSeen = false;
+      let visited = 0;
+      const deadline = Date.now() + MAX_WALK_MS;
 
-      const walk = async (absDir: string, displayPrefix: string) => {
+      const walk = async (
+        absDir: string,
+        displayPrefix: string,
+        depth: number,
+      ) => {
+        if (
+          depth > MAX_WALK_DEPTH ||
+          visited >= MAX_WALK_ENTRIES ||
+          Date.now() > deadline
+        ) {
+          return;
+        }
         const entries = await readdir(absDir, { withFileTypes: true }).catch(
           () => null,
         );
@@ -114,7 +144,14 @@ export function createSandboxFileHandlers(
           a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
         );
         for (const entry of entries) {
-          if (files.length >= MAX_SANDBOX_STAT_FILES) break;
+          if (
+            files.length >= MAX_SANDBOX_STAT_FILES ||
+            visited >= MAX_WALK_ENTRIES ||
+            Date.now() > deadline
+          ) {
+            break;
+          }
+          visited++;
           const childAbs = p.join(absDir, entry.name);
           const info = await lstat(childAbs).catch(() => null);
           if (!info || info.isSymbolicLink()) continue;
@@ -123,7 +160,7 @@ export function createSandboxFileHandlers(
           const relPath = toRelPosix(scratch, realChild);
           if (!relPath || seen.has(relPath)) continue;
           if (info.isDirectory()) {
-            await walk(realChild, relPath);
+            await walk(realChild, relPath, depth + 1);
           } else if (info.isFile()) {
             seen.add(relPath);
             files.push({
@@ -160,7 +197,7 @@ export function createSandboxFileHandlers(
         }
         if (info.isDirectory()) {
           folderSeen = true;
-          await walk(real, raw);
+          await walk(real, raw, 0);
         } else if (info.isFile()) {
           const relPath = toRelPosix(scratch, real);
           if (!relPath || seen.has(relPath)) continue;
@@ -180,7 +217,9 @@ export function createSandboxFileHandlers(
     },
 
     async readChunk(params) {
-      const scratch = await resolveScratch(params.sandbox);
+      const { scratch, protectedReal, allowedReal } = await resolveScratch(
+        params.sandbox,
+      );
       const scopedCtx: PathContext = { ...baseCtx, home: scratch };
       const normalized = normalizeSandboxWorkPath(params.relPath);
       const resolved = resolveToolPath(normalized, scopedCtx);
@@ -188,7 +227,11 @@ export function createSandboxFileHandlers(
         throw new RpcError(ErrorCode.Forbidden, "path outside sandbox");
       }
       const real = await realpath(resolved.path).catch(() => null);
-      if (!real || !inside(real, scratch, scopedCtx)) {
+      if (
+        !real ||
+        !inside(real, scratch, scopedCtx) ||
+        protectedError(real, scopedCtx, protectedReal, allowedReal) !== null
+      ) {
         throw new RpcError(ErrorCode.Forbidden, "path outside sandbox");
       }
       const length = Math.min(params.length, SANDBOX_FILE_CHUNK_BYTES);
@@ -205,14 +248,28 @@ export function createSandboxFileHandlers(
         if (!info.isFile()) {
           throw new RpcError(ErrorCode.Forbidden, "not a regular file");
         }
-        // Re-verify realpath after open so a swapped symlink fails closed.
-        const postReal = await realpath(resolved.path).catch(() => null);
-        if (
-          !postReal ||
-          postReal !== real ||
-          !inside(postReal, scratch, scopedCtx)
-        ) {
-          throw new RpcError(ErrorCode.Forbidden, "path changed during read");
+        // Verify the opened descriptor itself (`/proc/self/fd/<fd>` on Linux; realpath + inode
+        // elsewhere) so a concurrent parent-directory symlink swap fails closed (Opus C1).
+        const verifyErr = await verifyOpened(
+          handle,
+          resolved.path,
+          (opened) => {
+            if (!inside(opened, scratch, scopedCtx)) {
+              return {
+                code: "path_outside_sandbox",
+                message: "path outside sandbox",
+              };
+            }
+            return protectedError(
+              opened,
+              scopedCtx,
+              protectedReal,
+              allowedReal,
+            );
+          },
+        );
+        if (verifyErr !== null) {
+          throw new RpcError(ErrorCode.Forbidden, verifyErr.message);
         }
         if (params.offset >= info.size) {
           return { data: "", size: info.size, eof: true };

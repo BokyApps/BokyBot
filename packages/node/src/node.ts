@@ -239,8 +239,8 @@ interface Conn {
   /** For a device-key connection: what the Hub's `tool.call` signatures are bound to. */
   sessionId?: string;
   folderNonces?: Set<string>;
-  /** Nonces already used on `sandbox.stat` / `sandbox.readChunk` on this connection. */
-  sandboxFileNonces?: Set<string>;
+  /** Nonces already used on `sandbox.stat` / `sandbox.readChunk` mapped to expiry ms. */
+  sandboxFileNonces?: Map<string, number>;
   /** NU-01: `node.update` nonces already used on this connection. */
   updateNonces?: Set<string>;
   /** Aborts when this connection closes; a long-lived tunnel or request listens to it. */
@@ -1483,12 +1483,19 @@ export class Node {
   ): Promise<void> {
     try {
       const p = msg.params;
-      conn.sandboxFileNonces ??= new Set();
+      const nowMs = this.now();
+      conn.sandboxFileNonces ??= new Map();
       const seen = conn.sandboxFileNonces;
+      // Lazily prune expired nonces so long-lived connections never permanently lock out.
+      if (seen.size >= 1000) {
+        for (const [k, exp] of seen) {
+          if (exp < nowMs) seen.delete(k);
+        }
+      }
       if (
         p.deviceId !== this.identity?.deviceId ||
-        p.expiresAt < this.now() ||
-        p.expiresAt > this.now() + 60_000 ||
+        p.expiresAt < nowMs ||
+        p.expiresAt > nowMs + 60_000 ||
         seen.has(p.nonce) ||
         seen.size >= 50_000
       ) {
@@ -1510,7 +1517,7 @@ export class Node {
       if (seen.has(p.nonce)) {
         throw new RpcError(ErrorCode.Forbidden, "not allowed");
       }
-      seen.add(p.nonce);
+      seen.set(p.nonce, p.expiresAt);
       if (msg.method === "sandbox.stat") {
         const result = await this.sandboxFiles.stat({
           sandbox: msg.params.sandbox,

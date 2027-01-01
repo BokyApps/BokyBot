@@ -38,7 +38,7 @@ function fakeNode(userId: UserId, deviceId: DeviceId): LiveNode {
 }
 
 function deviceInfo(
-  os: "linux" | "android" | "darwin" | "win32",
+  os: "linux" | "android" | "darwin" | "windows",
   containerRuntime: "podman" | "docker" | null,
 ) {
   return {
@@ -224,6 +224,16 @@ describe("resolveSandboxHost & sandbox.host.status", () => {
     const fn = handler.client?.methods?.["sandbox.host.status"];
     if (!fn) throw new Error("missing sandbox.host.status handler");
 
+    // Offline owner devices report online: false cleanly (no ZodError).
+    storage.devices.create(owner.user.id, {
+      id: newId("device"),
+      name: "Offline Laptop",
+      kind: "desktop",
+      status: "offline",
+      info: deviceInfo("windows", null),
+      createdAt: 15,
+    });
+
     const ownerRes = await fn(
       { identity: { userId: owner.user.id } } as unknown as ClientConnection,
       {},
@@ -232,6 +242,9 @@ describe("resolveSandboxHost & sandbox.host.status", () => {
     expect(ownerRes.activeDeviceId).toBe(hilda.id);
     expect(ownerRes.activeDeviceName).toBe("Hilda");
     expect(ownerRes.runtime).toBe("podman");
+    expect(
+      ownerRes.candidates.find((c) => c.name === "Offline Laptop")?.online,
+    ).toBe(false);
 
     try {
       await fn(

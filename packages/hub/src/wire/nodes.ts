@@ -1,6 +1,10 @@
 /** RF-12: Hub signing key, Hub-as-node, node service, browser/desktop help, desktop broker, pairing. */
 import { join } from "node:path";
-import { type HubFeature, toolCallSigningInput } from "@bokybot/protocol";
+import {
+  type HubFeature,
+  toolCallSigningInput,
+  type UserId,
+} from "@bokybot/protocol";
 import type { Accounts } from "../accounts/index.ts";
 import type { Approvals } from "../approvals/service.ts";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
@@ -52,7 +56,7 @@ export interface WireNodes {
   pairing: ReturnType<typeof createPairing>;
   terminalSessions: TerminalSessions;
   sandboxHostDeps: SandboxHostDeps;
-  resolveSandboxHost: () => ResolvedSandboxHost;
+  resolveSandboxHost: (callerUserId?: UserId) => ResolvedSandboxHost;
   publicOrigin: () => string | undefined;
 }
 
@@ -148,7 +152,8 @@ export async function wireNodes(deps: WireNodesDeps): Promise<WireNodes> {
         : undefined,
     settings: storage.hubConfigSettings,
   };
-  const resolveSandboxHostFn = () => resolveSandboxHost(sandboxHostDeps);
+  const resolveSandboxHostFn = (callerUserId?: UserId) =>
+    resolveSandboxHost(sandboxHostDeps, callerUserId);
 
   const desktop = createDesktop({
     devices: storage.devices,

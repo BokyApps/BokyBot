@@ -6,11 +6,16 @@ sources: []
 ---
 # The bot's browser
 
-A bot can open web pages on one of your devices with the `browser` tool: navigate, click,
-type, read the page's text and take screenshots. It uses the device's own Chrome or Edge in
-the background, with a separate profile per bot, so its logins and cookies survive between
-tasks and never mix with yours or another bot's. A bot's browser is headless by default:
-nobody sees a window.
+A bot can open web pages with the `browser` tool: navigate, click, type, read the page's text
+and take screenshots.
+
+- **Sandboxed bots** (the default) get their own isolated Chromium browser inside their own
+  sandboxed desktop container — **no paired device access is required** (omit `device`). They
+  never touch a host machine's Chrome profile or host files, and browser downloads go directly
+  into the bot's private `/work` scratch folder so `send_file` can share them back cleanly.
+- **Full-access bots** with assigned paired devices use the device's own Chrome or Edge in the
+  background (with a separate profile per bot, headless by default), or the device's desktop box
+  browser when `desktop: true` is passed.
 
 ## The browser in your desktop box
 

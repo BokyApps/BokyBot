@@ -392,10 +392,10 @@ export function prepareRunTools(params: {
   });
   const botIsSandboxed =
     bot.sandbox.mode === "sandboxed" ||
-    bot.visibility === "shared" ||
-    bot.userId !== userId;
+    (bot.sandbox.mode === "host" &&
+      (bot.visibility === "shared" || bot.userId !== userId));
   const sandboxHostReady =
-    botIsSandboxed && options.resolveSandboxHost?.().ok === true;
+    botIsSandboxed && options.resolveSandboxHost?.(userId).ok === true;
   const devicePrompt = renderDevicePrompt(ownOnline, {
     ...(defaultDeviceId ? { defaultDeviceId } : {}),
     tools: enabledNames,

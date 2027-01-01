@@ -327,6 +327,10 @@ describe("RD-04: the box's own browser, as argv", () => {
     expect(flagAll(args, "-e")).toContain("XDG_DOWNLOAD_DIR=/work");
     expect(args).toContain("--userns=keep-id");
     expect(flag(args, "--user")).toBe("0:0");
+    expect(flag(args, "--memory")).toBe("2g");
+    expect(flag(args, "--memory-swap")).toBe("2g");
+    expect(flag(args, "--pids-limit")).toBe("512");
+    expect(flag(args, "--cpus")).toBe("2");
 
     // Commas (CSV mount smuggling) and relative paths are rejected before podman run.
     expect(() =>

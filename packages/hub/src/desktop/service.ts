@@ -70,6 +70,7 @@ export interface DesktopService {
     botId: BotId;
     deviceId: DeviceId;
   }): void;
+  revokeSandboxBot(botId: BotId): void;
   mint(
     userId: UserId,
     deviceId: DeviceId | undefined,
@@ -630,24 +631,49 @@ export function createDesktop(options: DesktopServiceOptions): DesktopService {
         deviceId: entry.deviceId,
       });
     },
+    revokeSandboxBot(botId) {
+      for (const [boxId, entry] of [...sandboxBoxes.entries()]) {
+        if (entry.botId !== botId) continue;
+        sandboxBoxes.delete(boxId);
+        for (const t of [...tunnels.values()]) {
+          if (t.boxId !== boxId) continue;
+          t.socket?.close(1008, "access revoked");
+          sendEnd(t, "done");
+          forget(t);
+        }
+      }
+    },
     async mint(userId, deviceId, rawBoxId) {
       const boxId = boxIdOf(rawBoxId);
       if (isSandboxDesktopBoxId(boxId)) {
         // Strict per-(userId, botId) authorization for isolated sandbox desktop boxes.
+        // Same-origin safety (C2): interactive viewing is limited to bots owned by the
+        // viewer so a shared bot owned by another user cannot serve same-origin HTML.
         let targetDeviceId: DeviceId | undefined;
         const registered = sandboxBoxes.get(boxId);
         if (registered) {
+          const ownedBot = options.bots?.getVisible(userId, registered.botId);
           if (
             registered.userId !== userId ||
-            (options.bots && !options.bots.getVisible(userId, registered.botId))
+            (options.bots && (!ownedBot || ownedBot.userId !== userId))
           ) {
-            if (registered.userId === userId) sandboxBoxes.delete(boxId);
+            if (registered.userId === userId) {
+              sandboxBoxes.delete(boxId);
+              for (const t of [...tunnels.values()]) {
+                if (t.boxId !== boxId) continue;
+                t.socket?.close(1008, "access revoked");
+                sendEnd(t, "done");
+                forget(t);
+              }
+            }
             throw new RpcError(ErrorCode.NotFound, "no such desktop");
           }
           targetDeviceId = registered.deviceId;
         } else if (options.bots && options.resolveSandboxHostDevice) {
-          // Recover mapping after a Hub restart by matching against visible bots for this user.
-          const visible = options.bots.listVisible(userId);
+          // Recover mapping after a Hub restart by matching against bots owned by this user.
+          const visible = options.bots
+            .listVisible(userId)
+            .filter((b) => b.userId === userId);
           for (const bot of visible) {
             const expected = await sandboxDesktopBoxId(bot.id, userId);
             if (expected === boxId) {

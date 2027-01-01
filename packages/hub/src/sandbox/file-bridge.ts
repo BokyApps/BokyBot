@@ -20,7 +20,7 @@ import {
 import type { ResolvedSandboxHost } from "./host.ts";
 
 export interface SandboxFileBridgeDeps {
-  resolveHost: () => ResolvedSandboxHost;
+  resolveHost: (callerUserId?: UserId) => ResolvedSandboxHost;
   sign: (input: Uint8Array) => Promise<string>;
   now?: () => number;
 }
@@ -75,7 +75,7 @@ export function createSandboxFileBridge(
 
   return {
     async stat(userId, botId, paths) {
-      const host = deps.resolveHost();
+      const host = deps.resolveHost(userId);
       if (!host.ok) return null;
       if (!host.node.features.has(NODE_FEATURE_SANDBOX_FILES)) return null;
       const params = await signProof("sandbox.stat", host, {
@@ -97,39 +97,55 @@ export function createSandboxFileBridge(
     readStream(userId, botId, relPath, expectedSize) {
       let offset = 0;
       let done = false;
+      const limit = Math.max(0, expectedSize);
       return new ReadableStream<Uint8Array>({
         async pull(controller) {
           if (done) {
             controller.close();
             return;
           }
-          const host = deps.resolveHost();
+          if (offset >= limit) {
+            done = true;
+            controller.close();
+            return;
+          }
+          const host = deps.resolveHost(userId);
           if (!host.ok) {
             controller.error(new Error(host.message));
             return;
           }
           try {
+            const remaining = limit - offset;
+            const requestLength = Math.min(SANDBOX_FILE_CHUNK_BYTES, remaining);
             const params = await signProof("sandbox.readChunk", host, {
               sandbox: sandboxFor(userId, botId),
               relPath,
               offset,
-              length: SANDBOX_FILE_CHUNK_BYTES,
+              length: requestLength,
             });
             const chunk = await host.node.conn.request(
               "sandbox.readChunk",
               params,
               { timeoutMs: RPC_TIMEOUT_MS },
             );
+            if (chunk.size > limit) {
+              controller.error(
+                new Error("sandbox file grew beyond its checked size"),
+              );
+              return;
+            }
             const bytes = new Uint8Array(Buffer.from(chunk.data, "base64"));
+            if (bytes.byteLength > remaining) {
+              controller.error(
+                new Error("sandbox file exceeded its checked size"),
+              );
+              return;
+            }
             offset += bytes.byteLength;
             if (bytes.byteLength > 0) {
               controller.enqueue(bytes);
             }
-            if (
-              chunk.eof ||
-              bytes.byteLength === 0 ||
-              (expectedSize > 0 && offset >= expectedSize)
-            ) {
+            if (chunk.eof || bytes.byteLength === 0 || offset >= limit) {
               done = true;
               controller.close();
             }

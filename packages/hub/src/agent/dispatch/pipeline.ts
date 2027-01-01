@@ -786,11 +786,23 @@ export function createToolExecutionPipeline(
     const effectiveDefaultDeviceId = run.originDeviceId ?? liveDefaultDeviceId;
 
     const currentBotForTarget = liveBot();
+    const isEffectivelySandboxed = (b: Bot): boolean =>
+      b.sandbox.mode === "sandboxed" ||
+      (b.sandbox.mode === "host" &&
+        (b.visibility === "shared" || b.userId !== userId));
     const botIsSandboxed =
-      bot.sandbox.mode === "sandboxed" ||
-      currentBotForTarget.sandbox.mode === "sandboxed" ||
-      bot.visibility === "shared" ||
-      bot.userId !== userId;
+      isEffectivelySandboxed(bot) ||
+      isEffectivelySandboxed(currentBotForTarget);
+    const ceilingTargetId = deviceId ?? effectiveDefaultDeviceId;
+    const ceilingMode =
+      ceilingTargetId !== undefined
+        ? ctx.sandboxCeiling?.(ceilingTargetId)
+        : undefined;
+    const botMayBeConfined =
+      botIsSandboxed ||
+      bot.sandbox.mode !== "host" ||
+      currentBotForTarget.sandbox.mode !== "host" ||
+      (ceilingMode !== undefined && ceilingMode !== "host");
     const hasReachableDefault =
       effectiveDefaultDeviceId !== undefined &&
       reaches(liveAllowedDevices(), effectiveDefaultDeviceId);
@@ -809,7 +821,7 @@ export function createToolExecutionPipeline(
         >
       | undefined;
     if (wantsSandboxHost && ctx.resolveSandboxHost) {
-      const host = ctx.resolveSandboxHost();
+      const host = ctx.resolveSandboxHost(userId);
       if (host.ok) {
         useSandboxHost = true;
         resolvedSandboxHost = host;
@@ -838,7 +850,10 @@ export function createToolExecutionPipeline(
         spec.name === "external_app_send" ||
         spec.name === "browser" ||
         spec.name === "desktop" ||
-        (spec.name === "sandbox" && valid.args.network === true);
+        spec.name === "sandbox" ||
+        spec.name === "shell" ||
+        spec.name === "files_write" ||
+        spec.name === "files_edit";
       const foreignDeviceExfil =
         spec.targetable &&
         policyDeviceId !== undefined &&
@@ -941,7 +956,7 @@ export function createToolExecutionPipeline(
       askPerson &&
       (spec.name === "desktop" ||
         valid.args.desktop === true ||
-        botIsSandboxed);
+        botMayBeConfined);
     const askTimeoutMs = askPerson
       ? isDesktopHandover
         ? DESKTOP_HELP_CALL_TIMEOUT_MS
@@ -1340,9 +1355,10 @@ export function createToolExecutionPipeline(
       opts?: { sandbox?: boolean; expectedBoxId?: DesktopBoxId },
     ) => {
       if (!askPerson) return;
-      const broker = isDesktopHandover ? ctx.desktopHelp : ctx.browserHelp;
+      const useDesktop = isDesktopHandover || opts?.sandbox === true;
+      const broker = useDesktop ? ctx.desktopHelp : ctx.browserHelp;
       if (!broker) return;
-      if (isDesktopHandover && ctx.desktopHelp) {
+      if (useDesktop && ctx.desktopHelp) {
         ctx.desktopHelp.registerCall({
           callId: info.callId,
           userId,
@@ -1866,11 +1882,12 @@ export function createToolExecutionPipeline(
     if (step?.kind === "tool_call") ctx.putStep({ ...step, endedAt: now() });
 
     const [place] =
-      spec.name === "shell"
+      spec.name === "shell" || useSandboxHost
         ? []
         : callSources(spec.name, valid.args, result.deviceId);
     const sourceDetail =
       spec.name === "shell" ? safeCommandHint(valid.args.command) : undefined;
+    const quarantineOwnerId = useSandboxHost ? userId : deviceOwner;
     const found = ctx.foundIn(
       place ?? {
         kind: "tool",
@@ -1878,7 +1895,7 @@ export function createToolExecutionPipeline(
         ...(useSandboxHost ? {} : { deviceId: result.deviceId }),
       },
       {
-        ...(deviceOwner ? { ownerId: deviceOwner } : {}),
+        ...(quarantineOwnerId ? { ownerId: quarantineOwnerId } : {}),
         ...(sourceDetail ? { sourceDetail } : {}),
       },
     );
@@ -1989,27 +2006,30 @@ export function createToolExecutionPipeline(
     }
     if (spec.name === "desktop" && result.status === "ok") {
       if (confined) {
-        const expectedBoxId = await sandboxDesktopBoxId(bot.id, userId);
-        const boxIds = extractRunningDesktopBoxIds(
-          valid.args.action,
-          cleaned,
-          valid.args.boxId,
-        );
-        for (const boxId of boxIds) {
-          if (!isSandboxDesktopBoxId(boxId) || boxId !== expectedBoxId) {
-            continue;
+        // Same-origin safety (C2): only attach interactive sandbox desktop cards for the bot's own owner.
+        if (bot.userId === userId) {
+          const expectedBoxId = await sandboxDesktopBoxId(bot.id, userId);
+          const boxIds = extractRunningDesktopBoxIds(
+            valid.args.action,
+            cleaned,
+            valid.args.boxId,
+          );
+          for (const boxId of boxIds) {
+            if (!isSandboxDesktopBoxId(boxId) || boxId !== expectedBoxId) {
+              continue;
+            }
+            ctx.registerSandboxDesktop?.({
+              boxId,
+              userId,
+              botId: bot.id,
+              deviceId: result.deviceId,
+            });
+            state.addDesktop({
+              boxId,
+              sandbox: true,
+              deviceName: "Sandbox",
+            });
           }
-          ctx.registerSandboxDesktop?.({
-            boxId,
-            userId,
-            botId: bot.id,
-            deviceId: result.deviceId,
-          });
-          state.addDesktop({
-            boxId,
-            sandbox: true,
-            deviceName: "Sandbox",
-          });
         }
       } else {
         const ownedDevice = storage.devices?.get(userId, result.deviceId);

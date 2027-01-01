@@ -139,8 +139,9 @@ export function sendFileTool(options: SendFileOptions): HubTool {
       const canUseSandboxBridge =
         options.sandboxFiles !== undefined &&
         (ctx.bot.sandbox.mode === "sandboxed" ||
-          ctx.bot.visibility === "shared" ||
-          ctx.bot.userId !== ctx.userId);
+          (ctx.bot.sandbox.mode === "host" &&
+            (ctx.bot.visibility === "shared" ||
+              ctx.bot.userId !== ctx.userId)));
       if (!folders && !canUseSandboxBridge) {
         return toolError(
           "no_folders",
@@ -427,6 +428,7 @@ export function sendFileTool(options: SendFileOptions): HubTool {
             const file = join(dir, "out.zip");
             const sink = Bun.file(file).writer();
             let openedTotal = 0;
+            let streamedTotal = 0;
             const entries: ZipEntry[] = staged.map((s) => {
               if (s.kind === "remote") {
                 return {
@@ -443,12 +445,27 @@ export function sendFileTool(options: SendFileOptions): HubTool {
                     if (!bridge) {
                       throw new Refused(`${s.name}: sandbox unavailable`);
                     }
-                    return bridge.readStream(
+                    const rawStream = bridge.readStream(
                       ctx.userId,
                       ctx.bot,
                       s.relPath,
                       s.size,
                     );
+                    const cap = new TransformStream<Uint8Array, Uint8Array>({
+                      transform(chunk, controller) {
+                        streamedTotal += chunk.byteLength;
+                        if (streamedTotal > options.maxBytes) {
+                          controller.error(
+                            new Refused(
+                              `the files add up to over the ${humanSize(options.maxBytes)} limit`,
+                            ),
+                          );
+                          return;
+                        }
+                        controller.enqueue(chunk);
+                      },
+                    });
+                    return rawStream.pipeThrough(cap);
                   },
                   async close() {},
                 };

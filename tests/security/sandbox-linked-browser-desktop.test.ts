@@ -165,7 +165,9 @@ describe("Sandbox-linked browser, desktop box, and sandbox (zero paired device a
           tool: finalTool,
           args: finalArgs,
           ...(rewrite?.sandbox ? { sandbox: rewrite.sandbox } : {}),
-          sandboxHost: req.sandboxHost,
+          ...(req.sandboxHost !== undefined
+            ? { sandboxHost: req.sandboxHost }
+            : {}),
           deviceId: target,
         });
         return {
@@ -351,7 +353,9 @@ describe("Sandbox-linked browser, desktop box, and sandbox (zero paired device a
     ]);
 
     const router = createToolRouter(
-      { get: (id) => (id === hilda.id ? node : undefined) },
+      {
+        get: (id: DeviceId) => (id === hilda.id ? node : undefined),
+      } as unknown as Parameters<typeof createToolRouter>[0],
       {
         devices: storage.devices,
         logger: silentLogger,
@@ -435,11 +439,32 @@ describe("Sandbox-linked browser, desktop box, and sandbox (zero paired device a
       updatedAt: 15,
     });
 
+    const memberAOwnBot = storage.bots.create(memberA.user.id, {
+      id: newId("bot"),
+      name: "MemberA Ogre",
+      avatar: "preset:ogre",
+      instructions: "Help",
+      tools: ["desktop", "browser"],
+      allowedDevices: [],
+      sandbox: { mode: "sandboxed" },
+      createdAt: 16,
+      updatedAt: 16,
+    });
+
     const ownerBox = await sandboxDesktopBoxId(sharedBot.id, owner.user.id);
-    const memberABox = await sandboxDesktopBoxId(sharedBot.id, memberA.user.id);
+    const memberASharedBox = await sandboxDesktopBoxId(
+      sharedBot.id,
+      memberA.user.id,
+    );
+    const memberAOwnBox = await sandboxDesktopBoxId(
+      memberAOwnBot.id,
+      memberA.user.id,
+    );
     const memberBBox = await sandboxDesktopBoxId(sharedBot.id, memberB.user.id);
     expect(isSandboxDesktopBoxId(ownerBox)).toBe(true);
-    expect(new Set([ownerBox, memberABox, memberBBox]).size).toBe(3);
+    expect(
+      new Set([ownerBox, memberASharedBox, memberAOwnBox, memberBBox]).size,
+    ).toBe(4);
 
     const node = fakeNode(owner.user.id, hilda.id, ["desktop"]);
     const desktop = createDesktop({
@@ -452,25 +477,40 @@ describe("Sandbox-linked browser, desktop box, and sandbox (zero paired device a
     });
 
     desktop.registerSandboxBox({
-      boxId: memberABox,
+      boxId: memberAOwnBox,
+      userId: memberA.user.id,
+      botId: memberAOwnBot.id,
+      deviceId: hilda.id,
+    });
+    desktop.registerSandboxBox({
+      boxId: memberASharedBox,
       userId: memberA.user.id,
       botId: sharedBot.id,
       deviceId: hilda.id,
     });
 
-    // Member A can mint their own sandbox desktop session without knowing host deviceId
-    const mintedA = await desktop.mint(memberA.user.id, undefined, memberABox);
-    expect(mintedA.path).toBe(`/desktop/${memberABox}/`);
+    // Member A can mint their own personal bot's sandbox desktop without knowing host deviceId
+    const mintedA = await desktop.mint(
+      memberA.user.id,
+      undefined,
+      memberAOwnBox,
+    );
+    expect(mintedA.path).toBe(`/desktop/${memberAOwnBox}/`);
+
+    // Same-origin safety (C2): Member A CANNOT open interactive desktop for another user's shared bot
+    await expect(
+      desktop.mint(memberA.user.id, undefined, memberASharedBox),
+    ).rejects.toMatchObject({ code: ErrorCode.NotFound });
 
     // Member B CANNOT mint Member A's or Owner's sandbox desktop
     await expect(
-      desktop.mint(memberB.user.id, undefined, memberABox),
+      desktop.mint(memberB.user.id, undefined, memberAOwnBox),
     ).rejects.toMatchObject({ code: ErrorCode.NotFound });
     await expect(
       desktop.mint(memberB.user.id, undefined, ownerBox),
     ).rejects.toMatchObject({ code: ErrorCode.NotFound });
 
-    // Even after Hub restart (unregistered in memory), Member A recovers only their own box
+    // Even after Hub restart (unregistered in memory), Member A recovers only their own bot's box
     const desktopAfterRestart = createDesktop({
       devices: storage.devices,
       bots: storage.bots,
@@ -482,16 +522,15 @@ describe("Sandbox-linked browser, desktop box, and sandbox (zero paired device a
     const recoveredA = await desktopAfterRestart.mint(
       memberA.user.id,
       undefined,
-      memberABox,
+      memberAOwnBox,
     );
-    expect(recoveredA.path).toBe(`/desktop/${memberABox}/`);
+    expect(recoveredA.path).toBe(`/desktop/${memberAOwnBox}/`);
 
-    // Unsharing the bot immediately revokes Member A's access to their cached sandbox box
-    storage.bots.update(owner.user.id, sharedBot.id, {
-      visibility: "personal",
-    });
+    // Revoking/deleting the bot immediately blocks new sessions
+    desktop.revokeSandboxBot(memberAOwnBot.id);
+    storage.bots.delete(memberA.user.id, memberAOwnBot.id);
     await expect(
-      desktop.mint(memberA.user.id, undefined, memberABox),
+      desktop.mint(memberA.user.id, undefined, memberAOwnBox),
     ).rejects.toMatchObject({ code: ErrorCode.NotFound });
   });
 
@@ -623,8 +662,8 @@ describe("Sandbox-linked browser, desktop box, and sandbox (zero paired device a
     });
     await sent.done;
 
-    // Only offline sandbox ran; browser, desktop, and networked sandbox were all blocked by H3!
-    expect(dispatched).toEqual(["sandbox"]);
+    // After reading caller's private wiki, ALL sandbox exec/write/egress calls (browser, desktop, sandbox) are blocked (Opus H2)!
+    expect(dispatched).toEqual([]);
   });
 
   test("send_file streams remote /work files and zips empty local /work via signed sandbox bridge", async () => {
@@ -725,6 +764,7 @@ describe("Sandbox-linked browser, desktop box, and sandbox (zero paired device a
           conversationId: owner.conversation.id,
           runId: owner.run.id,
           allowedDevices: [],
+          tainted: false,
           signal: new AbortController().signal,
         },
       );
@@ -741,6 +781,7 @@ describe("Sandbox-linked browser, desktop box, and sandbox (zero paired device a
           conversationId: owner.conversation.id,
           runId: owner.run.id,
           allowedDevices: [],
+          tainted: false,
           signal: new AbortController().signal,
         },
       );
@@ -765,8 +806,11 @@ describe("Sandbox-linked browser, desktop box, and sandbox (zero paired device a
       "device tools (shell, files, browser, screen) can't be used",
     );
 
+    const storage = memoryStorage();
+    const tenant = seedTenant(storage, "Owner", "owner");
     const sysPrompt = buildSystemPrompt({
       bot: {
+        ...tenant.bot,
         name: "Ogre",
         instructions: "Help the user.",
       },
