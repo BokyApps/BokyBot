@@ -1072,7 +1072,7 @@ test("brain.approval.set saves and clears specific models on both harness and AP
   expect(noEligibleErr.code).toBe(ErrorCode.InvalidParams);
 });
 
-test("brain.backup.get and brain.backup.set persist Hub default backup brain, reject Antigravity, and enforce owner-only", async () => {
+test("brain.backup.get and brain.backup.set persist Hub default backup brain (including Antigravity) and enforce owner-only", async () => {
   const h = setup([ready("claude-code"), ready("antigravity")]);
   expect((await h.call("brain.backup.get", {})).brain).toBeNull();
 
@@ -1086,16 +1086,16 @@ test("brain.backup.get and brain.backup.set persist Hub default backup brain, re
   });
   expect((await h.call("brain.backup.get", {})).brain).toEqual(claude);
 
-  const agyErr = await h.failure(() =>
-    h.call("brain.backup.set", {
-      brain: {
-        kind: "harness",
-        runtimeId: "antigravity",
-        accountId: "default",
-      },
-    }),
-  );
-  expect(agyErr.code).toBe(ErrorCode.InvalidParams);
+  const agy = {
+    kind: "harness" as const,
+    runtimeId: "antigravity" as const,
+    accountId: "default",
+    model: "gemini-4-carbon",
+  };
+  expect(await h.call("brain.backup.set", { brain: agy })).toEqual({
+    brain: agy,
+  });
+  expect((await h.call("brain.backup.get", {})).brain).toEqual(agy);
 
   const memberErr = await h.failure(() =>
     h.call("brain.backup.set", { brain: null }, h.member.user.id),

@@ -1554,7 +1554,7 @@ export const ClientToHub = {
     z.object({}),
     z.object({ brain: BotBrain.nullable() }),
   ),
-  /** Set or clear the Hub-wide default Backup brain. Owner only; Antigravity is refused (primary-only). */
+  /** Set or clear the Hub-wide default Backup brain. Owner only. */
   "brain.backup.set": request(
     z.object({ brain: BotBrain.nullable() }),
     z.object({ brain: BotBrain.nullable() }),

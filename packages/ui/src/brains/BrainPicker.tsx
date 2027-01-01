@@ -104,6 +104,25 @@ export function sameBrain(a: BotBrain | null, b: BotBrain | null): boolean {
   return key(a) === key(b);
 }
 
+/**
+ * True when two brains point at the exact same `(brain, model)` target regardless of reasoning
+ * effort. Matches `sameBotBrain` in error recovery and the Hub's backup-clash check so a bot can
+ * use a different model on the same multi-model brain as its backup, while blocking a no-op loop.
+ */
+export function sameBrainModel(
+  a: BotBrain | null,
+  b: BotBrain | null,
+): boolean {
+  const key = (brain: BotBrain | null): string => {
+    if (!brain) return "";
+    const n = normalizeBrain(brain);
+    return n.kind === "api"
+      ? `api\u0000${n.providerId ?? ""}\u0000${n.model ?? ""}`
+      : `harness\u0000${n.runtimeId}\u0000${n.accountId}\u0000${n.model ?? ""}`;
+  };
+  return key(a) === key(b);
+}
+
 /** The level a model runs at when the bot has not picked one (OB-40). */
 const fallbackLevel = (
   offered: readonly string[],
@@ -144,10 +163,7 @@ export function BrainPicker({
    * Absent, it is only the "Pick a brain" prompt: a bot is never moved back to no brain.
    */
   nullLabel?: string | undefined;
-  /**
-   * OB-99: harnesses this picker never offers (Antigravity as a backup brain: it answers
-   * only chats the owner types). The Hub refuses them anyway; this keeps the choice away.
-   */
+  /** Optional harness runtime IDs to hide from this picker. */
   excludeRuntimes?: readonly string[] | undefined;
 }) {
   const [list, setList] = useState<BrainList | undefined>(initialBrains);

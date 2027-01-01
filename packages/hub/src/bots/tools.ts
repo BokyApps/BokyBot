@@ -55,9 +55,7 @@ const brainParams = {
     .optional(),
   backupBrain: botRef
     .nullable()
-    .describe(
-      "Optional backup brain id from list_brains (null clears it; Antigravity is not allowed as backup)",
-    )
+    .describe("Optional backup brain id from list_brains (null clears it)")
     .optional(),
   backupModel: z
     .string()

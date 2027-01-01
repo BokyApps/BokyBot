@@ -182,10 +182,12 @@ watched supervision tasks) and ends its turn:
   deadlines with unified stall-escalation ladders and cumulative nudge preservation.
 - **Backup Brain failover:** On "big" errors (quota/credits/429, auth/401/403, unavailable
   model/404) or once primary retries are exhausted, tasks automatically fail over to the
-  configured **Backup Brain** (tracking the full set of already-tried brains to prevent
+  configured **Backup Brain** (including Antigravity or a different model on the same
+  multi-model brain; tracking the full set of already-tried `(brain, model)` pairs to prevent
   ping-pong loops; up to **1** backup retry; **4** total recoveries max). Failover only
-  switches brain/model fields — sandbox, device access, tools, approvals, and sticky taint are
-  never relaxed, and Antigravity is never used as a Backup Brain.
+  switches brain/model fields — sandbox, device access, tools, approvals, sticky taint, and
+  harness account ownership are never relaxed, and an API-only bot never escalates to a harness
+  backup brain.
 
 ## Live granular progress bars
 

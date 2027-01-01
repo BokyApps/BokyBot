@@ -1007,7 +1007,9 @@ describe("OB-41 a bot's backup brain", () => {
     });
     const section = q.getByRole("group", { name: "Backup brain" });
     expect(
-      q.getByText("Used when the main brain is unavailable."),
+      q.getByText(
+        "Used when the main brain is unavailable. You can also pick a different model on the same brain.",
+      ),
     ).toBeTruthy();
     const picker = rtl.within(section).getByRole("combobox", {
       name: "Backup brain",
@@ -1089,9 +1091,178 @@ describe("OB-41 a bot's backup brain", () => {
         target: { value: main.model },
       });
     });
-    expect(q.getByRole("alert").textContent).toBe("Same as the main brain");
+    expect(q.getByRole("alert").textContent).toBe(
+      "Same brain and model as the main brain — pick a different model or another brain.",
+    );
     await save();
     expect(updated).toHaveLength(0);
+  });
+
+  test("allows Antigravity as backup brain on another brain and with a different model on Antigravity, while blocking same brain+model", async () => {
+    const agyBrainList = {
+      brains: [
+        {
+          id: "harness:claude-code:default",
+          ref: {
+            kind: "harness",
+            runtimeId: "claude-code",
+            accountId: "default",
+          },
+          label: "Claude Code",
+          ready: true,
+          models: [
+            {
+              id: "claude-opus-4-6",
+              label: "Claude Opus",
+              reasoning: ["low", "high"],
+            },
+          ],
+        },
+        {
+          id: "harness:antigravity:default",
+          ref: {
+            kind: "harness",
+            runtimeId: "antigravity",
+            accountId: "default",
+          },
+          label: "Antigravity",
+          account: "Personal",
+          ready: true,
+          models: [
+            {
+              id: "gemini-4-neon",
+              label: "Gemini Neon",
+              reasoning: ["low", "high"],
+            },
+            {
+              id: "claude-opus-5-5",
+              label: "Claude Opus 5.5",
+              reasoning: ["low", "high"],
+            },
+          ],
+        },
+      ],
+      default: null,
+    };
+    const request = (async (method: string) => {
+      if (method !== "brain.list") throw new Error("not served");
+      return agyBrainList;
+    }) as HubClient["request"];
+
+    // 1. Non-Antigravity bot selecting Antigravity as Backup brain.
+    const claudeBot = bot({
+      brain: {
+        kind: "harness",
+        runtimeId: "claude-code",
+        accountId: "default",
+        model: "claude-opus-4-6",
+        reasoning: "high",
+      },
+    });
+    const nonAgy = panel({
+      bots: [claudeBot],
+      editing: claudeBot.id,
+      providers: [p],
+      open: ["brain"],
+      request,
+    });
+    const nonAgyBackup = nonAgy.q.getByRole("group", { name: "Backup brain" });
+    await rtl.waitFor(() => {
+      const sel = rtl
+        .within(nonAgyBackup)
+        .getByLabelText("Backup brain") as HTMLSelectElement;
+      expect([...sel.options].map((o) => o.value)).toContain(
+        "harness:antigravity:default",
+      );
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.change(
+        rtl.within(nonAgyBackup).getByLabelText("Backup brain"),
+        { target: { value: "harness:antigravity:default" } },
+      );
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.change(rtl.within(nonAgyBackup).getByLabelText("Model"), {
+        target: { value: "gemini-4-neon" },
+      });
+    });
+    await nonAgy.save();
+    expect(nonAgy.updated).toHaveLength(1);
+    expect(nonAgy.updated[0]?.backupBrain).toEqual({
+      kind: "harness",
+      runtimeId: "antigravity",
+      accountId: "default",
+      model: "gemini-4-neon",
+      reasoning: "high",
+    });
+
+    rtl.cleanup();
+
+    // 2. Antigravity primary picking same Antigravity model (even different reasoning) is blocked,
+    // while picking a different model on Antigravity saves cleanly.
+    const agyBot = bot({
+      brain: {
+        kind: "harness",
+        runtimeId: "antigravity",
+        accountId: "default",
+        model: "gemini-4-neon",
+        reasoning: "high",
+      },
+    });
+    const sameAgy = panel({
+      bots: [agyBot],
+      editing: agyBot.id,
+      providers: [p],
+      open: ["brain"],
+      request,
+    });
+    const backupGroup = sameAgy.q.getByRole("group", { name: "Backup brain" });
+    await rtl.waitFor(() => {
+      const sel = rtl
+        .within(backupGroup)
+        .getByLabelText("Backup brain") as HTMLSelectElement;
+      expect([...sel.options].map((o) => o.value)).toContain(
+        "harness:antigravity:default",
+      );
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.change(
+        rtl.within(backupGroup).getByLabelText("Backup brain"),
+        { target: { value: "harness:antigravity:default" } },
+      );
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.change(rtl.within(backupGroup).getByLabelText("Model"), {
+        target: { value: "gemini-4-neon" },
+      });
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.change(
+        rtl.within(backupGroup).getByLabelText("Reasoning"),
+        { target: { value: "low" } },
+      );
+    });
+    expect(sameAgy.q.getByRole("alert").textContent).toBe(
+      "Same brain and model as the main brain — pick a different model or another brain.",
+    );
+    await sameAgy.save();
+    expect(sameAgy.updated).toHaveLength(0);
+
+    await rtl.act(async () => {
+      rtl.fireEvent.change(rtl.within(backupGroup).getByLabelText("Model"), {
+        target: { value: "claude-opus-5-5" },
+      });
+    });
+    expect(sameAgy.q.queryByRole("alert")).toBeNull();
+    await sameAgy.save();
+    expect(sameAgy.updated).toHaveLength(1);
+    expect(sameAgy.updated[0]?.backupBrain).toEqual({
+      kind: "harness",
+      runtimeId: "antigravity",
+      accountId: "default",
+      model: "claude-opus-5-5",
+      reasoning: "low",
+    });
   });
 
   test("defaulting the backup's level marks only the backup touched, never the main brain", async () => {

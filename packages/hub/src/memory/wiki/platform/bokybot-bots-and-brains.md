@@ -245,10 +245,11 @@ long multi-step reliability, low token cost, and high prompt-cache hit rates:
   never retried). Transient errors retry up to 2 times on the primary brain (`15 s`, `45 s`
   backoff), resetting a bloated or poisoned session when needed. On hard provider errors
   (quota/429, auth/401/403, unavailable/404) or once primary retries exhaust, the task
-  automatically fails over to the bot's (or Hub's) configured **Backup Brain** (up to 1
-  backup retry; 4 recoveries max) with a sanitized, fenced continuation summary. Failover
-  never relaxes sandbox, devices, tools, approvals, or sticky taint, and never uses
-  Antigravity (see [[bokybot-tasks]]).
+  automatically fails over to the bot's (or Hub's) configured **Backup Brain** (including
+  Antigravity or a different model on the same brain; up to 1 backup retry; 4 recoveries max)
+  with a sanitized, fenced continuation summary. Failover never relaxes sandbox, devices,
+  tools, approvals, sticky taint, or account ownership, and never escalates an API-only bot to
+  a harness brain (see [[bokybot-tasks]]).
 
 ## Upstream model transparency and silent-swap detection
 

@@ -34,7 +34,7 @@ import {
 } from "@bokybot/protocol";
 import { useEffect, useRef, useState } from "react";
 import { HARNESS_NAMES } from "../brains/BrainCards.tsx";
-import { BrainPicker, brainOfBot, sameBrain } from "../brains/BrainPicker";
+import { BrainPicker, brainOfBot, sameBrainModel } from "../brains/BrainPicker";
 import type { ModelPickerClient } from "../brains/ModelPicker";
 import {
   BotEmailPanel,
@@ -393,11 +393,14 @@ export function BotConfig({
     );
   }, [bot, open, client]);
 
-  // OB-41: the Hub refuses a backup equal to the main brain, so the form says why first. A
-  // null main brain is none of its own, which the Hub reads as an empty API brain.
+  // OB-41: the Hub refuses a backup targeting the exact same `(brain, model)` as the main brain
+  // (a no-op failover loop), while allowing a different model on the same brain.
   const backupClash =
-    backupBrain !== null && sameBrain(backupBrain, brain ?? { kind: "api" });
-  const backupError = backupClash ? "Same as the main brain" : undefined;
+    backupBrain !== null &&
+    sameBrainModel(backupBrain, brain ?? { kind: "api" });
+  const backupError = backupClash
+    ? "Same brain and model as the main brain — pick a different model or another brain."
+    : undefined;
   // OB-41b: the catalogue minus what the device checklist above already offers (RA-24).
   const otherTools =
     toolCatalog?.filter((t) => !DEVICE_TOOLS.has(t.name)) ?? [];
@@ -727,14 +730,14 @@ export function BotConfig({
                         Backup brain
                       </legend>
                       <p className="text-xs text-muted">
-                        Used when the main brain is unavailable.
+                        Used when the main brain is unavailable. You can also
+                        pick a different model on the same brain.
                       </p>
                       <BrainPicker
                         client={client}
                         value={backupBrain}
                         label="Backup brain"
                         nullLabel="None"
-                        excludeRuntimes={["antigravity"]}
                         explicitReasoning
                         {...(initialProviders === undefined
                           ? {}
