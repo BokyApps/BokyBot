@@ -57,6 +57,7 @@ import type {
   HubUpdatesService,
   NodeUpdatesService,
 } from "../updates/index.ts";
+import { resolveHubCommit, resolveHubVersion } from "../version.ts";
 import { voiceRoutes } from "../voice/routes.ts";
 import type { WireAgent } from "./agent.ts";
 import type { WireCapabilities } from "./capabilities.ts";
@@ -475,8 +476,14 @@ export function wireRoutes(deps: WireRoutesDeps): (app: HubApp) => void {
         ...(config.allowedOrigins ?? []),
         hubPageOrigin(config, livePort()),
       ],
-      version: deps.version ?? process.env.BOKY_VERSION,
-      commit: deps.commit ?? process.env.BOKY_COMMIT,
+      version:
+        deps.version ??
+        resolveHubVersion(process.env.BOKY_VERSION) ??
+        undefined,
+      commit:
+        deps.commit ??
+        resolveHubCommit(process.env.BOKY_COMMIT, process.env.BOKY_VERSION) ??
+        undefined,
       ...(deps.catalog ? { catalog: deps.catalog } : {}),
     })(app);
   };

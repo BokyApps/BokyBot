@@ -152,6 +152,32 @@ describe("formatHubVersionDisplay", () => {
       tooltip: "BokyBot v0.8.2 — Open Software updates",
       ariaLabel: "v0.8.2 — Open Software updates",
     });
+
+    const mainRelease = formatHubVersionDisplay(
+      baseStatus({
+        channel: "branch",
+        currentVersion: "v0.9.0.0",
+        currentCommit: "f294382d92b7624e",
+      }),
+    );
+    expect(mainRelease).toEqual({
+      label: "v0.9.0.0",
+      tooltip: "BokyBot v0.9.0.0 (f294382) — Open Software updates",
+      ariaLabel: "v0.9.0.0 — Open Software updates",
+    });
+
+    const withBuildMeta = formatHubVersionDisplay(
+      baseStatus({
+        channel: "branch",
+        currentVersion: "v0.9.0.0+f294382",
+        currentCommit: null,
+      }),
+    );
+    expect(withBuildMeta).toEqual({
+      label: "v0.9.0.0",
+      tooltip: "BokyBot v0.9.0.0 (f294382) — Open Software updates",
+      ariaLabel: "v0.9.0.0 — Open Software updates",
+    });
   });
 
   test("formats untagged dev commits cleanly", () => {
@@ -324,6 +350,35 @@ describe("HubVersionIndicator", () => {
       pushEvent(baseStatus({ currentVersion: "v0.8.3.0" }));
     });
     expect(btn.textContent).toBe("v0.8.3.0");
+  });
+
+  test("HubUpdatesPanel renders release version with commit once and avoids duplicating SHA on legacy dev-<sha>", async () => {
+    const modern = makeMockClient(
+      baseStatus({
+        channel: "branch",
+        currentVersion: "v0.9.0.0",
+        currentCommit: "f294382d92b7624e",
+      }),
+    );
+    const v1 = rtl.render(
+      <HubUpdatesPanel client={modern.client} totp={false} />,
+    );
+    await rtl.within(v1.container).findByText("v0.9.0.0 (f294382)");
+    v1.unmount();
+
+    const legacy = makeMockClient(
+      baseStatus({
+        channel: "branch",
+        currentVersion: "dev-f294382",
+        currentCommit: "f294382d92b7624e",
+      }),
+    );
+    const v2 = rtl.render(
+      <HubUpdatesPanel client={legacy.client} totp={false} />,
+    );
+    const dd2 = await rtl.within(v2.container).findByText("dev-f294382");
+    expect(dd2.textContent).toBe("dev-f294382");
+    v2.unmount();
   });
 
   test("clicking version indicator in App opens Settings directly to Software updates on desktop and mobile", async () => {

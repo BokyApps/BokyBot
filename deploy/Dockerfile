@@ -52,6 +52,7 @@ RUN --mount=type=cache,id=boky-bun-cache,target=/root/.bun/install/cache \
 # on `apps/desktop/src`, leaving only `COPY packages ./packages` uncached.
 COPY apps/desktop/src ./apps/desktop/src
 COPY packages ./packages
+COPY deploy/get.sh ./deploy/get.sh
 
 # Build the Vite UI in parallel with minified Hub, MCP, hook, embedded hub-node, and grep-worker
 # bundles, then stage all runtime files into `/out` so the runtime stage copies them in a single
@@ -59,12 +60,17 @@ COPY packages ./packages
 ARG BOKY_VERSION=dev BOKY_COMMIT=
 RUN set -eu; \
     echo "[boky-build] phase: bundle"; \
-    ver_json="$(bun -e 'process.stdout.write(JSON.stringify(process.env.BOKY_VERSION ?? "dev"))')"; \
+    app_ver="$(sed -nE 's/^VERSION="(v?[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?)"$/\1/p' deploy/get.sh 2>/dev/null | head -n 1 || true)"; \
+    if [ -n "$app_ver" ] && [ "${app_ver#v}" = "$app_ver" ]; then app_ver="v${app_ver}"; fi; \
+    eff_ver="${BOKY_VERSION:-dev}"; \
+    case "$eff_ver" in ""|dev|0.0.0|dev-*) if [ -n "$app_ver" ]; then eff_ver="$app_ver"; fi ;; esac; \
+    ver_json="$(BOKY_EFF_VER="$eff_ver" bun -e 'process.stdout.write(JSON.stringify(process.env.BOKY_EFF_VER ?? "dev"))')"; \
+    app_ver_json="$(BOKY_APP_VER="$app_ver" bun -e 'process.stdout.write(JSON.stringify(process.env.BOKY_APP_VER ?? ""))')"; \
     commit_json="$(bun -e 'process.stdout.write(JSON.stringify(process.env.BOKY_COMMIT ?? ""))')"; \
     mkdir -p /out/app; \
     bun run --filter @bokybot/ui build & \
     ui_pid=$!; \
-    bun build packages/hub/src/main.ts --target=bun --minify --external better-sqlite3 --external sharp --external jimp --external audio-decode --external link-preview-js --outfile=/out/app/hub.js \
+    bun build packages/hub/src/main.ts --target=bun --minify --define "__BOKY_APP_VERSION__=${app_ver_json}" --external better-sqlite3 --external sharp --external jimp --external audio-decode --external link-preview-js --outfile=/out/app/hub.js \
       && bun build packages/hub/src/runtimes/boky-mcp.ts --target=bun --minify --outfile=/out/app/boky-mcp.js \
       && bun build packages/hub/src/runtimes/commandcode-hook.ts --target=bun --minify --outfile=/out/app/commandcode-hook.js \
       && bun build packages/node/src/cli.ts --target=bun --minify --external playwright --external playwright-core \

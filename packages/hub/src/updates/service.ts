@@ -19,6 +19,7 @@ import type { PeerHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
 import type { Storage } from "../storage/repos.ts";
 import type { Emit, EventStream } from "../stream/event-stream.ts";
+import { resolveHubCommit, resolveHubVersion } from "../version.ts";
 import {
   DEFAULT_STALL_THRESHOLD_MS,
   resolveUpdateProgress,
@@ -201,6 +202,7 @@ export interface HubUpdatesOptions {
   releaseKey?: string | undefined;
   currentVersion?: string | null | undefined;
   currentCommit?: string | null | undefined;
+  fallbackVersion?: string | null | undefined;
   checkIntervalMs?: number | undefined;
   initialDelayMs?: number | undefined;
   hostPollIntervalMs?: number | undefined;
@@ -220,16 +222,30 @@ export function createHubUpdates(options: HubUpdatesOptions) {
   const hostJsonPath = join(updatesDir, "host.json");
   const dismissedJsonPath = join(updatesDir, "dismissed.json");
 
-  const currentVersion = sanitizeUpdateText(
+  const rawCurrentVersion =
     options.currentVersion !== undefined
       ? options.currentVersion
-      : env.BOKY_VERSION,
+      : env.BOKY_VERSION;
+  const rawCurrentCommit =
+    options.currentCommit !== undefined
+      ? options.currentCommit
+      : env.BOKY_COMMIT;
+  const currentVersion = sanitizeUpdateText(
+    options.currentVersion !== undefined &&
+      options.fallbackVersion === undefined
+      ? rawCurrentVersion
+      : resolveHubVersion(
+          rawCurrentVersion,
+          options.fallbackVersion !== undefined
+            ? options.fallbackVersion
+            : undefined,
+        ),
     128,
   );
   const currentCommit = sanitizeUpdateText(
-    options.currentCommit !== undefined
-      ? options.currentCommit
-      : env.BOKY_COMMIT,
+    options.currentCommit !== undefined && options.fallbackVersion === undefined
+      ? rawCurrentCommit
+      : resolveHubCommit(rawCurrentCommit, rawCurrentVersion),
     64,
   );
   const envInterval = Number(env.BOKY_UPDATE_CHECK_INTERVAL_MS);
@@ -440,16 +456,16 @@ export function createHubUpdates(options: HubUpdatesOptions) {
       const appliedVer = sanitizeUpdateText(host.appliedVersion, 128);
       const appliedSha = sanitizeUpdateText(host.appliedCommit, 64);
       const sameBuild =
-        (appliedSha !== null && commitsMatch(appliedSha, currentCommit)) ||
-        (appliedVer !== null && versionsMatch(appliedVer, currentVersion));
+        appliedSha !== null && currentCommit !== null
+          ? commitsMatch(appliedSha, currentCommit)
+          : appliedVer !== null && versionsMatch(appliedVer, currentVersion);
       const matchesRemote =
-        (appliedSha !== null &&
-          latestCommit !== null &&
-          commitsMatch(appliedSha, latestCommit)) ||
-        (appliedVer !== null &&
-          latestVersion !== null &&
-          versionsMatch(appliedVer, latestVersion)) ||
-        (latestCommit === null && latestVersion === null);
+        appliedSha !== null && latestCommit !== null
+          ? commitsMatch(appliedSha, latestCommit)
+          : (appliedVer !== null &&
+              latestVersion !== null &&
+              versionsMatch(appliedVer, latestVersion)) ||
+            (latestCommit === null && latestVersion === null);
       const clearRemoteIfSynced = () => {
         if (sameBuild && matchesRemote) remoteAvailable = false;
       };

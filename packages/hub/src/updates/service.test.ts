@@ -42,6 +42,7 @@ function setup(
     releaseKey?: string;
     currentVersion?: string | null;
     currentCommit?: string | null;
+    fallbackVersion?: string | null;
     checkIntervalMs?: number;
     initialDelayMs?: number;
     hostPollIntervalMs?: number;
@@ -885,5 +886,71 @@ describe("HubUpdatesService", () => {
     expect(branchStatus.state).toBe("available");
     expect(branchStatus.bumpLevel).toBeNull();
     expect(branchStatus.notifyInApp).toBe(true);
+  });
+
+  test("resolves dev-<sha> to baked app version while preserving commit tracking on branch channel", async () => {
+    const f = setup({
+      env: {
+        BOKY_VERSION: "dev-f294382",
+        BOKY_COMMIT: "f294382d92b7624e324be5f906deec16730b9a12",
+        BOKY_UPDATE_CHANNEL: "branch",
+        BOKY_UPDATE_BRANCH: "main",
+      },
+      fallbackVersion: "v0.9.0.0",
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            sha: "f294382d92b7624e324be5f906deec16730b9a12",
+            html_url: "https://github.com/BokyApps/BokyBot/commit/f294382",
+            commit: {
+              message: "chore(release): bump version to v0.9.0.0",
+              committer: { date: "2027-01-01T12:52:20Z" },
+            },
+          }),
+          { status: 200 },
+        ),
+    });
+
+    const st = await f.svc.check();
+    expect(st.currentVersion).toBe("v0.9.0.0");
+    expect(st.currentCommit).toBe("f294382d92b7624e324be5f906deec16730b9a12");
+    expect(st.state).toBe("idle");
+
+    // When a newer commit lands on main sharing the same v0.9.0.0 version, an update
+    // is still detected and a host.json from a different commit does not falsely clear it.
+    const fAhead = setup({
+      env: {
+        BOKY_VERSION: "v0.9.0.0",
+        BOKY_COMMIT: "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        BOKY_UPDATE_CHANNEL: "branch",
+        BOKY_UPDATE_BRANCH: "main",
+      },
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            sha: "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            html_url: "https://github.com/BokyApps/BokyBot/commit/2222222",
+            commit: {
+              message: "fix: post-release commit on main",
+              committer: { date: "2027-01-01T13:30:00Z" },
+            },
+          }),
+          { status: 200 },
+        ),
+    });
+    fAhead.setHostJson({
+      mode: "podman-quadlet",
+      channel: "branch",
+      branch: "main",
+      canApply: true,
+      updaterReady: true,
+      status: "updated",
+      appliedVersion: "v0.9.0.0",
+      appliedCommit: "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      updatedAt: 1_791_000_000_000,
+    });
+    const stAhead = await fAhead.svc.check();
+    expect(stAhead.currentVersion).toBe("v0.9.0.0");
+    expect(stAhead.state).toBe("available");
   });
 });

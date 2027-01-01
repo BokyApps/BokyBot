@@ -876,10 +876,20 @@ export function HubUpdatesPanel({
         <div className="rounded-card bg-bg p-2.5">
           <dt className="text-xs text-muted">Current version</dt>
           <dd className="font-medium text-fg">
-            {status?.currentVersion ?? "dev"}
-            {status?.currentCommit
-              ? ` (${status.currentCommit.slice(0, 7)})`
-              : ""}
+            {(() => {
+              const ver = status?.currentVersion?.trim() || "dev";
+              const shortSha = status?.currentCommit?.trim().slice(0, 7) || "";
+              const cleanVer =
+                shortSha && ver.endsWith(`+${shortSha}`)
+                  ? ver.slice(0, -(shortSha.length + 1))
+                  : ver;
+              const alreadyHasSha =
+                Boolean(shortSha) &&
+                cleanVer.toLowerCase().endsWith(`-${shortSha.toLowerCase()}`);
+              return shortSha && !alreadyHasSha
+                ? `${cleanVer} (${shortSha})`
+                : cleanVer;
+            })()}
           </dd>
         </div>
         <div className="rounded-card bg-bg p-2.5">

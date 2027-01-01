@@ -137,7 +137,7 @@ function readConnState(client: HubClient): ConnectionState | "unknown" {
 }
 
 const SEMVER_LIKE_RE =
-  /^v?(\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/;
+  /^v?(\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)(?:\+([0-9A-Za-z.-]+))?$/;
 const DEV_SHA_RE = /^dev-([0-9a-f]{7,40})$/i;
 
 export interface HubVersionDisplay {
@@ -175,9 +175,11 @@ export function formatHubVersionDisplay(
       label = shortCommit ? `dev-${shortCommit}` : "dev";
       detail = shortCommit ? `BokyBot dev (${shortCommit})` : "BokyBot dev";
     } else if (semver?.[1]) {
+      const buildMeta = semver[2]?.slice(0, 7) ?? null;
+      const effectiveCommit = shortCommit ?? buildMeta;
       label = `v${semver[1]}`;
-      detail = shortCommit
-        ? `BokyBot ${label} (${shortCommit})`
+      detail = effectiveCommit
+        ? `BokyBot ${label} (${effectiveCommit})`
         : `BokyBot ${label}`;
     } else {
       label = rawVersion;

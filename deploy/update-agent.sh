@@ -1302,6 +1302,65 @@ extract_log_error() {
   sanitize_progress_line "$line" 300
 }
 
+get_image_boky_version() {
+  local runtime="$1"
+  local image_ref="$2"
+  "$runtime" image inspect "$image_ref" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
+    | sed -n 's/^BOKY_VERSION=//p' | tail -n 1 | tr -d '\r[:space:]' || true
+}
+
+get_running_podman_version() {
+  local ver=""
+  ver=$(podman inspect "$CONTAINER_NAME" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^BOKY_VERSION=//p' | tail -n 1 | tr -d '\r[:space:]' || true)
+  if [ -z "$ver" ]; then
+    ver=$(get_image_boky_version podman "$TARGET_IMAGE")
+  fi
+  printf '%s' "$ver"
+}
+
+get_running_docker_version() {
+  local hub_image="$1"
+  local cid=""
+  local ver=""
+  if [ -f "$DEPLOY_DIR/docker-compose.yml" ]; then
+    cid=$(docker compose -f "$DEPLOY_DIR/docker-compose.yml" ps -q hub 2>/dev/null | head -n 1 || true)
+  fi
+  if [ -n "$cid" ]; then
+    ver=$(docker inspect "$cid" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^BOKY_VERSION=//p' | tail -n 1 | tr -d '\r[:space:]' || true)
+  fi
+  if [ -z "$ver" ] && [ -n "$hub_image" ]; then
+    ver=$(get_image_boky_version docker "$hub_image")
+  fi
+  printf '%s' "$ver"
+}
+
+extract_release_version_from_file() {
+  local file="$1"
+  [ -f "$file" ] && [ ! -L "$file" ] || return 0
+  local ver=""
+  ver=$(sed -nE 's/^VERSION="(v?[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?)"$/\1/p' "$file" 2>/dev/null | head -n 1 || true)
+  if [ -n "$ver" ] && [ "${ver#v}" = "$ver" ]; then
+    ver="v${ver}"
+  fi
+  printf '%s' "$ver"
+}
+
+resolve_source_version() {
+  local src_dir="$1"
+  local short_sha="$2"
+  local ver=""
+  ver=$(git -C "$src_dir" tag --points-at HEAD --sort=-v:refname 2>/dev/null \
+    | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$' | head -n 1 || true)
+  if [ -z "$ver" ]; then
+    ver=$(extract_release_version_from_file "$src_dir/deploy/get.sh")
+  fi
+  if [ -n "$ver" ]; then
+    printf '%s' "$ver"
+  else
+    printf 'dev-%s' "$short_sha"
+  fi
+}
+
 get_running_podman_commit() {
   local commit=""
   commit=$(podman inspect "$CONTAINER_NAME" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^BOKY_COMMIT=//p' | tail -n 1 | tr -d '\r[:space:]' || true)
@@ -1458,8 +1517,10 @@ apply_podman_quadlet() {
   local running_commit=""
   running_commit=$(get_running_podman_commit)
   if commits_match "$running_commit" "$target_commit"; then
+    local running_ver=""
+    running_ver=$(get_running_podman_version)
     say "bokybot-update-agent: already running ${target_commit:0:7}"
-    write_host_json "updated" "$req_id" "Already up to date." "" "dev-${target_commit:0:7}" "$target_commit" 100 "verify" "Already up to date."
+    write_host_json "updated" "$req_id" "Already up to date." "" "${running_ver:-dev-${target_commit:0:7}}" "$target_commit" 100 "verify" "Already up to date."
     return 0
   fi
 
@@ -1484,6 +1545,11 @@ apply_podman_quadlet() {
   if prebuilt_ref=$(resolve_prebuilt_image_ref "$repo_url" "$target_commit"); then
     if try_pull_prebuilt_image podman "$req_id" "$prebuilt_ref" "$target_commit" "localhost/bokybot-hub:${new_short}"; then
       used_prebuilt=1
+      local pulled_ver=""
+      pulled_ver=$(get_image_boky_version podman "localhost/bokybot-hub:${new_short}")
+      if [ -n "$pulled_ver" ]; then
+        new_ver="$pulled_ver"
+      fi
       say "bokybot-update-agent: pulled verified prebuilt image $prebuilt_ref"
     fi
   fi
@@ -1521,7 +1587,7 @@ apply_podman_quadlet() {
 
     new_commit=$(git -C "$build_src" rev-parse HEAD)
     new_short="${new_commit:0:7}"
-    new_ver="dev-${new_short}"
+    new_ver=$(resolve_source_version "$build_src" "$new_short")
 
     report_progress "applying" "$req_id" 22 "transfer" "Building updated BokyBot image (${new_short})…"
 
@@ -1770,8 +1836,10 @@ apply_docker_compose_branch() {
   local running_commit=""
   running_commit=$(get_running_docker_commit "$hub_image")
   if commits_match "$running_commit" "$target_commit"; then
+    local running_ver=""
+    running_ver=$(get_running_docker_version "$hub_image")
     say "bokybot-update-agent: already running ${target_commit:0:7}"
-    write_host_json "updated" "$req_id" "Already up to date." "" "dev-${target_commit:0:7}" "$target_commit" 100 "verify" "Already up to date."
+    write_host_json "updated" "$req_id" "Already up to date." "" "${running_ver:-dev-${target_commit:0:7}}" "$target_commit" 100 "verify" "Already up to date."
     return 0
   fi
 
@@ -1798,6 +1866,11 @@ apply_docker_compose_branch() {
   if prebuilt_ref=$(resolve_prebuilt_image_ref "$repo_url" "$target_commit"); then
     if try_pull_prebuilt_image docker "$req_id" "$prebuilt_ref" "$target_commit" "$staging_tag"; then
       used_prebuilt=1
+      local pulled_ver=""
+      pulled_ver=$(get_image_boky_version docker "$staging_tag")
+      if [ -n "$pulled_ver" ]; then
+        new_ver="$pulled_ver"
+      fi
       say "bokybot-update-agent: pulled verified prebuilt image $prebuilt_ref"
     fi
   fi
@@ -1835,7 +1908,7 @@ apply_docker_compose_branch() {
 
     new_commit=$(git -C "$build_src" rev-parse HEAD)
     new_short="${new_commit:0:7}"
-    new_ver="dev-${new_short}"
+    new_ver=$(resolve_source_version "$build_src" "$new_short")
     staging_tag="bokybot-hub-staging:${new_short}"
 
     report_progress "applying" "$req_id" 22 "transfer" "Building updated BokyBot image (${new_short})…"

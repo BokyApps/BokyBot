@@ -42,6 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-tags: true
           persist-credentials: false
       - name: Log in to GHCR
         env:
@@ -56,12 +57,23 @@ jobs:
           root="${GITHUB_REPOSITORY,,}"
           image="ghcr.io/$root"
           short="${GITHUB_SHA:0:7}"
+          version="$(git tag --points-at HEAD --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$' | head -n 1 || true)"
+          if [ -z "$version" ] && [ -f deploy/get.sh ]; then
+            version="$(sed -nE 's/^VERSION="(v?[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?)"$/\1/p' deploy/get.sh | head -n 1 || true)"
+            if [ -n "$version" ] && [[ "$version" != v* ]]; then
+              version="v${version}"
+            fi
+          fi
+          if [ -z "$version" ]; then
+            version="dev-${short}"
+          fi
+          echo "Resolved Hub image version: ${version} (${short})"
           cache_ref="$image:buildcache-$ARCH"
           docker buildx create --name bokybot --driver docker-container --use
           docker buildx build \
             --platform "$PLATFORM" \
             --file deploy/Dockerfile \
-            --build-arg "BOKY_VERSION=dev-${short}" \
+            --build-arg "BOKY_VERSION=${version}" \
             --build-arg "BOKY_COMMIT=${GITHUB_SHA}" \
             --cache-from "type=registry,ref=${cache_ref}" \
             --cache-to "type=registry,ref=${cache_ref},mode=max" \

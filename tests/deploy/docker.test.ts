@@ -266,6 +266,30 @@ describe("the Dockerfile", () => {
       expect(ref).toMatch(/@[0-9a-f]{40}$/);
     }
   });
+
+  test("publish-image.yml resolves release tags and deploy/get.sh version instead of hardcoding dev-<sha>", () => {
+    const wfPath = join(root, ".github", "workflows", "publish-image.yml");
+    expect(existsSync(wfPath)).toBe(true);
+    const wf = readFileSync(wfPath, "utf8");
+    expect(wf).toContain("fetch-tags: true");
+    expect(wf).toContain("git tag --points-at HEAD");
+    expect(wf).toContain("deploy/get.sh");
+    expect(wf).toMatch(/--build-arg "BOKY_VERSION=\$\{version\}"/);
+    expect(wf).not.toMatch(/--build-arg "BOKY_VERSION=dev-\$\{short\}"/);
+    const uses = [...wf.matchAll(/^\s*-\s*uses:\s*(\S+)/gm)].map((m) => m[1]);
+    expect(uses.length).toBeGreaterThan(0);
+    for (const ref of uses) {
+      expect(ref).toMatch(/@[0-9a-f]{40}$/);
+    }
+  });
+
+  test("bakes fallback app version from deploy/get.sh into hub.js without busting bun install cache", () => {
+    const build = stages[0] ?? "";
+    const installIdx = build.indexOf("bun install --frozen-lockfile");
+    const copyGetIdx = build.indexOf("COPY deploy/get.sh ./deploy/get.sh");
+    expect(copyGetIdx).toBeGreaterThan(installIdx);
+    expect(build).toMatch(/__BOKY_APP_VERSION__=\$\{app_ver_json\}/);
+  });
 });
 
 describe("docker-compose.yml", () => {

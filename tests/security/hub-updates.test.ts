@@ -1049,3 +1049,61 @@ test("update-agent keeps host.json heartbeat fresh during silent container commi
   expect(host.status).toBe("updated");
   expect(host.progressPercent).toBe(100);
 }, 15_000);
+
+test("update-agent resolves release version from deploy/get.sh for local branch builds", () => {
+  const f = makeAgentFixture();
+  // Add deploy/get.sh with a pinned 4-part release version to origin/main.
+  const work = join(f.root, "work-ver");
+  git(f.root, "clone", f.remote, work);
+  mkdirSync(join(work, "deploy"), { recursive: true });
+  writeFileSync(
+    join(work, "deploy", "get.sh"),
+    '#!/bin/sh\nVERSION="v0.9.0.0"\n',
+  );
+  git(work, "add", "deploy/get.sh");
+  git(work, "commit", "-m", "chore(release): bump version to v0.9.0.0");
+  git(work, "push", "origin", "main");
+  const expectedSha = git(work, "rev-parse", "HEAD");
+
+  mkdirSync(join(f.dataDir, "updates"), { recursive: true });
+  writeFileSync(
+    join(f.dataDir, "updates", "request.json"),
+    JSON.stringify({ id: "req-ver-0001" }),
+  );
+  const res = f.runAgent(
+    [
+      "--mode",
+      "podman-quadlet",
+      "--repo-dir",
+      f.repo,
+      "--deploy-dir",
+      f.deployDir,
+      "--data-dir",
+      f.dataDir,
+      "--port",
+      "18080",
+      "--once",
+    ],
+    { BOKY_PREBUILT_IMAGE: "0" },
+  );
+  expect(res.exitCode).toBe(0);
+
+  const hostAfter = JSON.parse(
+    readFileSync(join(f.dataDir, "updates", "host.json"), "utf8"),
+  ) as {
+    status: string;
+    appliedVersion: string | null;
+    appliedCommit: string | null;
+  };
+  expect(hostAfter.status).toBe("updated");
+  expect(hostAfter.appliedVersion).toBe("v0.9.0.0");
+  expect(hostAfter.appliedCommit).toBe(expectedSha);
+
+  const podmanCalls = readFileSync(f.podmanLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean);
+  const buildCall = podmanCalls.find((line) => line.startsWith("build "));
+  expect(buildCall).toContain("--build-arg BOKY_VERSION=v0.9.0.0");
+  expect(buildCall).toContain(`--build-arg BOKY_COMMIT=${expectedSha}`);
+});

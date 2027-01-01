@@ -23,6 +23,7 @@ import type { PushSender } from "./push/index.ts";
 import type { RemovedRepoGrant } from "./storage/permission-grants.ts";
 import type { SearchBackend } from "./tools/index.ts";
 import { createHubUpdates, createNodeUpdates } from "./updates/index.ts";
+import { resolveHubCommit, resolveHubVersion } from "./version.ts";
 import { wireAgent } from "./wire/agent.ts";
 import { wireCapabilities, wireProviders } from "./wire/capabilities.ts";
 import { type ConfigStepUpCall, type ModelFor, wired } from "./wire/common.ts";
@@ -305,8 +306,12 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     logger,
     now,
   });
-  const hubVersion = options.version ?? process.env.BOKY_VERSION;
-  const hubCommit = options.commit ?? process.env.BOKY_COMMIT;
+  const hubVersion =
+    options.version ?? resolveHubVersion(process.env.BOKY_VERSION) ?? undefined;
+  const hubCommit =
+    options.commit ??
+    resolveHubCommit(process.env.BOKY_COMMIT, process.env.BOKY_VERSION) ??
+    undefined;
   const rawChannel = process.env.BOKY_UPDATE_CHANNEL?.trim();
   const nodeCatalog = createNodeCatalog({
     nodeDir: boot.config.nodeDir,
