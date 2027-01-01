@@ -42,6 +42,15 @@ conversations into clear thread types so long or automated work never clutters d
   the normal Chats list), with live granular progress bars, trace accordions, steering,
   handoffs, and completion reports delivered back to the originating chat (see
   [[bokybot-tasks]]).
+- **Active background tasks pill above the composer:** Whenever the currently open bot has
+  one or more active background tasks owned by you (running, queued, waiting on approval or
+  input, waiting for check-in, or stalled — excluding settled and far-future scheduled
+  tasks), a compact pulsing pill appears right above the chat composer (for example,
+  `3 tasks running` or `3 tasks · 1 needs approval`). Hovering on desktop or tapping on
+  mobile/keyboard expands a live task list with each task's shared progress bar updated over
+  SSE, and clicking any task jumps straight to that task in the **Tasks** tab. Shared-bot
+  members never see another user's background tasks, and pressing Escape closes the popover
+  without stopping an active chat reply.
 - **External Bot Bridge threads:** Dedicated topical threads connecting one external app or
   bot to a BokyBot conversation.
 - **Group chats:** Multi-bot topical threads coordinated by a lead bot.

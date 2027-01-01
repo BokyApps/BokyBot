@@ -1,7 +1,7 @@
 ---
 title: "Background tasks, queues, and check-ins"
 summary: "How BokyBot runs background tasks: lanes, concurrency, zero-token check-ins, session reuse, stall watchdogs, steering, handoffs, live progress bars, and recovery"
-updated: "2026-12-31"
+updated: "2027-01-01"
 sources: []
 ---
 # Background tasks, queues, and check-ins
@@ -186,7 +186,8 @@ watched supervision tasks) and ends its turn:
 
 ## Live granular progress bars
 
-Tasks stream live progress bars to the **Tasks** UI and task list summaries:
+Tasks stream live progress bars to the **Tasks** UI, task list summaries, and the compact
+**active background tasks pill** right above the chat composer:
 
 - Checklist updates from `todo`, `todowrite`, `update_steps`, or `write_todos` power ordered
   step lists and completion percentages, supplemented by micro-activity updates.
@@ -194,6 +195,11 @@ Tasks stream live progress bars to the **Tasks** UI and task list summaries:
   checklist updates) so active loops never flood SQLite events.
 - Waiting labels are derived strictly from tool categories (for example, "Needs your approval
   to run a command") and never expose raw shell commands, file paths, or environment variables.
+- **In-chat active tasks pill:** While chatting with a bot in its main or topical chats, a
+  compact pill right above the composer shows how many owner-owned background tasks that bot
+  currently has active (highlighting approval, input, or stall attention in warm amber).
+  Hovering on desktop or tapping on mobile expands the live progress list with zero extra
+  polling, and clicking any row opens that exact task in **Tasks** (see [[bokybot-chat]]).
 
 ## Per-task brain routing and swarm control
 

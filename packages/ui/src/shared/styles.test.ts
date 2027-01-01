@@ -177,3 +177,16 @@ describe("responsive desktop and landscape-tablet density rules", () => {
     expect(block).toContain(".chat-composer-send {");
   });
 });
+
+describe("active background tasks popover animation and reduced-motion rules", () => {
+  test(".active-tasks-popover uses bottom-origin GPU animation with RTL mirror and reduced-motion fallback", () => {
+    const at = css.indexOf(".active-tasks-popover {");
+    expect(at).toBeGreaterThan(-1);
+    const block = css.slice(at, css.indexOf("}", at));
+    expect(block).toContain("transform-origin: bottom left;");
+    expect(block).toContain("animation: active-tasks-popover-enter 160ms");
+    expect(css).toContain('[dir="rtl"] .active-tasks-popover');
+    expect(css).toContain("transform-origin: bottom right;");
+    expect(css).toContain("active-tasks-popover-enter-reduced");
+  });
+});
