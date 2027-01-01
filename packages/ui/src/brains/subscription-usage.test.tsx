@@ -785,3 +785,74 @@ describe("API brain compact 3x4 usage grid", () => {
     );
   });
 });
+
+describe("a hairline between every account (Sarel 2027-01-01)", () => {
+  test("every subscription account, sub-accounts included, is split by a divider", () => {
+    const twoClaude: SubscriptionUsage = {
+      ...claude,
+      accounts: [
+        ...claude.accounts,
+        {
+          label: "second@example.com",
+          windows: [{ name: "5-hour", usedPercent: 10 }],
+        },
+      ],
+    };
+    const view = rtl.render(
+      <UsageBars
+        subscriptions={[twoClaude, commandcode]}
+        apiBrains={[openRouterUsage]}
+        now={NOW}
+      />,
+    );
+    const accounts = [
+      "Claude Code – sarel@example.com",
+      "Claude Code – second@example.com",
+      "Command Code – sarel",
+    ].map((title) => view.getByTitle(title).parentElement as HTMLElement);
+    const list = accounts[0]?.parentElement as HTMLElement;
+    // All three accounts, both Claude sub-accounts included, share one divided list.
+    for (const account of accounts) {
+      expect(account.parentElement).toBe(list);
+      expect(account.className).toContain("py-2");
+      expect(account.className).toContain("first:pt-0");
+      expect(account.className).toContain("last:pb-0");
+    }
+    expect(list.children).toHaveLength(3);
+    expect(list.className).toContain("divide-y");
+    expect(list.className).toContain("divide-border");
+    // The API section still opens with its own hairline below the subscriptions.
+    expect(view.getByLabelText("API usage").className).toContain("border-t");
+  });
+
+  test("every API account, idle ones included, is split by a divider", () => {
+    const view = rtl.render(
+      <ApiUsageGrid
+        apiBrains={[openRouterUsage, sharedGatewayUsage, idleOllamaUsage]}
+        hasSubscriptions={false}
+      />,
+    );
+    const tables = view.getAllByRole("table");
+    const idle = view.getByText("No usage").closest("div") as HTMLElement;
+    const accounts = [
+      ...tables.map((t) => t.parentElement as HTMLElement),
+      idle,
+    ];
+    const list = accounts[0]?.parentElement as HTMLElement;
+    for (const account of accounts) {
+      expect(account.parentElement).toBe(list);
+      expect(account.className).toContain("py-2");
+    }
+    expect(list.children).toHaveLength(3);
+    expect(list.className).toContain("divide-y");
+    expect(list.className).toContain("divide-border");
+    // No top rule without subscriptions above, and the per-brain column header
+    // hairline stays fainter than the account dividers.
+    expect(view.getByLabelText("API usage").className).not.toContain(
+      "border-t",
+    );
+    for (const th of view.getAllByRole("columnheader")) {
+      expect(th.className).toContain("border-border/50");
+    }
+  });
+});

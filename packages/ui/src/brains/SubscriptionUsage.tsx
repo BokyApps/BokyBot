@@ -245,62 +245,74 @@ export function UsageBars({
         ) : null}
       </div>
       {/* Sarel 2026-11-15: "display them by brain, not by provider": one heading per
-          account, titled as its Brains card is, with its limits underneath. */}
-      {subscriptions.flatMap((s) => {
-        const mark = subscriptionMark(s.id);
-        return s.accounts.map((a, i) => {
-          const title = brainTitle(s, a);
-          return (
-            // Two slots may share a label (one login in two slots): the index tells them apart.
-            // biome-ignore lint/suspicious/noArrayIndexKey: the Hub's order is stable per read
-            <div key={`${s.id}:${i}`} className="flex flex-col gap-1">
-              <div
-                className="flex items-center gap-1.5 text-sm font-medium"
-                title={title}
-              >
-                {mark.icon ? (
-                  <BrainMarkGlyph icon={mark.icon} size={14} />
-                ) : null}
-                <span className="truncate">{title}</span>
-              </div>
-              {a.unavailable ? (
-                <div className="text-xs text-muted">Usage unavailable</div>
-              ) : null}
-              {a.windows.map((w) => {
-                const left = 100 - w.usedPercent;
+          account, titled as its Brains card is, with its limits underneath. Sarel
+          2027-01-01: a hairline between every account, sub-accounts included. */}
+      <div className="flex flex-col gap-2">
+        {subscriptions.length ? (
+          <div className="flex flex-col divide-y divide-border">
+            {subscriptions.flatMap((s) => {
+              const mark = subscriptionMark(s.id);
+              return s.accounts.map((a, i) => {
+                const title = brainTitle(s, a);
                 return (
-                  <div key={w.name} className="flex flex-col gap-0.5">
-                    <div className="flex justify-between gap-2 text-xs">
-                      <span className="truncate text-muted">
-                        {w.name}
-                        {w.resetsAt !== undefined
-                          ? ` · resets in ${resetsIn(w.resetsAt, now)}`
-                          : ""}
-                      </span>
-                      <span
-                        className={`flex shrink-0 items-center gap-1 tabular-nums ${hpLevel(left)}`}
-                      >
-                        <Heart left={left} />
-                        {left}% left
-                      </span>
+                  // Two slots may share a label (one login in two slots): the index tells them apart.
+                  // biome-ignore lint/suspicious/noArrayIndexKey: the Hub's order is stable per read
+                  <div
+                    key={`${s.id}:${i}`}
+                    className="flex flex-col gap-1 py-2 first:pt-0 last:pb-0"
+                  >
+                    <div
+                      className="flex items-center gap-1.5 text-sm font-medium"
+                      title={title}
+                    >
+                      {mark.icon ? (
+                        <BrainMarkGlyph icon={mark.icon} size={14} />
+                      ) : null}
+                      <span className="truncate">{title}</span>
                     </div>
-                    {/* A health bar: what's left, draining as the plan is used. */}
-                    <HpBar
-                      left={left}
-                      used={w.usedPercent}
-                      label={`${title} ${w.name}`}
-                    />
+                    {a.unavailable ? (
+                      <div className="text-xs text-muted">
+                        Usage unavailable
+                      </div>
+                    ) : null}
+                    {a.windows.map((w) => {
+                      const left = 100 - w.usedPercent;
+                      return (
+                        <div key={w.name} className="flex flex-col gap-0.5">
+                          <div className="flex justify-between gap-2 text-xs">
+                            <span className="truncate text-muted">
+                              {w.name}
+                              {w.resetsAt !== undefined
+                                ? ` · resets in ${resetsIn(w.resetsAt, now)}`
+                                : ""}
+                            </span>
+                            <span
+                              className={`flex shrink-0 items-center gap-1 tabular-nums ${hpLevel(left)}`}
+                            >
+                              <Heart left={left} />
+                              {left}% left
+                            </span>
+                          </div>
+                          {/* A health bar: what's left, draining as the plan is used. */}
+                          <HpBar
+                            left={left}
+                            used={w.usedPercent}
+                            label={`${title} ${w.name}`}
+                          />
+                        </div>
+                      );
+                    })}
                   </div>
                 );
-              })}
-            </div>
-          );
-        });
-      })}
-      <ApiUsageGrid
-        apiBrains={apiBrains}
-        hasSubscriptions={subscriptions.length > 0}
-      />
+              });
+            })}
+          </div>
+        ) : null}
+        <ApiUsageGrid
+          apiBrains={apiBrains}
+          hasSubscriptions={subscriptions.length > 0}
+        />
+      </div>
     </section>
   );
 }

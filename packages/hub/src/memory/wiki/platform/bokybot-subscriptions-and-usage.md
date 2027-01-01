@@ -85,7 +85,9 @@ usually means the subscription is off, signed out or rate-limited; check Setting
   **Tokens** (input + output), and weighted **Cache** hit rate across **Day** (24h), **Week**
   (7d), **Month** (30d), and **Year** (365d). Under an `API` heading, each active brain shows its
   name first, then its own italic, bold `Day / Week / Month / Year` header, then its numbers,
-  while brains with no runs in the past year collapse to a single `No usage` line with no header. Subscription OAuth providers
+  while brains with no runs in the past year collapse to a single `No usage` line with no header.
+  A subtle hairline separates every account in the Usage panel: each subscription account
+  (sub-accounts of the same subscription included) and each API brain, idle ones too. Subscription OAuth providers
   (ChatGPT, Grok, OpenCode Go) stay excluded from the API grid. For shared API brains, the brain
   owner (payer) sees combined spend, tokens, and weighted cache hit across everyone using that
   brain, while recipients see strictly their own runs (never other members' runs or private base

@@ -159,11 +159,12 @@ const METRICS: readonly MetricRow[] = [
 ];
 
 /**
- * Day / Week / Month / Year header cells: small, italic and semibold over a hairline, so they
- * read as labels for the numbers below and not as another brain name or metric row.
+ * Day / Week / Month / Year header cells: small, italic and semibold over a faint hairline
+ * (lighter than the dividers between accounts), so they read as labels for the numbers below
+ * and not as another brain name, metric row or account break.
  */
 const COLUMN_HEADER_CELL =
-  "border-b border-border pb-0.5 text-[11px] font-semibold italic tracking-wide text-muted";
+  "border-b border-border/50 pb-0.5 text-[11px] font-semibold italic tracking-wide text-muted";
 
 /** An API brain's icon, name, shared badge and an optional trailing note. */
 function ApiBrainName({
@@ -245,7 +246,8 @@ function ApiBrainTable({ brain }: { brain: ApiBrainUsage }) {
 /**
  * Compact 3×4 usage grid for API brains (Cost, Tokens, Cache × Day, Week, Month, Year),
  * grouped by brain: name, then its column header, then its numbers. Brains with no usage in
- * the past year collapse to one `No usage` line with no header. Intentionally renders no
+ * the past year collapse to one `No usage` line with no header. A hairline separates every
+ * API account. Intentionally renders no
  * health/quota bar and no pixel heart.
  */
 export function ApiUsageGrid({
@@ -265,16 +267,18 @@ export function ApiUsageGrid({
     >
       <h3 className="text-xs font-medium text-muted">API</h3>
       {/* Keep table-fixed from stretching the desktop `w-max` popover to viewport width. */}
-      <div className="flex w-0 min-w-full flex-col gap-2">
-        {apiBrains.map((brain) =>
-          apiBrainHasUsage(brain) ? (
-            <ApiBrainTable key={brain.providerId} brain={brain} />
-          ) : (
-            <div key={brain.providerId}>
+      {/* A hairline between every API account, idle ones included. The padding sits on a
+          wrapper because a collapsed-border table ignores its own padding. */}
+      <div className="flex w-0 min-w-full flex-col divide-y divide-border">
+        {apiBrains.map((brain) => (
+          <div key={brain.providerId} className="py-2 first:pt-0 last:pb-0">
+            {apiBrainHasUsage(brain) ? (
+              <ApiBrainTable brain={brain} />
+            ) : (
               <ApiBrainName brain={brain} note="No usage" />
-            </div>
-          ),
-        )}
+            )}
+          </div>
+        ))}
       </div>
     </section>
   );
