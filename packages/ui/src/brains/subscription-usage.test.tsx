@@ -1,7 +1,13 @@
 /** OB-28: the sidebar's usage bars, one per limit, only for subscriptions the Hub lists. */
 import { afterEach, describe, expect, test } from "bun:test";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
-import type { SubscriptionUsage } from "@bokybot/protocol";
+import type { ApiBrainUsage, SubscriptionUsage } from "@bokybot/protocol";
+import {
+  ApiUsageGrid,
+  formatApiCacheHit,
+  formatApiCost,
+  formatApiTokens,
+} from "./ApiBrainUsageGrid.tsx";
 import {
   hpLevel,
   opensAbove,
@@ -265,7 +271,9 @@ describe("OB-28 usage bars", () => {
     await rtl.waitFor(() =>
       expect(asked).toEqual([
         ["usage.subscriptions", {}],
+        ["usage.apiBrains", {}],
         ["usage.subscriptions", { refresh: true }],
+        ["usage.apiBrains", { refresh: true }],
       ]),
     );
     rtl.cleanup();
@@ -488,4 +496,255 @@ test("the closed usage control looks like a button: framed, filled, and a chevro
   expect(
     [...shown.querySelectorAll("svg")].at(-1)?.getAttribute("class"),
   ).toContain("rotate-90");
+});
+
+const emptyApiWindow = {
+  runCount: 0,
+  inputTokens: 0,
+  cachedInputTokens: 0,
+  outputTokens: 0,
+  totalTokens: 0,
+  costUsd: null,
+  hasUnpriced: false,
+  cacheHitPct: null,
+};
+
+const openRouterUsage: ApiBrainUsage = {
+  providerId: "prv_0123456789ab" as ApiBrainUsage["providerId"],
+  label: "OpenRouter",
+  baseUrl: "https://openrouter.ai/api/v1",
+  day: {
+    runCount: 4,
+    inputTokens: 120_000,
+    cachedInputTokens: 112_800,
+    outputTokens: 22_000,
+    totalTokens: 142_000,
+    costUsd: 0.42,
+    hasUnpriced: false,
+    cacheHitPct: 94,
+  },
+  week: {
+    runCount: 15,
+    inputTokens: 900_000,
+    cachedInputTokens: 819_000,
+    outputTokens: 200_000,
+    totalTokens: 1_100_000,
+    costUsd: 3.18,
+    hasUnpriced: false,
+    cacheHitPct: 91,
+  },
+  month: {
+    runCount: 40,
+    inputTokens: 2_800_000,
+    cachedInputTokens: 2_464_000,
+    outputTokens: 600_000,
+    totalTokens: 3_400_000,
+    costUsd: 12.5,
+    hasUnpriced: false,
+    cacheHitPct: 88,
+  },
+  year: {
+    runCount: 180,
+    inputTokens: 35_000_000,
+    cachedInputTokens: 30_100_000,
+    outputTokens: 6_200_000,
+    totalTokens: 41_200_000,
+    costUsd: 142,
+    hasUnpriced: false,
+    cacheHitPct: 86,
+  },
+};
+
+const sharedGatewayUsage: ApiBrainUsage = {
+  providerId: "prv_shared123456" as ApiBrainUsage["providerId"],
+  label: "Vercel AI Gateway",
+  sharedBy: "Boss",
+  day: emptyApiWindow,
+  week: {
+    runCount: 1,
+    inputTokens: 500,
+    cachedInputTokens: 0,
+    outputTokens: 350,
+    totalTokens: 850,
+    costUsd: 0.004,
+    hasUnpriced: false,
+    cacheHitPct: 0,
+  },
+  month: {
+    runCount: 6,
+    inputTokens: 12_000,
+    cachedInputTokens: 1_440,
+    outputTokens: 2_200,
+    totalTokens: 14_200,
+    costUsd: 4,
+    hasUnpriced: true,
+    cacheHitPct: 12,
+  },
+  year: {
+    runCount: 6,
+    inputTokens: 12_000,
+    cachedInputTokens: 1_440,
+    outputTokens: 2_200,
+    totalTokens: 14_200,
+    costUsd: 4,
+    hasUnpriced: true,
+    cacheHitPct: 12,
+  },
+};
+
+const idleOllamaUsage: ApiBrainUsage = {
+  providerId: "prv_ollama123456" as ApiBrainUsage["providerId"],
+  label: "Ollama",
+  baseUrl: "http://127.0.0.1:11434/v1",
+  day: emptyApiWindow,
+  week: emptyApiWindow,
+  month: emptyApiWindow,
+  year: emptyApiWindow,
+};
+
+describe("API brain compact 3x4 usage grid", () => {
+  test("formats cost, tokens, and weighted cache hit concisely", () => {
+    expect(formatApiCost({ costUsd: null, hasUnpriced: false })).toBe("—");
+    expect(formatApiCost({ costUsd: 0, hasUnpriced: false })).toBe("$0");
+    expect(formatApiCost({ costUsd: 0, hasUnpriced: true })).toBe("$0+");
+    expect(formatApiCost({ costUsd: 0.004, hasUnpriced: false })).toBe(
+      "<$0.01",
+    );
+    expect(formatApiCost({ costUsd: 0.04, hasUnpriced: false })).toBe("$0.04");
+    expect(formatApiCost({ costUsd: 0.42, hasUnpriced: true })).toBe("$0.42+");
+    expect(formatApiCost({ costUsd: 12.5, hasUnpriced: false })).toBe("$12.50");
+    expect(formatApiCost({ costUsd: 12.5, hasUnpriced: true })).toBe("$13+");
+    expect(formatApiCost({ costUsd: 142.4, hasUnpriced: false })).toBe("$142");
+    expect(formatApiCost({ costUsd: 1_240, hasUnpriced: false })).toBe("$1.2K");
+    expect(formatApiCost({ costUsd: 1_000, hasUnpriced: true })).toBe("$1K+");
+
+    expect(formatApiTokens({ runCount: 0, totalTokens: 0 })).toBe("—");
+    expect(formatApiTokens({ runCount: 1, totalTokens: 0 })).toBe("0");
+    expect(formatApiTokens({ runCount: 1, totalTokens: 850 })).toBe("850");
+    expect(formatApiTokens({ runCount: 1, totalTokens: 14_200 })).toBe("14.2K");
+    expect(formatApiTokens({ runCount: 1, totalTokens: 142_000 })).toBe("142K");
+    expect(formatApiTokens({ runCount: 1, totalTokens: 3_400_000 })).toBe(
+      "3.4M",
+    );
+    expect(formatApiTokens({ runCount: 1, totalTokens: 1_200_000_000 })).toBe(
+      "1.2B",
+    );
+
+    expect(formatApiCacheHit({ cacheHitPct: null })).toBe("—");
+    expect(formatApiCacheHit({ cacheHitPct: 0 })).toBe("0%");
+    expect(formatApiCacheHit({ cacheHitPct: 0.3 })).toBe("<1%");
+    expect(formatApiCacheHit({ cacheHitPct: 94 })).toBe("94%");
+    expect(formatApiCacheHit({ cacheHitPct: 99.9 })).toBe("99%");
+    expect(formatApiCacheHit({ cacheHitPct: 100 })).toBe("100%");
+  });
+
+  test("renders a single shared-header 3x4 grid with zero health bars and collapses idle brains", () => {
+    const view = rtl.render(
+      <ApiUsageGrid
+        apiBrains={[openRouterUsage, sharedGatewayUsage, idleOllamaUsage]}
+        hasSubscriptions={false}
+      />,
+    );
+    expect(view.queryAllByRole("progressbar")).toHaveLength(0);
+    expect(view.container.querySelectorAll(".hp-bar")).toHaveLength(0);
+    expect(view.container.querySelectorAll(".hp-heart")).toHaveLength(0);
+
+    const tables = view.getAllByRole("table");
+    expect(tables).toHaveLength(1);
+    const colHeaders = view
+      .getAllByRole("columnheader")
+      .map((el) => el.textContent);
+    expect(colHeaders).toEqual([
+      "API",
+      "DayLast 24 hours",
+      "WeekLast 7 days",
+      "MonthLast 30 days",
+      "YearLast 365 days",
+    ]);
+
+    expect(view.getByText("OpenRouter")).toBeTruthy();
+    expect(view.getByText("$0.42")).toBeTruthy();
+    expect(view.getByText("$3.18")).toBeTruthy();
+    expect(view.getByText("$12.50")).toBeTruthy();
+    expect(view.getByText("$142")).toBeTruthy();
+    expect(view.getByText("142K")).toBeTruthy();
+    expect(view.getByText("1.1M")).toBeTruthy();
+    expect(view.getByText("3.4M")).toBeTruthy();
+    expect(view.getByText("41.2M")).toBeTruthy();
+    expect(view.getByText("94%")).toBeTruthy();
+    expect(view.getByText("91%")).toBeTruthy();
+    expect(view.getByText("88%")).toBeTruthy();
+    expect(view.getByText("86%")).toBeTruthy();
+
+    expect(view.getByText("Vercel AI Gateway")).toBeTruthy();
+    expect(view.getByText("from Boss")).toBeTruthy();
+    expect(view.getByText("<$0.01")).toBeTruthy();
+    expect(view.getAllByText("$4.00+")).toHaveLength(2);
+
+    // Idle brain collapses to its single name row with "No usage".
+    expect(view.getByText("Ollama")).toBeTruthy();
+    expect(view.getByText("No usage")).toBeTruthy();
+    // 1 thead row + 4 rows (OpenRouter) + 4 rows (Vercel) + 1 collapsed row (Ollama) = 10 rows.
+    expect(view.getAllByRole("row")).toHaveLength(10);
+    // All numeric cells use <bdi dir="ltr"> for RTL safety.
+    expect(view.container.querySelectorAll('td bdi[dir="ltr"]')).toHaveLength(
+      24,
+    );
+  });
+
+  test("renders subscription health bars alongside API brains without adding bars to API brains", () => {
+    const view = rtl.render(
+      <UsageBars
+        subscriptions={[claude]}
+        apiBrains={[openRouterUsage]}
+        now={NOW}
+      />,
+    );
+    // Only the 2 Claude Code subscription windows have health bars.
+    expect(view.getAllByRole("progressbar")).toHaveLength(2);
+    expect(view.container.querySelectorAll(".hp-heart")).toHaveLength(2);
+    const apiSection = view.getByLabelText("API usage");
+    expect(apiSection.className).toContain("border-t");
+    expect(apiSection.querySelectorAll(".hp-bar")).toHaveLength(0);
+    expect(view.getByText("OpenRouter")).toBeTruthy();
+  });
+
+  test("API-only member panel skips usage.subscriptions, renders no heart on button, and refreshes API usage", async () => {
+    const asked: unknown[] = [];
+    const client = {
+      request: async (method: string, params: unknown) => {
+        asked.push([method, params]);
+        return { apiBrains: [openRouterUsage], checkedAt: NOW };
+      },
+    } as never;
+
+    const view = rtl.render(
+      <SubscriptionUsagePanel
+        client={client}
+        isOwner={false}
+        clock={() => NOW}
+      />,
+    );
+    const button = await view.findByRole("button", { name: "Usage" });
+    expect(button.textContent).toBe("OpenRouter$0.42");
+    expect(button.querySelector(".hp-heart")).toBeNull();
+    expect(asked).toEqual([["usage.apiBrains", {}]]);
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(button);
+    });
+    expect(view.queryAllByRole("progressbar")).toHaveLength(0);
+    expect(view.getByRole("table")).toBeTruthy();
+    expect(view.getByText("$12.50")).toBeTruthy();
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(view.getByLabelText("Refresh usage"));
+    });
+    await rtl.waitFor(() =>
+      expect(asked).toEqual([
+        ["usage.apiBrains", {}],
+        ["usage.apiBrains", { refresh: true }],
+      ]),
+    );
+  });
 });

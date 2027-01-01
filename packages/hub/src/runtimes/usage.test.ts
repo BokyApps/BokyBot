@@ -2,7 +2,16 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { SubscriptionId, SubscriptionUsage } from "@bokybot/protocol";
+import {
+  newId,
+  type SubscriptionId,
+  type SubscriptionUsage,
+} from "@bokybot/protocol";
+import {
+  memoryStorage,
+  seedTenant,
+  T0,
+} from "../../testing/storage/testing.ts";
 import type { ClientConnection } from "../connection.ts";
 import { ANTIGRAVITY_USAGE_TIMEOUT_MS } from "./antigravity-usage.ts";
 import {
@@ -13,6 +22,7 @@ import {
 import { GROK_USAGE_TIMEOUT_MS } from "./grok-usage.ts";
 import {
   claudeWindows,
+  type listApiBrainUsage,
   subscriptionUsage,
   USAGE_MIN_REFRESH_MS,
   USAGE_READ_DEADLINE_MS,
@@ -403,5 +413,241 @@ describe("OB-28 subscription usage", () => {
       ({ identity: { userId } }) as unknown as ClientConnection;
     expect(await call(as("owner"), {})).toEqual({ subscriptions: [] });
     await expect(call(as("member"), {})).rejects.toThrow("not allowed");
+  });
+
+  test("usage.apiBrains gives brain owners combined shared-brain usage, keeps recipients strictly self-scoped, and excludes subscription providers", async () => {
+    const storage = memoryStorage();
+    try {
+      const owner = seedTenant(storage, "owner", "owner");
+      const member = seedTenant(storage, "member", "member");
+      const carol = seedTenant(storage, "carol", "member");
+      const DAY = 86_400_000;
+      const AT = T0 + 100 * DAY;
+
+      const openrouter = storage.providers.create(owner.user.id, {
+        id: newId("provider"),
+        scope: "user",
+        kind: "openai-compatible",
+        name: "OpenRouter",
+        baseUrl: "https://openrouter.ai/api/v1",
+        auth: "api_key",
+        models: ["anthropic/claude-sonnet-5-6"],
+        enabled: true,
+        createdAt: T0 + 1,
+      });
+      storage.providers.create(owner.user.id, {
+        id: newId("provider"),
+        scope: "user",
+        kind: "openai-compatible",
+        name: "Disabled API",
+        baseUrl: "https://api.example.com/v1",
+        auth: "api_key",
+        models: ["m1"],
+        enabled: false,
+        createdAt: T0 + 2,
+      });
+      storage.providers.create(owner.user.id, {
+        id: newId("provider"),
+        scope: "user",
+        kind: "openai-compatible",
+        name: "ChatGPT Sub",
+        baseUrl: "https://chatgpt.com/backend-api/codex",
+        auth: "oauth",
+        subscription: "openai",
+        models: ["gpt-5"],
+        enabled: true,
+        createdAt: T0 + 3,
+      });
+      storage.providers.create(owner.user.id, {
+        id: newId("provider"),
+        scope: "user",
+        kind: "openai-compatible",
+        name: "OpenCode Go",
+        baseUrl: "https://opencode.ai/zen/go/v1",
+        auth: "api_key",
+        models: ["glm-5"],
+        enabled: true,
+        createdAt: T0 + 4,
+      });
+
+      storage.brainShares.upsert(owner.user.id, {
+        brainId: `api:${openrouter.id}`,
+        targetKind: "user",
+        targetUserId: member.user.id,
+        allowedModels: null,
+        dailyLimitUsd: null,
+        monthlyLimitUsd: null,
+        at: T0 + 5,
+      });
+      const carolShare = storage.brainShares.upsert(owner.user.id, {
+        brainId: `api:${openrouter.id}`,
+        targetKind: "user",
+        targetUserId: carol.user.id,
+        allowedModels: null,
+        dailyLimitUsd: null,
+        monthlyLimitUsd: null,
+        at: T0 + 6,
+      });
+
+      storage.runs.create(owner.user.id, {
+        id: newId("run"),
+        conversationId: owner.conversation.id,
+        botId: owner.bot.id,
+        status: "succeeded",
+        trigger: "user",
+        startedAt: AT - 1_000,
+        finishedAt: AT,
+        brain: {
+          kind: "api",
+          providerId: openrouter.id,
+          model: "anthropic/claude-sonnet-5-6",
+        },
+        usage: {
+          inputTokens: 100_000,
+          cachedInputTokens: 80_000,
+          outputTokens: 20_000,
+          costUsd: 5,
+        },
+      });
+
+      storage.runs.create(member.user.id, {
+        id: newId("run"),
+        conversationId: member.conversation.id,
+        botId: member.bot.id,
+        status: "succeeded",
+        trigger: "user",
+        startedAt: AT - 2_000,
+        finishedAt: AT,
+        brain: {
+          kind: "api",
+          providerId: openrouter.id,
+          model: "anthropic/claude-sonnet-5-6",
+        },
+        usage: {
+          inputTokens: 10_000,
+          cachedInputTokens: 9_000,
+          outputTokens: 1_000,
+          costUsd: 0.25,
+        },
+      });
+
+      storage.runs.create(carol.user.id, {
+        id: newId("run"),
+        conversationId: carol.conversation.id,
+        botId: carol.bot.id,
+        status: "succeeded",
+        trigger: "user",
+        startedAt: AT - 3_000,
+        finishedAt: AT,
+        brain: {
+          kind: "api",
+          providerId: openrouter.id,
+          model: "anthropic/claude-sonnet-5-6",
+        },
+        usage: {
+          inputTokens: 90_000,
+          cachedInputTokens: 11_000,
+          outputTokens: 9_000,
+          costUsd: 1.75,
+        },
+      });
+
+      // Member's own private provider run -> must never appear for owner or carol.
+      storage.runs.create(member.user.id, {
+        id: newId("run"),
+        conversationId: member.conversation.id,
+        botId: member.bot.id,
+        status: "succeeded",
+        trigger: "user",
+        startedAt: AT - 4_000,
+        finishedAt: AT,
+        brain: {
+          kind: "api",
+          providerId: member.provider.id,
+          model: "gpt-5",
+        },
+        usage: {
+          inputTokens: 5_000,
+          cachedInputTokens: 0,
+          outputTokens: 500,
+          costUsd: 0.1,
+        },
+      });
+
+      const handler = usageHandler({ list: async () => [] }, storage, () => AT);
+      const callApi = handler.client?.methods?.["usage.apiBrains"] as (
+        conn: ClientConnection,
+        params: { refresh?: boolean },
+      ) => Promise<{
+        apiBrains: ReturnType<typeof listApiBrainUsage>;
+        checkedAt: number;
+      }>;
+      const as = (userId: string) =>
+        ({ identity: { userId } }) as unknown as ClientConnection;
+
+      // Owner (payer) sees combined spend, tokens, and weighted cache hit across all users.
+      const ownerRes = await callApi(as(owner.user.id), {});
+      expect(ownerRes.checkedAt).toBe(AT);
+      expect(ownerRes.apiBrains.map((b) => b.label)).toEqual([
+        owner.provider.name,
+        "OpenRouter",
+      ]);
+      const ownerOr = ownerRes.apiBrains.find(
+        (b) => b.providerId === openrouter.id,
+      );
+      expect(ownerOr?.baseUrl).toBe("https://openrouter.ai/api/v1");
+      expect(ownerOr?.sharedBy).toBeUndefined();
+      expect(ownerOr?.day.runCount).toBe(3);
+      expect(ownerOr?.day.costUsd).toBe(7);
+      expect(ownerOr?.day.totalTokens).toBe(230_000);
+      expect(ownerOr?.day.cacheHitPct).toBe(50);
+
+      // Recipient member sees strictly only their own runs and no private baseUrl.
+      const memberRes = await callApi(as(member.user.id), { refresh: true });
+      expect(memberRes.apiBrains.map((b) => b.label)).toEqual([
+        member.provider.name,
+        "OpenRouter",
+      ]);
+      const memberOr = memberRes.apiBrains.find(
+        (b) => b.providerId === openrouter.id,
+      );
+      expect(memberOr?.baseUrl).toBeUndefined();
+      expect(memberOr?.sharedBy).toBe(owner.user.displayName);
+      expect(memberOr?.day.runCount).toBe(1);
+      expect(memberOr?.day.costUsd).toBe(0.25);
+      expect(memberOr?.day.totalTokens).toBe(11_000);
+      expect(memberOr?.day.cacheHitPct).toBe(90);
+
+      // Second recipient carol sees strictly only carol's own runs.
+      const carolRes = await callApi(as(carol.user.id), {});
+      const carolOr = carolRes.apiBrains.find(
+        (b) => b.providerId === openrouter.id,
+      );
+      expect(carolOr?.baseUrl).toBeUndefined();
+      expect(carolOr?.sharedBy).toBe(owner.user.displayName);
+      expect(carolOr?.day.runCount).toBe(1);
+      expect(carolOr?.day.costUsd).toBe(1.75);
+      expect(carolOr?.day.totalTokens).toBe(99_000);
+      expect(carolOr?.day.cacheHitPct).toBe(12.2);
+
+      // Revoking carol's share hides the brain from carol while preserving owner's historical bill.
+      storage.brainShares.remove(owner.user.id, carolShare.id);
+      const carolAfterRevoke = await callApi(as(carol.user.id), {});
+      expect(
+        carolAfterRevoke.apiBrains.some((b) => b.providerId === openrouter.id),
+      ).toBe(false);
+      const ownerAfterRevoke = await callApi(as(owner.user.id), {});
+      expect(
+        ownerAfterRevoke.apiBrains.find((b) => b.providerId === openrouter.id)
+          ?.day.costUsd,
+      ).toBe(7);
+
+      storage.users.update(member.user.id, { disabled: true });
+      await expect(callApi(as(member.user.id), {})).rejects.toThrow(
+        "not allowed",
+      );
+    } finally {
+      storage.close();
+    }
   });
 });

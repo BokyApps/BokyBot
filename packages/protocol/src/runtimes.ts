@@ -2,7 +2,7 @@ import { z } from "zod";
 import { BrainSharedBy } from "./brain-shares.ts";
 import { LIMITS, Timestamp } from "./common.ts";
 import { BrainAccountId, BrainRef } from "./domain.ts";
-import { BotId } from "./ids.ts";
+import { BotId, ProviderId } from "./ids.ts";
 import { ModelPricing } from "./pricing.ts";
 
 /**
@@ -95,6 +95,37 @@ export const SubscriptionUsage = z.object({
   checkedAt: Timestamp,
 });
 export type SubscriptionUsage = z.infer<typeof SubscriptionUsage>;
+
+/** Rolling metered usage totals for one timeframe of an API brain. */
+export const ApiBrainUsageWindow = z.object({
+  runCount: z.number().int().nonnegative(),
+  inputTokens: z.number().int().nonnegative(),
+  cachedInputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  totalTokens: z.number().int().nonnegative(),
+  /** Sum of recorded USD cost across priced runs, or null when no priced runs exist. */
+  costUsd: z.number().nonnegative().nullable(),
+  /** True when at least one run with tokens in this window had no recorded USD cost. */
+  hasUnpriced: z.boolean(),
+  /** Weighted average cache hit percentage (0–100), or null when inputTokens is 0. */
+  cacheHitPct: z.number().min(0).max(100).nullable(),
+});
+export type ApiBrainUsageWindow = z.infer<typeof ApiBrainUsageWindow>;
+
+/** Rolling Day / Week / Month / Year usage totals for one configured or shared API brain. */
+export const ApiBrainUsage = z.object({
+  providerId: ProviderId,
+  label: z.string().max(320),
+  /** Own provider base URL for brand mark resolution; omitted on shared brains. */
+  baseUrl: z.string().max(2048).optional(),
+  /** Owner display name when this API brain is shared with the viewer. */
+  sharedBy: z.string().max(128).optional(),
+  day: ApiBrainUsageWindow,
+  week: ApiBrainUsageWindow,
+  month: ApiBrainUsageWindow,
+  year: ApiBrainUsageWindow,
+});
+export type ApiBrainUsage = z.infer<typeof ApiBrainUsage>;
 
 /** DF-47: the agent CLIs ("harnesses") the Hub looks for, managed or not. */
 export const HarnessId = z.enum([
