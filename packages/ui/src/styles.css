@@ -1538,14 +1538,30 @@ dialog::backdrop {
   }
 }
 
-/* Chat composer active background tasks popover: fast ease-out from bottom trigger edge,
-   opacity-only under reduced motion. */
+/* Chat composer & sidebar avatar active background tasks popover: fast ease-out from the
+   trigger edge, opacity-only under reduced motion. */
 .active-tasks-popover {
   transform-origin: bottom left;
   animation: active-tasks-popover-enter 160ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 [dir="rtl"] .active-tasks-popover {
   transform-origin: bottom right;
+}
+.active-tasks-popover[data-placement="right"] {
+  transform-origin: top left;
+  animation-name: active-tasks-popover-enter-right;
+}
+.active-tasks-popover[data-placement="left"] {
+  transform-origin: top right;
+  animation-name: active-tasks-popover-enter-left;
+}
+.active-tasks-popover[data-placement="bottom"] {
+  transform-origin: top left;
+  animation-name: active-tasks-popover-enter-bottom;
+}
+.active-tasks-popover[data-placement="top"] {
+  transform-origin: bottom left;
+  animation-name: active-tasks-popover-enter;
 }
 @keyframes active-tasks-popover-enter {
   from {
@@ -1557,8 +1573,39 @@ dialog::backdrop {
     transform: translateY(0) scale(1);
   }
 }
+@keyframes active-tasks-popover-enter-right {
+  from {
+    opacity: 0;
+    transform: translateX(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+@keyframes active-tasks-popover-enter-left {
+  from {
+    opacity: 0;
+    transform: translateX(4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+@keyframes active-tasks-popover-enter-bottom {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
 @media (prefers-reduced-motion: reduce) {
-  .active-tasks-popover {
+  .active-tasks-popover,
+  .active-tasks-popover[data-placement] {
     animation: active-tasks-popover-enter-reduced 120ms ease-out;
   }
   @keyframes active-tasks-popover-enter-reduced {

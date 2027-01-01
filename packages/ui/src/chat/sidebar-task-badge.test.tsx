@@ -19,8 +19,9 @@ import {
 } from "@bokybot/protocol/testing";
 import { App } from "../App.tsx";
 import {
-  type BotActiveTaskBadge,
+  type ActiveBotTaskItem,
   botTaskBadgeLabel,
+  computeSidebarTasksPopoverPosition,
   formatBotTaskBadgeCount,
   selectActiveBotTasks,
   selectActiveTasksByBot,
@@ -243,35 +244,271 @@ describe("selectActiveTasksByBot & summarizeBotTaskBadges", () => {
 
     expect(
       botTaskBadgeLabel("Coder", { count: 1, needsAttention: false }),
-    ).toBe("1 running task for Coder — open task list");
+    ).toBe("1 running task for Coder — view active tasks");
     expect(
       botTaskBadgeLabel("Coder", { count: 3, needsAttention: false }),
-    ).toBe("3 running tasks for Coder — open task list");
+    ).toBe("3 running tasks for Coder — view active tasks");
     expect(botTaskBadgeLabel("Coder", { count: 2, needsAttention: true })).toBe(
-      "2 running tasks for Coder (needs attention) — open task list",
+      "2 running tasks for Coder (needs attention) — view active tasks",
     );
   });
 });
 
-describe("Sidebar bot avatar task badge UI & accessibility", () => {
-  test("shows badges only for bots with >= 1 active task, avoids nested buttons, stops propagation, and supports double-digit/capped counts", () => {
+describe("computeSidebarTasksPopoverPosition", () => {
+  test("places popover to the right on expanded desktop sidebar and clamps near bottom in compact height", () => {
+    const expanded = computeSidebarTasksPopoverPosition({
+      badgeRect: {
+        top: 96,
+        left: 12,
+        right: 32,
+        bottom: 116,
+        width: 20,
+        height: 20,
+      },
+      rowRect: {
+        top: 0,
+        left: 0,
+        right: 260,
+        bottom: 900,
+        width: 260,
+        height: 900,
+      },
+      popoverWidth: 352,
+      popoverHeight: 220,
+      viewportWidth: 1440,
+      viewportHeight: 900,
+    });
+    expect(expanded).toEqual({
+      placement: "right",
+      left: 268,
+      top: 96,
+    });
+
+    // Compact-height desktop viewport near the bottom edge clamps upward with zero bottom clipping
+    const compactBottom = computeSidebarTasksPopoverPosition({
+      badgeRect: {
+        top: 580,
+        left: 12,
+        right: 32,
+        bottom: 600,
+        width: 20,
+        height: 20,
+      },
+      rowRect: {
+        top: 0,
+        left: 0,
+        right: 260,
+        bottom: 680,
+        width: 260,
+        height: 680,
+      },
+      popoverWidth: 352,
+      popoverHeight: 220,
+      viewportWidth: 1280,
+      viewportHeight: 680,
+    });
+    expect(compactBottom.placement).toBe("right");
+    expect(compactBottom.left).toBe(268);
+    expect(compactBottom.top).toBe(450);
+    expect(compactBottom.top + 220).toBeLessThanOrEqual(670);
+  });
+
+  test("places popover beside collapsed desktop icon rail and mirrors left in RTL desktop", () => {
+    const rail = computeSidebarTasksPopoverPosition({
+      badgeRect: {
+        top: 82,
+        left: 4,
+        right: 22,
+        bottom: 100,
+        width: 18,
+        height: 18,
+      },
+      rowRect: {
+        top: 0,
+        left: 0,
+        right: 64,
+        bottom: 800,
+        width: 64,
+        height: 800,
+      },
+      popoverWidth: 352,
+      popoverHeight: 200,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+    });
+    expect(rail).toEqual({
+      placement: "right",
+      left: 72,
+      top: 82,
+    });
+
+    const rtlDesktop = computeSidebarTasksPopoverPosition({
+      badgeRect: {
+        top: 100,
+        left: 1190,
+        right: 1210,
+        bottom: 120,
+        width: 20,
+        height: 20,
+      },
+      rowRect: {
+        top: 0,
+        left: 1180,
+        right: 1440,
+        bottom: 900,
+        width: 260,
+        height: 900,
+      },
+      popoverWidth: 352,
+      popoverHeight: 200,
+      viewportWidth: 1440,
+      viewportHeight: 900,
+    });
+    expect(rtlDesktop).toEqual({
+      placement: "left",
+      left: 820,
+      top: 100,
+    });
+  });
+
+  test("places popover below badge on mobile and flips above when near the bottom edge", () => {
+    const mobileTop = computeSidebarTasksPopoverPosition({
+      badgeRect: {
+        top: 64,
+        left: 12,
+        right: 34,
+        bottom: 86,
+        width: 22,
+        height: 22,
+      },
+      rowRect: {
+        top: 0,
+        left: 0,
+        right: 390,
+        bottom: 844,
+        width: 390,
+        height: 844,
+      },
+      popoverWidth: 352,
+      popoverHeight: 210,
+      viewportWidth: 390,
+      viewportHeight: 844,
+    });
+    expect(mobileTop.placement).toBe("bottom");
+    expect(mobileTop.top).toBe(94);
+    expect(mobileTop.left).toBe(12);
+    expect(mobileTop.left + 352).toBeLessThanOrEqual(380);
+
+    const mobileBottom = computeSidebarTasksPopoverPosition({
+      badgeRect: {
+        top: 700,
+        left: 12,
+        right: 34,
+        bottom: 722,
+        width: 22,
+        height: 22,
+      },
+      rowRect: {
+        top: 0,
+        left: 0,
+        right: 390,
+        bottom: 844,
+        width: 390,
+        height: 844,
+      },
+      popoverWidth: 352,
+      popoverHeight: 210,
+      viewportWidth: 390,
+      viewportHeight: 844,
+    });
+    expect(mobileBottom.placement).toBe("top");
+    expect(mobileBottom.top).toBe(482);
+    expect(mobileBottom.top).toBeGreaterThanOrEqual(10);
+    expect(mobileBottom.top + 210).toBeLessThan(700);
+  });
+});
+
+function makeActiveItems(
+  botId: Bot["id"],
+  specs: ReadonlyArray<{
+    id: string;
+    title: string;
+    needsApproval?: boolean;
+    updatedAtOffset?: number;
+  }>,
+): ActiveBotTaskItem[] {
+  const tasks: Task[] = [];
+  const runs: Record<string, Run> = {};
+  const approvals: Approval[] = [];
+  for (let i = 0; i < specs.length; i++) {
+    const spec = specs[i];
+    if (!spec) continue;
+    const taskId = TaskId.parse(spec.id);
+    const convId = ConversationId.parse(`cnv_${spec.id.slice(4)}`);
+    const runId = RunId.parse(`run_${spec.id.slice(4)}`);
+    tasks.push(
+      makeTask({
+        id: taskId,
+        botId,
+        conversationId: convId,
+        title: spec.title,
+        lastRunId: runId,
+        updatedAt: NOW - (spec.updatedAtOffset ?? (i + 1) * 1_000),
+      }),
+    );
+    runs[runId] = makeRun({
+      id: runId,
+      botId,
+      conversationId: convId,
+      status: "running",
+    });
+    if (spec.needsApproval) {
+      approvals.push({
+        ...f.approval,
+        userId: f.ids.owner,
+        conversationId: convId,
+        runId,
+        status: "pending",
+        createdAt: NOW - 1_000,
+      });
+    }
+  }
+  return selectActiveBotTasks({
+    tasks,
+    botId,
+    currentUserId: f.ids.owner,
+    runs,
+    approvals,
+    now: NOW,
+  });
+}
+
+describe("Sidebar bot avatar task badge popover UI & accessibility", () => {
+  test("toggles portaled bot-scoped popover, switches between bots, dismisses on outside click or Escape, supports keyboard navigation, and does not switch chats or trigger drag", () => {
+    setDesktopViewport(true);
     const selectedBots: string[] = [];
-    const openedTasks: Array<{
-      botId: string;
-      topTaskId?: string | undefined;
-    }> = [];
-    const badges: Record<string, BotActiveTaskBadge> = {
-      [f.boss.id]: {
-        count: 2,
-        needsAttention: false,
-        topTaskId: TaskId.parse("tsk_bosstop1"),
-      },
-      [CODER_BOT_ID]: {
-        count: 120,
-        needsAttention: true,
-        topTaskId: TaskId.parse("tsk_codrtop1"),
-      },
-    };
+    const openedTaskIds: string[] = [];
+    const stoppedRuns: string[] = [];
+    const reordered: string[][] = [];
+    const bossItems = makeActiveItems(f.boss.id, [
+      { id: "tsk_bosstop1", title: "Audit nightly logs" },
+      { id: "tsk_bosstop2", title: "Summarize metrics" },
+    ]);
+    const coderItems = makeActiveItems(
+      CODER_BOT_ID,
+      Array.from({ length: 100 }, (_, i) => ({
+        id: `tsk_codr${String(i + 1).padStart(4, "0")}`,
+        title: i === 0 ? "Fix popover portal" : `Coder job ${i + 1}`,
+        needsApproval: i === 0,
+        updatedAtOffset: (i + 1) * 1_000,
+      })),
+    );
+    const activeRun = makeRun({
+      id: RunId.parse("run_chatstrm1"),
+      botId: f.boss.id,
+      conversationId: f.conversation.id,
+      status: "running",
+    });
 
     const view = rtl.render(
       <ChatView
@@ -281,11 +518,16 @@ describe("Sidebar bot avatar task badge UI & accessibility", () => {
         bots={[f.boss, CODER_BOT, RESEARCH_BOT]}
         activeBotId={f.boss.id}
         me={f.ids.owner}
-        botTaskBadges={badges}
+        activeRun={activeRun}
+        onStopRun={(runId) => stoppedRuns.push(runId)}
+        onReorderBots={(ids) => reordered.push([...ids])}
+        reorderHoldMs={10}
+        activeTasksByBot={{
+          [f.boss.id]: bossItems,
+          [CODER_BOT_ID]: coderItems,
+        }}
         onSelectBot={(id) => selectedBots.push(id)}
-        onOpenBotTasks={(botId, topTaskId) =>
-          openedTasks.push({ botId, topTaskId })
-        }
+        onOpenTask={(taskId) => openedTaskIds.push(taskId)}
         onSelect={() => {}}
         onSend={async () => {}}
         clock={() => NOW}
@@ -305,15 +547,16 @@ describe("Sidebar bot avatar task badge UI & accessibility", () => {
     expect(bossBadge.className).toContain("border-surface");
     expect(bossBadge.className).toContain("bg-accent");
     expect(bossBadge.getAttribute("data-attention")).toBeNull();
+    expect(bossBadge.getAttribute("aria-expanded")).toBe("false");
     expect(bossBadge.getAttribute("aria-label")).toBe(
-      "2 running tasks for Boss — open task list",
+      "2 running tasks for Boss — view active tasks",
     );
 
     expect(coderBadge.textContent).toBe("99+");
     expect(coderBadge.className).toContain("bg-warning");
     expect(coderBadge.getAttribute("data-attention")).toBe("true");
     expect(coderBadge.getAttribute("aria-label")).toBe(
-      "120 running tasks for Coder (needs attention) — open task list",
+      "100 running tasks for Coder (needs attention) — view active tasks",
     );
 
     // Never nested button-inside-button
@@ -325,11 +568,117 @@ describe("Sidebar bot avatar task badge UI & accessibility", () => {
     expect(bossRowBtn.contains(bossBadge)).toBe(false);
     expect(bossBadge.parentElement?.closest("button")).toBeNull();
 
-    // Clicking the badge opens task list and does NOT select the bot's chat
+    // Clicking Coder's badge opens the portaled popover in document.body (outside sidebar scroll container)
+    expect(
+      document.body.querySelector(
+        '[data-testid="sidebar-active-tasks-popover"]',
+      ),
+    ).toBeNull();
+    rtl.fireEvent.pointerDown(coderBadge);
     rtl.fireEvent.click(coderBadge);
-    expect(openedTasks).toEqual([
-      { botId: CODER_BOT_ID, topTaskId: TaskId.parse("tsk_codrtop1") },
-    ]);
+
+    const popover = document.body.querySelector(
+      '[data-testid="sidebar-active-tasks-popover"]',
+    ) as HTMLElement;
+    expect(popover).not.toBeNull();
+    expect(view.container.contains(popover)).toBe(false);
+    expect(popover.parentElement).toBe(document.body);
+    expect(popover.getAttribute("data-bot-id")).toBe(CODER_BOT_ID);
+    expect(coderBadge.getAttribute("aria-expanded")).toBe("true");
+    expect(coderBadge.getAttribute("aria-controls")).toBe(popover.id);
+    expect(popover.textContent).toContain("Coder");
+    expect(popover.textContent).toContain("100 active");
+    expect(popover.textContent).toContain("Fix popover portal");
+    expect(popover.textContent).toContain("Needs approval");
+    expect(popover.textContent).not.toContain("Audit nightly logs");
+    expect(selectedBots).toEqual([]);
+    expect(openedTaskIds).toEqual([]);
+    expect(reordered).toEqual([]);
+
+    // Clicking Boss's badge switches the popover straight to Boss's tasks without selecting Boss
+    rtl.fireEvent.pointerDown(bossBadge);
+    rtl.fireEvent.click(bossBadge);
+    const bossPopover = document.body.querySelector(
+      '[data-testid="sidebar-active-tasks-popover"]',
+    ) as HTMLElement;
+    expect(bossPopover.getAttribute("data-bot-id")).toBe(f.boss.id);
+    expect(bossBadge.getAttribute("aria-expanded")).toBe("true");
+    expect(coderBadge.getAttribute("aria-expanded")).toBe("false");
+    expect(bossPopover.textContent).toContain("Audit nightly logs");
+    expect(bossPopover.textContent).toContain("Summarize metrics");
+    expect(bossPopover.textContent).not.toContain("Fix popover portal");
+    expect(selectedBots).toEqual([]);
+
+    // Keyboard navigation from open badge trigger into rows, ArrowDown/End/Home, and Escape restoring focus
+    bossBadge.focus();
+    rtl.fireEvent.keyDown(bossBadge, { key: "ArrowDown" });
+    const row1 = bossPopover.querySelector(
+      '[data-testid="active-task-row-tsk_bosstop1"]',
+    ) as HTMLButtonElement;
+    const row2 = bossPopover.querySelector(
+      '[data-testid="active-task-row-tsk_bosstop2"]',
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(row1);
+    rtl.fireEvent.keyDown(bossPopover, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(row2);
+    rtl.fireEvent.keyDown(bossPopover, { key: "Home" });
+    expect(document.activeElement).toBe(row1);
+    rtl.fireEvent.keyDown(bossPopover, { key: "End" });
+    expect(document.activeElement).toBe(row2);
+
+    // Escape closes popover, restores focus to badge, and does NOT cancel active chat stream
+    rtl.fireEvent.keyDown(document, { key: "Escape" });
+    expect(
+      document.body.querySelector(
+        '[data-testid="sidebar-active-tasks-popover"]',
+      ),
+    ).toBeNull();
+    expect(bossBadge.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(bossBadge);
+    expect(stoppedRuns).toEqual([]);
+
+    // Re-open Boss popover and toggle closed by clicking Boss badge again
+    rtl.fireEvent.pointerDown(bossBadge);
+    rtl.fireEvent.click(bossBadge);
+    expect(
+      document.body.querySelector(
+        '[data-testid="sidebar-active-tasks-popover"]',
+      ),
+    ).not.toBeNull();
+    rtl.fireEvent.pointerDown(bossBadge);
+    rtl.fireEvent.click(bossBadge);
+    expect(
+      document.body.querySelector(
+        '[data-testid="sidebar-active-tasks-popover"]',
+      ),
+    ).toBeNull();
+
+    // Re-open Boss popover and dismiss by clicking outside
+    rtl.fireEvent.click(bossBadge);
+    expect(
+      document.body.querySelector(
+        '[data-testid="sidebar-active-tasks-popover"]',
+      ),
+    ).not.toBeNull();
+    rtl.fireEvent.pointerDown(document.body);
+    expect(
+      document.body.querySelector(
+        '[data-testid="sidebar-active-tasks-popover"]',
+      ),
+    ).toBeNull();
+
+    // Re-open Boss popover and click a task row -> calls onOpenTask(taskId) and closes popover
+    rtl.fireEvent.click(bossBadge);
+    const openRow = document.body.querySelector(
+      '[data-testid="active-task-row-tsk_bosstop2"]',
+    ) as HTMLButtonElement;
+    rtl.fireEvent.click(openRow);
+    expect(openedTaskIds).toEqual([TaskId.parse("tsk_bosstop2")]);
+    expect(
+      document.body.querySelector(
+        '[data-testid="sidebar-active-tasks-popover"]',
+      ),
+    ).toBeNull();
     expect(selectedBots).toEqual([]);
 
     // Clicking the bot row itself still selects the bot normally
@@ -337,13 +686,14 @@ describe("Sidebar bot avatar task badge UI & accessibility", () => {
     expect(selectedBots).toEqual([f.boss.id]);
   });
 
-  test("renders top-left badge in collapsed desktop icon rail mode without triggering bot selection", () => {
+  test("opens portaled popover from collapsed desktop icon rail without selecting the bot", () => {
     setDesktopViewport(true);
     const selectedBots: string[] = [];
-    const openedTasks: Array<{
-      botId: string;
-      topTaskId?: string | undefined;
-    }> = [];
+    const openedTaskIds: string[] = [];
+    const railItems = makeActiveItems(CODER_BOT_ID, [
+      { id: "tsk_rail0001", title: "Compile rail bundle" },
+      { id: "tsk_rail0002", title: "Verify rail layout" },
+    ]);
 
     const view = rtl.render(
       <ChatView
@@ -353,17 +703,11 @@ describe("Sidebar bot avatar task badge UI & accessibility", () => {
         bots={[f.boss, CODER_BOT]}
         activeBotId={f.boss.id}
         initialBotsWidth={BOTS_COLUMN.rail}
-        botTaskBadges={{
-          [CODER_BOT_ID]: {
-            count: 4,
-            needsAttention: false,
-            topTaskId: TaskId.parse("tsk_rail0001"),
-          },
+        activeTasksByBot={{
+          [CODER_BOT_ID]: railItems,
         }}
         onSelectBot={(id) => selectedBots.push(id)}
-        onOpenBotTasks={(botId, topTaskId) =>
-          openedTasks.push({ botId, topTaskId })
-        }
+        onOpenTask={(taskId) => openedTaskIds.push(taskId)}
         onSelect={() => {}}
         onSend={async () => {}}
         clock={() => NOW}
@@ -375,21 +719,37 @@ describe("Sidebar bot avatar task badge UI & accessibility", () => {
     expect(q.getByRole("button", { name: "Show bot names" })).toBeTruthy();
 
     const coderBadge = q.getByTestId(`bot-task-badge-${CODER_BOT_ID}`);
-    expect(coderBadge.textContent).toBe("4");
+    expect(coderBadge.textContent).toBe("2");
     expect(coderBadge.className).toContain("sidebar-bot-task-badge-rail");
     expect(coderBadge.parentElement?.closest("button")).toBeNull();
     expect(q.queryByTestId(`bot-task-badge-${f.boss.id}`)).toBeNull();
 
     rtl.fireEvent.click(coderBadge);
-    expect(openedTasks).toEqual([
-      { botId: CODER_BOT_ID, topTaskId: TaskId.parse("tsk_rail0001") },
-    ]);
+    const popover = document.body.querySelector(
+      '[data-testid="sidebar-active-tasks-popover"]',
+    ) as HTMLElement;
+    expect(popover).not.toBeNull();
+    expect(view.container.contains(popover)).toBe(false);
+    expect(popover.textContent).toContain("Compile rail bundle");
+    expect(popover.textContent).toContain("Verify rail layout");
+    expect(selectedBots).toEqual([]);
+
+    const taskBtn = popover.querySelector(
+      '[data-testid="active-task-row-tsk_rail0001"]',
+    ) as HTMLButtonElement;
+    rtl.fireEvent.click(taskBtn);
+    expect(openedTaskIds).toEqual([TaskId.parse("tsk_rail0001")]);
+    expect(
+      document.body.querySelector(
+        '[data-testid="sidebar-active-tasks-popover"]',
+      ),
+    ).toBeNull();
     expect(selectedBots).toEqual([]);
   });
 });
 
 describe("Sidebar bot avatar task badge end-to-end App + FakeHub integration", () => {
-  test("stays in live SSE lockstep with chatbox pill, switches attention color, opens task list on click (desktop), and hides at 0", async () => {
+  test("stays in live SSE lockstep with chatbox pill, switches attention color, opens compact popover on click (desktop), and hides at 0", async () => {
     setDesktopViewport(true);
     const now = Date.now();
     const mainConv = {
@@ -559,16 +919,32 @@ describe("Sidebar bot avatar task badge end-to-end App + FakeHub integration", (
     );
     expect(bossBadge.getAttribute("data-attention")).toBeNull();
 
-    // Click Coder's badge -> opens Tasks list with Coder's top task ready
-    rtl.fireEvent.click(q.getByTestId(`bot-task-badge-${CODER_BOT.id}`));
-    const tasksList = await until(
-      () => q.queryByLabelText("Tasks list"),
-      "Tasks list opened",
-    );
-    expect(tasksList.textContent).toContain("Working (3)");
-    expect(tasksList.textContent).toContain("Deploy tests");
+    // Clicking Coder's badge closes an already-pinned chatbox pill popover and opens Coder's popover without leaving Boss's chat
+    const chatboxPill = q.getByTestId("active-tasks-pill");
+    rtl.fireEvent.click(chatboxPill);
+    expect(q.queryByTestId("active-tasks-popover-bridge")).not.toBeNull();
 
-    // Live SSE settles both Coder tasks -> count drops 2 -> 1 -> hidden
+    const coderBadgeBtn = q.getByTestId(`bot-task-badge-${CODER_BOT.id}`);
+    rtl.fireEvent.pointerDown(coderBadgeBtn);
+    rtl.fireEvent.click(coderBadgeBtn);
+    const coderPopover = await until(
+      () =>
+        document.body.querySelector(
+          '[data-testid="sidebar-active-tasks-popover"]',
+        ) as HTMLElement | null,
+      "Coder sidebar tasks popover opened",
+    );
+    expect(q.queryByTestId("active-tasks-popover-bridge")).toBeNull();
+    expect(coderPopover.getAttribute("data-bot-id")).toBe(CODER_BOT.id);
+    expect(coderPopover.textContent).toContain("Fix sidebar badge");
+    expect(coderPopover.textContent).toContain("Deploy tests");
+    expect(coderPopover.textContent).toContain("Needs approval");
+    expect(coderPopover.textContent).not.toContain("Boss audit");
+    // Still viewing Boss's chat (did NOT jump to the full Tasks bar)
+    expect(q.queryByLabelText("Tasks list")).toBeNull();
+    expect(q.queryByTestId("active-tasks-pill")).not.toBeNull();
+
+    // Live SSE settles Coder's first task while popover is open -> popover updates live 2 -> 1
     hub.emit({
       type: "task.updated",
       data: {
@@ -585,7 +961,27 @@ describe("Sidebar bot avatar task badge end-to-end App + FakeHub integration", (
         q.queryByTestId(`bot-task-badge-${CODER_BOT.id}`)?.textContent === "1",
       "Coder badge decremented to 1",
     );
+    expect(coderPopover.textContent).toContain("1 active");
+    expect(coderPopover.textContent).toContain("Deploy tests");
+    expect(coderPopover.textContent).not.toContain("Fix sidebar badge");
 
+    // Clicking the remaining task row inside the popover opens that task in Tasks and closes the popover
+    const deployRow = coderPopover.querySelector(
+      `[data-testid="active-task-row-${coderTask2.id}"]`,
+    ) as HTMLButtonElement;
+    rtl.fireEvent.click(deployRow);
+    const tasksList = await until(
+      () => q.queryByLabelText("Tasks list"),
+      "Tasks screen opened from popover task row",
+    );
+    expect(
+      document.body.querySelector(
+        '[data-testid="sidebar-active-tasks-popover"]',
+      ),
+    ).toBeNull();
+    expect(tasksList.textContent).toContain("Deploy tests");
+
+    // Live SSE settles Coder's second task -> badge hides at 0 while Boss still shows 1
     hub.emit({
       type: "task.updated",
       data: {
@@ -606,7 +1002,7 @@ describe("Sidebar bot avatar task badge end-to-end App + FakeHub integration", (
     expect(q.getByTestId(`bot-task-badge-${f.boss.id}`).textContent).toBe("1");
   });
 
-  test("mobile tap on avatar badge opens the Tasks list directly (not single-task detail)", async () => {
+  test("mobile tap on avatar badge opens compact tasks popover and tapping a row opens that task", async () => {
     setDesktopViewport(false);
     const now = Date.now();
     const coderTaskConv = {
@@ -677,13 +1073,29 @@ describe("Sidebar bot avatar task badge end-to-end App + FakeHub integration", (
     expect(coderBadge.textContent).toBe("1");
 
     rtl.fireEvent.click(coderBadge);
-    const tasksList = await until(
-      () => q.queryByLabelText("Tasks list"),
-      "Mobile Tasks list",
+    const mobilePopover = await until(
+      () =>
+        document.body.querySelector(
+          '[data-testid="sidebar-active-tasks-popover"]',
+        ) as HTMLElement | null,
+      "Mobile sidebar tasks popover",
     );
-    // On mobile, Tasks list must be visible (not hidden by detailOpen)
-    expect(tasksList.className).not.toContain("hidden");
-    expect(tasksList.textContent).toContain("Mobile background job");
+    // Stays on Chats list (does NOT immediately jump to the full Tasks tab)
+    expect(q.queryByLabelText("Tasks list")).toBeNull();
+    expect(mobilePopover.textContent).toContain("Mobile background job");
+
+    const rowBtn = mobilePopover.querySelector(
+      `[data-testid="active-task-row-${coderTask.id}"]`,
+    ) as HTMLButtonElement;
+    rtl.fireEvent.click(rowBtn);
+    await until(
+      () =>
+        q.queryByRole("heading", { name: "Mobile background job" }) !== null &&
+        document.body.querySelector(
+          '[data-testid="sidebar-active-tasks-popover"]',
+        ) === null,
+      "Mobile task opened and popover dismissed",
+    );
   });
 
   test("enforces multi-user isolation: non-owner member never sees owner sidebar task badges", async () => {

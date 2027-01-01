@@ -207,8 +207,10 @@ Tasks stream live progress bars to the **Tasks** UI, task list summaries, and th
   polling, and clicking any row opens that exact task in **Tasks** (see [[bokybot-chat]]).
 - **Sidebar avatar task count badge:** Each bot avatar in the sidebar displays a matching
   live count in its top-left corner whenever that bot has active background tasks owned by
-  you (hidden at 0, switching to warm amber when any task needs attention). Clicking the
-  number opens the **Tasks** list directly without changing your current chat.
+  you (hidden at 0, switching to warm amber when any task needs attention). Clicking or
+  tapping the number toggles the same compact live tasks popover as the in-chat pill,
+  scoped to that bot's active tasks without changing your current chat, and clicking any
+  row jumps straight to that task in **Tasks**.
 
 ## Per-task brain routing and swarm control
 

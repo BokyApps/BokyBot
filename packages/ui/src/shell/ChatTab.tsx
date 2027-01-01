@@ -69,7 +69,6 @@ import {
   failedSinceSuccess,
   latestBotConversation,
   selectActiveTasksByBot,
-  summarizeBotTaskBadges,
 } from "../chat/index";
 import { TakeoverOverlay } from "../devices/BrowserTakeover.tsx";
 import { CONNECTION_NOTE } from "../devices/DevicesView";
@@ -130,7 +129,6 @@ export function ChatTab({
   onOpenRoutines,
   onOpenTasks,
   onOpenTask,
-  onOpenBotTasks,
   onOpenWiki,
   onOpenRooms,
 }: {
@@ -164,7 +162,6 @@ export function ChatTab({
   onOpenRoutines: () => void;
   onOpenTasks: () => void;
   onOpenTask?: ((taskId: TaskId) => void) | undefined;
-  onOpenBotTasks?: ((botId: Bot["id"], topTaskId?: TaskId) => void) | undefined;
   /** OB-55: the wiki, which every signed-in person has. */
   onOpenWiki: () => void;
   /** Multi-user Rooms: its button in the bar's foot. */
@@ -1162,10 +1159,6 @@ export function ChatTab({
     () => (activeBotId ? (activeTasksByBot[activeBotId] ?? []) : []),
     [activeTasksByBot, activeBotId],
   );
-  const botTaskBadges = useMemo(
-    () => summarizeBotTaskBadges(activeTasksByBot),
-    [activeTasksByBot],
-  );
   const desktop = useIsDesktop();
 
   // Confirming identity for a policy change (H-13): the conversation comes back after,
@@ -1263,9 +1256,8 @@ export function ChatTab({
         taskByConversation={taskByConversation}
         runs={runs}
         activeBotTasks={activeBotTasks}
-        botTaskBadges={botTaskBadges}
+        activeTasksByBot={activeTasksByBot}
         onOpenTask={onOpenTask}
-        onOpenBotTasks={onOpenBotTasks ?? (() => onOpenTasks())}
         taskReviewBotIds={taskReviewBotIds}
         userAvatar={currentUser?.avatar ?? (me ? userAvatar(me) : undefined)}
         clock={clock}

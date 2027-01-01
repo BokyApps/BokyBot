@@ -27,10 +27,12 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   type DisplayTaskProgress,
   deriveDisplayTaskProgress,
@@ -338,7 +340,7 @@ export function botTaskBadgeLabel(
   const attention = badge.needsAttention ? " (needs attention)" : "";
   const trimmedName = visible(botName).trim();
   const scope = trimmedName ? ` for ${trimmedName}` : "";
-  return `${badge.count} ${noun}${scope}${attention} — open task list`;
+  return `${badge.count} ${noun}${scope}${attention} — view active tasks`;
 }
 
 export interface ActiveTasksPillSummary {
@@ -453,6 +455,493 @@ function rowBadge(
   }
 }
 
+export type SidebarTasksPopoverPlacement = "right" | "left" | "bottom" | "top";
+
+export interface RectLike {
+  readonly top: number;
+  readonly left: number;
+  readonly right: number;
+  readonly bottom: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface SidebarTasksPopoverPosition {
+  readonly top: number;
+  readonly left: number;
+  readonly placement: SidebarTasksPopoverPlacement;
+}
+
+const POPOVER_VIEWPORT_MARGIN = 10;
+const POPOVER_ANCHOR_GAP = 8;
+const POPOVER_MAX_WIDTH_PX = 352;
+const POPOVER_FALLBACK_HEIGHT_PX = 240;
+
+const ZERO_RECT: RectLike = {
+  top: 0,
+  left: 0,
+  right: 0,
+  bottom: 0,
+  width: 0,
+  height: 0,
+};
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+function clampCoord(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+/**
+ * Computes viewport-clamped `position: fixed` coordinates for the sidebar bot-avatar
+ * tasks popover across expanded desktop sidebar, compact-height desktop sidebar,
+ * collapsed desktop icon rail, RTL desktop, and mobile chats list/drawer.
+ *
+ * - On desktop layouts (where horizontal space exists beside the sidebar/rail), places
+ *   the popover beside the sidebar column so every bot avatar and badge stays uncovered.
+ * - On mobile / full-width chats lists, places the popover below the badge and flips
+ *   above when closer to the bottom edge.
+ */
+export function computeSidebarTasksPopoverPosition({
+  badgeRect,
+  rowRect,
+  popoverWidth,
+  popoverHeight,
+  viewportWidth,
+  viewportHeight,
+  margin = POPOVER_VIEWPORT_MARGIN,
+  gap = POPOVER_ANCHOR_GAP,
+}: {
+  readonly badgeRect: RectLike;
+  readonly rowRect: RectLike;
+  readonly popoverWidth: number;
+  readonly popoverHeight: number;
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly margin?: number | undefined;
+  readonly gap?: number | undefined;
+}): SidebarTasksPopoverPosition {
+  const safeWidth = Math.min(
+    popoverWidth,
+    Math.max(0, viewportWidth - margin * 2),
+  );
+  const safeHeight = Math.min(
+    popoverHeight,
+    Math.max(0, viewportHeight - margin * 2),
+  );
+  const maxLeft = Math.max(margin, viewportWidth - safeWidth - margin);
+  const maxTop = Math.max(margin, viewportHeight - safeHeight - margin);
+
+  const availableRight = viewportWidth - rowRect.right - gap - margin;
+  const availableLeft = rowRect.left - gap - margin;
+
+  if (rowRect.width > 0 && availableRight >= safeWidth) {
+    return {
+      placement: "right",
+      left: clampCoord(rowRect.right + gap, margin, maxLeft),
+      top: clampCoord(badgeRect.top, margin, maxTop),
+    };
+  }
+  if (rowRect.width > 0 && availableLeft >= safeWidth) {
+    return {
+      placement: "left",
+      left: clampCoord(rowRect.left - gap - safeWidth, margin, maxLeft),
+      top: clampCoord(badgeRect.top, margin, maxTop),
+    };
+  }
+
+  const availableBelow = viewportHeight - badgeRect.bottom - gap - margin;
+  const availableAbove = badgeRect.top - gap - margin;
+  if (availableBelow >= safeHeight || availableBelow >= availableAbove) {
+    return {
+      placement: "bottom",
+      left: clampCoord(badgeRect.left, margin, maxLeft),
+      top: clampCoord(badgeRect.bottom + gap, margin, maxTop),
+    };
+  }
+
+  return {
+    placement: "top",
+    left: clampCoord(badgeRect.left, margin, maxLeft),
+    top: clampCoord(badgeRect.top - gap - safeHeight, margin, maxTop),
+  };
+}
+
+export function handleActiveTasksListKeyDown(
+  event: ReactKeyboardEvent<HTMLElement>,
+): void {
+  if (
+    event.key !== "ArrowDown" &&
+    event.key !== "ArrowUp" &&
+    event.key !== "Home" &&
+    event.key !== "End"
+  ) {
+    return;
+  }
+  const buttons = [
+    ...event.currentTarget.querySelectorAll<HTMLButtonElement>(
+      '[data-active-task-row="true"]',
+    ),
+  ];
+  if (buttons.length === 0) return;
+  event.preventDefault();
+  if (event.key === "Home") {
+    buttons[0]?.focus();
+    return;
+  }
+  if (event.key === "End") {
+    buttons[buttons.length - 1]?.focus();
+    return;
+  }
+  const currentIndex = buttons.indexOf(
+    document.activeElement as HTMLButtonElement,
+  );
+  const nextIndex =
+    event.key === "ArrowDown"
+      ? (currentIndex + 1) % buttons.length
+      : (currentIndex - 1 + buttons.length) % buttons.length;
+  buttons[nextIndex]?.focus();
+}
+
+export interface ActiveTasksPopoverPanelProps {
+  readonly items: readonly ActiveBotTaskItem[];
+  readonly botName?: string | undefined;
+  readonly onSelectTask: (taskId: TaskId) => void;
+  readonly clock?: (() => number) | undefined;
+  readonly placement?: SidebarTasksPopoverPlacement | undefined;
+}
+
+/**
+ * Shared compact active-tasks popover body used by both the chatbox `ActiveTasksPill`
+ * and the sidebar bot-avatar task count badge so task rows, progress bars, status
+ * badges, and click actions stay 100% identical.
+ */
+export function ActiveTasksPopoverPanel({
+  items,
+  botName,
+  onSelectTask,
+  clock,
+  placement,
+}: ActiveTasksPopoverPanelProps) {
+  const trimmedBotName = botName ? visible(botName).trim() : "";
+
+  return (
+    <div
+      data-testid="active-tasks-popover"
+      data-placement={placement}
+      className="active-tasks-popover flex flex-col rounded-card border border-border bg-surface p-1.5 shadow-lg"
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-border/70 px-2 pt-1 pb-1.5">
+        {trimmedBotName ? (
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span
+              dir="auto"
+              title={trimmedBotName}
+              className="min-w-0 truncate text-[11px] font-semibold tracking-wide text-fg [unicode-bidi:isolate]"
+            >
+              {trimmedBotName}
+            </span>
+            <span
+              aria-hidden="true"
+              className="shrink-0 text-[11px] text-muted"
+            >
+              ·
+            </span>
+            <span className="shrink-0 text-[11px] font-semibold tracking-wide text-muted uppercase">
+              Background tasks
+            </span>
+          </div>
+        ) : (
+          <span className="text-[11px] font-semibold tracking-wide text-muted uppercase">
+            Background tasks
+          </span>
+        )}
+        <span className="shrink-0 text-[11px] font-medium text-muted tabular-nums">
+          {items.length} active
+        </span>
+      </div>
+      <ul
+        aria-label="Running background tasks"
+        className="mt-1 flex max-h-[min(18rem,45dvh)] flex-col gap-1 overflow-y-auto overscroll-contain"
+      >
+        {items.map((item) => {
+          const title = visible(item.task.title);
+          const badge = rowBadge(item.display.liveState, item.task);
+          const progressText =
+            item.display.mode === "determinate" && item.display.percent !== null
+              ? `${item.display.percent}%`
+              : item.display.detail;
+          const rowAriaLabel = [
+            title,
+            badge?.text ?? item.display.headline,
+            progressText,
+            "Open in Tasks",
+          ]
+            .filter(Boolean)
+            .join(", ");
+
+          return (
+            <li key={item.task.id}>
+              <button
+                type="button"
+                data-active-task-row="true"
+                data-testid={`active-task-row-${item.task.id}`}
+                aria-label={rowAriaLabel}
+                onClick={() => onSelectTask(item.task.id)}
+                className={TASK_ROW_BUTTON_CLASS}
+              >
+                <div className="flex w-full min-w-0 items-center gap-2">
+                  <ProgressLiveDot
+                    tone={item.display.tone}
+                    pulsing={item.display.moving}
+                    size="sm"
+                  />
+                  <span
+                    dir="auto"
+                    title={title}
+                    className="min-w-0 flex-1 truncate text-xs font-medium text-fg [unicode-bidi:isolate]"
+                  >
+                    {title}
+                  </span>
+                  {badge ? (
+                    <span
+                      className={`shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none ${badge.className}`}
+                    >
+                      {badge.text}
+                    </span>
+                  ) : null}
+                  <span
+                    aria-hidden="true"
+                    className="shrink-0 text-xs leading-none text-muted rtl:rotate-180"
+                  >
+                    ›
+                  </span>
+                </div>
+                <TaskProgressBar
+                  task={item.task}
+                  latestRun={item.latestRun}
+                  needsApproval={item.needsApproval}
+                  needsPerson={item.needsPerson}
+                  variant="compact"
+                  decorative
+                  clock={clock}
+                />
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
+export interface SidebarActiveTasksPopoverProps {
+  readonly id: string;
+  readonly botId: Bot["id"];
+  readonly botName: string;
+  readonly items: readonly ActiveBotTaskItem[];
+  readonly getAnchorEl: () => HTMLButtonElement | null;
+  readonly layoutKey?: string | undefined;
+  readonly onClose: () => void;
+  readonly onOpenTask?: ((taskId: TaskId) => void) | undefined;
+  readonly clock?: (() => number) | undefined;
+}
+
+/**
+ * Portal-rendered, viewport-clamped active-tasks popover anchored to a sidebar bot
+ * avatar's top-left running-tasks badge. Never clipped by sidebar scroll containers
+ * or collapsed icon-rail boundaries.
+ */
+export function SidebarActiveTasksPopover({
+  id,
+  botId,
+  botName,
+  items,
+  getAnchorEl,
+  layoutKey,
+  onClose,
+  onOpenTask,
+  clock,
+}: SidebarActiveTasksPopoverProps) {
+  const popoverRef = useRef<HTMLElement>(null);
+
+  const measurePosition = useCallback((): SidebarTasksPopoverPosition => {
+    if (typeof window === "undefined") {
+      return {
+        top: POPOVER_VIEWPORT_MARGIN,
+        left: POPOVER_VIEWPORT_MARGIN,
+        placement: "bottom",
+      };
+    }
+    const anchorEl = getAnchorEl();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const fallbackWidth = Math.min(
+      POPOVER_MAX_WIDTH_PX,
+      Math.max(0, vw - POPOVER_VIEWPORT_MARGIN * 2),
+    );
+    const popoverRect = popoverRef.current?.getBoundingClientRect();
+    const popoverWidth =
+      popoverRect && popoverRect.width > 0 ? popoverRect.width : fallbackWidth;
+    const popoverHeight =
+      popoverRect && popoverRect.height > 0
+        ? popoverRect.height
+        : POPOVER_FALLBACK_HEIGHT_PX;
+    const badgeRect = anchorEl?.getBoundingClientRect() ?? ZERO_RECT;
+    const containerEl =
+      anchorEl?.closest("aside") ??
+      anchorEl?.closest("[data-bot-row]") ??
+      anchorEl;
+    const rowRect = containerEl?.getBoundingClientRect() ?? badgeRect;
+
+    return computeSidebarTasksPopoverPosition({
+      badgeRect,
+      rowRect,
+      popoverWidth,
+      popoverHeight,
+      viewportWidth: vw,
+      viewportHeight: vh,
+    });
+  }, [getAnchorEl]);
+
+  const [position, setPosition] =
+    useState<SidebarTasksPopoverPosition>(measurePosition);
+
+  const syncPosition = useCallback(() => {
+    const next = measurePosition();
+    setPosition((prev) =>
+      prev.top === next.top &&
+      prev.left === next.left &&
+      prev.placement === next.placement
+        ? prev
+        : next,
+    );
+  }, [measurePosition]);
+
+  useIsomorphicLayoutEffect(() => {
+    void botId;
+    void items.length;
+    void layoutKey;
+    syncPosition();
+  }, [botId, items.length, layoutKey, syncPosition]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    const onResize = () => syncPosition();
+    const onScroll = (event: Event) => {
+      const target = event.target as Node | null;
+      if (target && popoverRef.current?.contains(target)) return;
+      const anchorEl = getAnchorEl();
+      const scrollParent = anchorEl?.closest(".overflow-y-auto");
+      if (anchorEl && scrollParent) {
+        const badgeRect = anchorEl.getBoundingClientRect();
+        const scrollRect = scrollParent.getBoundingClientRect();
+        if (
+          scrollRect.height > 0 &&
+          (badgeRect.bottom < scrollRect.top ||
+            badgeRect.top > scrollRect.bottom)
+        ) {
+          onClose();
+          return;
+        }
+      }
+      syncPosition();
+    };
+
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, true);
+
+    let observer: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined" && popoverRef.current) {
+      observer = new ResizeObserver(() => syncPosition());
+      observer.observe(popoverRef.current);
+      const asideEl = getAnchorEl()?.closest("aside");
+      if (asideEl) observer.observe(asideEl);
+    }
+
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onScroll, true);
+      observer?.disconnect();
+    };
+  }, [getAnchorEl, onClose, syncPosition]);
+
+  useEffect(() => {
+    const onPointerDown = (event: Event) => {
+      const target = event.target as Node | null;
+      if (target && popoverRef.current?.contains(target)) return;
+      if (
+        target instanceof Element &&
+        target.closest("[data-bot-task-badge]")
+      ) {
+        return;
+      }
+      onClose();
+    };
+
+    const onKeyDownCapture = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      const anchorEl = getAnchorEl();
+      const activeEl = document.activeElement;
+      const shouldRestoreFocus =
+        activeEl !== null &&
+        (Boolean(popoverRef.current?.contains(activeEl)) ||
+          activeEl === anchorEl);
+      onClose();
+      if (shouldRestoreFocus) {
+        anchorEl?.focus();
+      }
+    };
+
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDownCapture, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDownCapture, true);
+    };
+  }, [getAnchorEl, onClose]);
+
+  if (items.length === 0 || typeof document === "undefined") return null;
+
+  const trimmedName = visible(botName).trim();
+  const ariaLabel = trimmedName
+    ? `Active background tasks for ${trimmedName}`
+    : "Active background tasks";
+
+  return createPortal(
+    <section
+      ref={popoverRef}
+      id={id}
+      aria-label={ariaLabel}
+      data-testid="sidebar-active-tasks-popover"
+      data-bot-id={botId}
+      data-placement={position.placement}
+      onKeyDown={handleActiveTasksListKeyDown}
+      style={{
+        top: `${position.top}px`,
+        left: `${position.left}px`,
+      }}
+      className="fixed z-40 w-[min(22rem,calc(100vw-1.25rem))]"
+    >
+      <ActiveTasksPopoverPanel
+        items={items}
+        botName={botName}
+        onSelectTask={(taskId) => {
+          onClose();
+          onOpenTask?.(taskId);
+        }}
+        clock={clock}
+        placement={position.placement}
+      />
+    </section>,
+    document.body,
+  );
+}
+
 export interface ActiveTasksPillProps {
   readonly items: readonly ActiveBotTaskItem[];
   readonly botId?: Bot["id"] | undefined;
@@ -545,10 +1034,10 @@ export function ActiveTasksPill({
       }
     };
 
-    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("keydown", onKeyDownCapture, true);
     return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDownCapture, true);
     };
   }, [open, closeAll]);
@@ -599,40 +1088,6 @@ export function ActiveTasksPill({
     }
   };
 
-  const handleListKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (
-      event.key !== "ArrowDown" &&
-      event.key !== "ArrowUp" &&
-      event.key !== "Home" &&
-      event.key !== "End"
-    ) {
-      return;
-    }
-    const buttons = [
-      ...event.currentTarget.querySelectorAll<HTMLButtonElement>(
-        '[data-active-task-row="true"]',
-      ),
-    ];
-    if (buttons.length === 0) return;
-    event.preventDefault();
-    if (event.key === "Home") {
-      buttons[0]?.focus();
-      return;
-    }
-    if (event.key === "End") {
-      buttons[buttons.length - 1]?.focus();
-      return;
-    }
-    const currentIndex = buttons.indexOf(
-      document.activeElement as HTMLButtonElement,
-    );
-    const nextIndex =
-      event.key === "ArrowDown"
-        ? (currentIndex + 1) % buttons.length
-        : (currentIndex - 1 + buttons.length) % buttons.length;
-    buttons[nextIndex]?.focus();
-  };
-
   return (
     <div
       data-testid="active-tasks-pill-bar"
@@ -654,97 +1109,17 @@ export function ActiveTasksPill({
             id={listId}
             aria-label="Active background tasks"
             data-testid="active-tasks-popover-bridge"
-            onKeyDown={handleListKeyDown}
+            onKeyDown={handleActiveTasksListKeyDown}
             className="absolute start-0 bottom-full z-30 w-[min(22rem,calc(100vw-1.25rem))] pb-1.5"
           >
-            <div
-              data-testid="active-tasks-popover"
-              className="active-tasks-popover flex flex-col rounded-card border border-border bg-surface p-1.5 shadow-lg"
-            >
-              <div className="flex items-center justify-between gap-2 border-b border-border/70 px-2 pt-1 pb-1.5">
-                <span className="text-[11px] font-semibold tracking-wide text-muted uppercase">
-                  Background tasks
-                </span>
-                <span className="text-[11px] font-medium text-muted tabular-nums">
-                  {items.length} active
-                </span>
-              </div>
-              <ul
-                aria-label="Running background tasks"
-                className="mt-1 flex max-h-[min(18rem,45dvh)] flex-col gap-1 overflow-y-auto overscroll-contain"
-              >
-                {items.map((item) => {
-                  const title = visible(item.task.title);
-                  const badge = rowBadge(item.display.liveState, item.task);
-                  const progressText =
-                    item.display.mode === "determinate" &&
-                    item.display.percent !== null
-                      ? `${item.display.percent}%`
-                      : item.display.detail;
-                  const rowAriaLabel = [
-                    title,
-                    badge?.text ?? item.display.headline,
-                    progressText,
-                    "Open in Tasks",
-                  ]
-                    .filter(Boolean)
-                    .join(", ");
-
-                  return (
-                    <li key={item.task.id}>
-                      <button
-                        type="button"
-                        data-active-task-row="true"
-                        data-testid={`active-task-row-${item.task.id}`}
-                        aria-label={rowAriaLabel}
-                        onClick={() => {
-                          closeAll();
-                          onOpenTask?.(item.task.id);
-                        }}
-                        className={TASK_ROW_BUTTON_CLASS}
-                      >
-                        <div className="flex w-full min-w-0 items-center gap-2">
-                          <ProgressLiveDot
-                            tone={item.display.tone}
-                            pulsing={item.display.moving}
-                            size="sm"
-                          />
-                          <span
-                            dir="auto"
-                            title={title}
-                            className="min-w-0 flex-1 truncate text-xs font-medium text-fg [unicode-bidi:isolate]"
-                          >
-                            {title}
-                          </span>
-                          {badge ? (
-                            <span
-                              className={`shrink-0 whitespace-nowrap rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none ${badge.className}`}
-                            >
-                              {badge.text}
-                            </span>
-                          ) : null}
-                          <span
-                            aria-hidden="true"
-                            className="shrink-0 text-xs leading-none text-muted rtl:rotate-180"
-                          >
-                            ›
-                          </span>
-                        </div>
-                        <TaskProgressBar
-                          task={item.task}
-                          latestRun={item.latestRun}
-                          needsApproval={item.needsApproval}
-                          needsPerson={item.needsPerson}
-                          variant="compact"
-                          decorative
-                          clock={clock}
-                        />
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
+            <ActiveTasksPopoverPanel
+              items={items}
+              onSelectTask={(taskId) => {
+                closeAll();
+                onOpenTask?.(taskId);
+              }}
+              clock={clock}
+            />
           </section>
         ) : null}
 

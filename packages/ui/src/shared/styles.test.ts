@@ -187,6 +187,11 @@ describe("active background tasks popover animation and reduced-motion rules", (
     expect(block).toContain("animation: active-tasks-popover-enter 160ms");
     expect(css).toContain('[dir="rtl"] .active-tasks-popover');
     expect(css).toContain("transform-origin: bottom right;");
+    expect(css).toContain('.active-tasks-popover[data-placement="right"]');
+    expect(css).toContain('.active-tasks-popover[data-placement="left"]');
+    expect(css).toContain('.active-tasks-popover[data-placement="bottom"]');
+    expect(css).toContain('.active-tasks-popover[data-placement="top"]');
+    expect(css).toContain(".active-tasks-popover[data-placement]");
     expect(css).toContain("active-tasks-popover-enter-reduced");
   });
 
