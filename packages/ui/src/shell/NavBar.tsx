@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { SubscriptionUsagePanel } from "../brains/SubscriptionUsage.tsx";
 import { DesktopNodePrompt } from "../desktop/DesktopNodePrompt.tsx";
 import { HubUpdateButton } from "../updates/HubUpdateControl.tsx";
+import { HubVersionIndicator } from "../updates/HubVersionIndicator.tsx";
 import type { Tab } from "./tabs";
 import type { ShellAuth } from "./types.ts";
 
@@ -27,6 +28,7 @@ export function BarFooter({
   onOpenRoutines,
   onOpenTasks,
   onOpenSettings,
+  onOpenUpdates,
 }: {
   client: HubClient;
   isOwner: boolean;
@@ -54,6 +56,7 @@ export function BarFooter({
   onOpenRoutines: () => void;
   onOpenTasks: () => void;
   onOpenSettings: () => void;
+  onOpenUpdates?: (() => void) | undefined;
 }) {
   const tasksReachable = projectsOn && isOwner;
   // Routines live inside Tasks (collapsible section + Manage / Open Routines) whenever Tasks is reachable.
@@ -196,6 +199,15 @@ export function BarFooter({
           )}
         </div>
       )}
+      {isOwner ? (
+        <HubVersionIndicator
+          client={client}
+          isOwner={isOwner}
+          rail={rail}
+          phone={phone}
+          onOpenUpdates={onOpenUpdates ?? onOpenSettings}
+        />
+      ) : null}
     </div>
   );
 }

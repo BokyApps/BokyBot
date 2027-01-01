@@ -92,6 +92,21 @@ describe("shellMoves (OB-44/OB-81)", () => {
     expect(nav.closed).toBe(1);
   });
 
+  test("openSettings can target a specific Settings section directly", () => {
+    const nav = fakeNav();
+    const moves = shellMoves(nav);
+    moves.openSettings("advanced");
+    expect(nav.pushed).toEqual([{ overlay: "settings", section: "advanced" }]);
+
+    const alreadyOpen = fakeNav("settings");
+    alreadyOpen.state = { ...alreadyOpen.state, section: "bots" };
+    shellMoves(alreadyOpen).openSettings("advanced");
+    expect(alreadyOpen.pushed).toEqual([]);
+    expect(alreadyOpen.replaced).toEqual([
+      { overlay: "settings", section: "advanced" },
+    ]);
+  });
+
   test("the app's own Back replaces a drawer entry instead of stacking a second list", () => {
     const nav = fakeNav("chats");
     shellMoves(nav).backToChats();

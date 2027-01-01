@@ -90,6 +90,10 @@ Hub, node, and release verifiers accept both 4-part `vx.y.z.a` tags and legacy 3
 release pipeline maps `x.y.z.0` to `x.y.z` and `x.y.z.a` (`a > 0`) to `x.y.z+a` while keeping
 4-part Windows MSI `ProductVersion` values.
 
+The Hub owner can see the running version at a glance in the subtle **bottom-left version
+indicator** (at the foot of the sidebar on desktop and tucked cleanly above the bottom tab bar
+on mobile); clicking or tapping it jumps directly to **Settings > Software updates**.
+
 ## Related
 
 - [[bokybot-overview]]

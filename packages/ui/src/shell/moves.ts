@@ -1,3 +1,4 @@
+import type { SettingsSection } from "../settings/SettingsPage.tsx";
 import { screenTab } from "./hub-notice.tsx";
 import type { NavController, NavScreen } from "./nav-history.ts";
 import type { Tab } from "./tabs";
@@ -23,8 +24,9 @@ export interface ShellMoves {
   /**
    * OB-77/OB-81: Settings opens over the screen that was showing. Its own entry means ×,
    * Escape, the backdrop and Back all close it the same way and land on that screen again.
+   * Pass a `section` to jump straight to that Settings section (e.g. `"advanced"`).
    */
-  openSettings: () => void;
+  openSettings: (section?: SettingsSection) => void;
   /** ×, Escape, the backdrop and Back: the one way Settings closes, so no dead entry stays. */
   closeSettings: () => void;
   /**
@@ -36,9 +38,14 @@ export interface ShellMoves {
 
 /** The moves for one nav controller. A plain function: it holds no state of its own. */
 export function shellMoves(nav: NavController): ShellMoves {
-  const openSettings = () => {
-    if (nav.state.overlay === "settings") return;
-    nav.push({ overlay: "settings", section: undefined });
+  const openSettings = (section?: SettingsSection) => {
+    if (nav.state.overlay === "settings") {
+      if (section !== undefined && nav.state.section !== section) {
+        nav.replace({ overlay: "settings", section });
+      }
+      return;
+    }
+    nav.push({ overlay: "settings", section });
   };
 
   const show = (next: Tab) => {
