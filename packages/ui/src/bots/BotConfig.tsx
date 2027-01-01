@@ -623,21 +623,28 @@ export function BotConfig({
               aria-expanded={expanded}
               aria-controls={`bot-section-${id}`}
               onClick={() => toggle(id)}
-              className={`flex min-h-11 w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm font-medium text-fg transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+              className={`flex min-h-11 w-full items-center justify-between gap-3 px-3 py-2 text-left text-sm font-medium text-fg transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
                 expanded
                   ? "rounded-t-[calc(var(--radius)-1px)]"
                   : "rounded-[calc(var(--radius)-1px)]"
               }`}
             >
-              <span className={`${wraps}`}>{title}</span>
+              <span className="flex min-w-0 flex-1 flex-col gap-0.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+                <span className="shrink-0">{title}</span>
+                {expanded ? null : (
+                  <span
+                    aria-hidden="true"
+                    className="min-w-0 truncate text-xs font-normal text-muted sm:text-right"
+                  >
+                    {summary(id)}
+                  </span>
+                )}
+              </span>
               <span
                 aria-hidden="true"
-                className="flex min-w-0 items-center gap-2 text-xs font-normal text-muted"
+                className="shrink-0 text-xs font-normal text-muted"
               >
-                {expanded ? null : (
-                  <span className={`truncate ${wraps}`}>{summary(id)}</span>
-                )}
-                <span>{expanded ? "▴" : "▾"}</span>
+                {expanded ? "▴" : "▾"}
               </span>
             </button>
             {expanded ? (

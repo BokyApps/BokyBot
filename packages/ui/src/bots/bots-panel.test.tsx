@@ -547,6 +547,46 @@ describe("a bot's config (OB-40)", () => {
     view.unmount();
   });
 
+  test("section headers keep titles intact and truncate long summaries cleanly on mobile", () => {
+    const longModel = "openuncensored/deepseek-v4.1-flash-1214-uncensored";
+    const b = bot({
+      name: "Ogre",
+      model: {
+        providerId: "prv_0123456789ab" as NonNullable<
+          Bot["model"]
+        >["providerId"],
+        model: longModel,
+      },
+    });
+    const view = rtl.render(withList([b], { editing: b.id }));
+    const q = rtl.within(view.container);
+
+    const brainHeader = q.getByRole("button", { name: "Brain" });
+    const labelGroup = brainHeader.firstElementChild as HTMLElement | null;
+    const caret = brainHeader.lastElementChild as HTMLElement | null;
+    expect(labelGroup).toBeTruthy();
+    expect(labelGroup?.className).toContain("min-w-0");
+    expect(labelGroup?.className).toContain("flex-1");
+    expect(labelGroup?.className).toContain("flex-col");
+    expect(labelGroup?.className).toContain("sm:flex-row");
+
+    const titleEl = labelGroup?.children[0] as HTMLElement | undefined;
+    const summaryEl = labelGroup?.children[1] as HTMLElement | undefined;
+    expect(titleEl?.textContent).toBe("Brain");
+    expect(titleEl?.className).toContain("shrink-0");
+    expect(titleEl?.className).not.toContain("wrap-anywhere");
+
+    expect(summaryEl?.getAttribute("aria-hidden")).toBe("true");
+    expect(summaryEl?.textContent).toContain(longModel);
+    expect(summaryEl?.className).toContain("min-w-0");
+    expect(summaryEl?.className).toContain("truncate");
+    expect(summaryEl?.className).not.toContain("wrap-anywhere");
+
+    expect(caret?.getAttribute("aria-hidden")).toBe("true");
+    expect(caret?.className).toContain("shrink-0");
+    view.unmount();
+  });
+
   test("expanding one section renders its content and leaves the others shut", async () => {
     const b = bot();
     const { q, click } = panel({ bots: [b], editing: b.id });
