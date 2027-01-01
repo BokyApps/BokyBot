@@ -936,6 +936,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     provider: modelFor,
     providerForBrain: (bot, userId, brain) =>
       providers.resolveBrainModel(userId, bot, brain),
+    pricingOf: providers.pricingOf,
     resolvePresetBrain,
     resolveBackupBrain,
     resolveAudioCapability,

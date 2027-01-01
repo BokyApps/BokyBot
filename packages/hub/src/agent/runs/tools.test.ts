@@ -355,17 +355,28 @@ describe("prepareRunTools task ownership auto-offering", () => {
       expect(taskPrepared.runTools.has(name)).toBe(true);
     }
 
-    // tool_telemetry is offered on normal & task runs, and excluded on routine, unattended non-task, and external runs.
+    // tool_telemetry and usage_summary are offered on normal & task runs, and excluded on routine, unattended non-task, and external runs.
     expect(taskPrepared.enabled.map((s) => s.name)).toContain("tool_telemetry");
     expect(taskPrepared.runTools.has("tool_telemetry")).toBe(true);
+    expect(taskPrepared.enabled.map((s) => s.name)).toContain("usage_summary");
+    expect(taskPrepared.runTools.has("usage_summary")).toBe(true);
     expect(extAllowed.enabled.map((s) => s.name)).not.toContain(
       "tool_telemetry",
+    );
+    expect(extAllowed.enabled.map((s) => s.name)).not.toContain(
+      "usage_summary",
     );
     expect(routinePrepared.enabled.map((s) => s.name)).not.toContain(
       "tool_telemetry",
     );
+    expect(routinePrepared.enabled.map((s) => s.name)).not.toContain(
+      "usage_summary",
+    );
     expect(unattendedPrepared.enabled.map((s) => s.name)).not.toContain(
       "tool_telemetry",
+    );
+    expect(unattendedPrepared.enabled.map((s) => s.name)).not.toContain(
+      "usage_summary",
     );
 
     await projects.close();

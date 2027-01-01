@@ -147,6 +147,9 @@ watched supervision tasks) and ends its turn:
   incrementally after every completed model turn and reconciled on restart, crash, or cancel
   (including Antigravity transcripts) so interrupted runs never report `$0`; lightweight
   token usage for Approval brain judge and watchdog LLM calls is recorded when they fire.
+  Bots can inspect their own task token and metered USD spend (including rolled-up same-bot
+  child tasks and subagent runs) via the read-only `usage_summary` tool; see
+  [[bokybot-subscriptions-and-usage]].
 - **Post-merge integration gate (multi-worker & swarm tasks):** Whenever a task merges,
   rebases, or cherry-picks worker branches, settling the task as `completed` checks that a
   real passing integration pass (typecheck, build, test suite, or cross-slice runtime import

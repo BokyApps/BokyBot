@@ -25,6 +25,7 @@ const EXACT_SCOPES: Readonly<Record<string, BridgeReadScope>> = {
   browser: "device",
   desktop: "device",
   tool_telemetry: "chat",
+  usage_summary: "chat",
 };
 
 /** Maps a tool name to the `BridgeReadScope` needed for external-app reads, or `null` if public. */

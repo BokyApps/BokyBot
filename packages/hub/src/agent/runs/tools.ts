@@ -17,6 +17,7 @@ import type { DeviceDirectory } from "../../nodes/index.ts";
 import { mcpEnabled } from "../../nodes/mcp.ts";
 import { type DeviceHandle, renderDevicePrompt } from "../../nodes/prompt.ts";
 import type { LlmToolDef } from "../../providers/index.ts";
+import { runtimeUsageTools } from "../../runtimes/bot-usage.ts";
 import { runtimeHistoryTools } from "../../runtimes/history.ts";
 import { runtimeTelemetryTools } from "../../runtimes/telemetry.ts";
 import { enabledSkills, skillsPrompt } from "../../skills/index.ts";
@@ -461,6 +462,22 @@ export function prepareRunTools(params: {
         },
       );
       for (const tool of telemetryTools) {
+        const spec = tool.def.spec;
+        if (!enabledNames.has(spec.name)) {
+          runTools.set(spec.name, tool);
+          enabledNames.add(spec.name);
+          enabled.push(spec);
+        }
+      }
+    }
+    if (!external && storage.db) {
+      const usageTools = runtimeUsageTools(storage, {
+        scrub: options.logger.scrub,
+        ...(options.now ? { now: options.now } : {}),
+        ...(options.prices ? { prices: options.prices } : {}),
+        ...(options.pricingOf ? { pricingOf: options.pricingOf } : {}),
+      });
+      for (const tool of usageTools) {
         const spec = tool.def.spec;
         if (!enabledNames.has(spec.name)) {
           runTools.set(spec.name, tool);

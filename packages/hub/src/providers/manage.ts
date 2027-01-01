@@ -2136,6 +2136,15 @@ export function createProviderService(options: ProviderServiceOptions) {
       return null;
     },
     capabilityFetch,
+    pricingOf(
+      u: UserId,
+      providerId: ProviderId,
+      model: string,
+    ): ModelPricing | undefined {
+      const access = brainAccess(storage, u, providerId);
+      if (!access) return undefined;
+      return pricingFor(access.provider, model);
+    },
     resolveBrainModel,
     async resolveAudioInput(
       u: UserId,
