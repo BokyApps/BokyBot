@@ -167,7 +167,8 @@ describe("desktop-control pure helpers", () => {
 describe("ChatDesktopControl interactive flows", () => {
   test("running state shows live active dot, Open Desktop, and Turn Off Desktop", async () => {
     const box = makeBox(onlinePc.id, { state: "running" });
-    const openedRefs: Array<{ deviceId: string; boxId: string }> = [];
+    const openedRefs: Array<{ deviceId?: string | undefined; boxId: string }> =
+      [];
     const openedUrls: string[] = [];
     const stopped: Array<{ deviceId: string; boxId: string }> = [];
 

@@ -357,6 +357,55 @@ const samples: Record<
       },
       result: { path: "/home/boky/projects" },
     },
+    "sandbox.stat": {
+      params: {
+        deviceId: f.ids.vm,
+        sandbox: {
+          bot: f.ids.boss,
+          user: f.ids.owner,
+          roots: [],
+          isolated: true,
+        },
+        paths: ["report.pdf"],
+        nonce: hello.nonce,
+        expiresAt: 1_791_000_041_000,
+        sig: SIG,
+      },
+      result: {
+        files: [
+          {
+            relPath: "report.pdf",
+            name: "report.pdf",
+            size: 1024,
+            mtimeMs: 1_791_000_000_000,
+          },
+        ],
+        folderSeen: false,
+        refusals: [],
+      },
+    },
+    "sandbox.readChunk": {
+      params: {
+        deviceId: f.ids.vm,
+        sandbox: {
+          bot: f.ids.boss,
+          user: f.ids.owner,
+          roots: [],
+          isolated: true,
+        },
+        relPath: "report.pdf",
+        offset: 0,
+        length: 1024,
+        nonce: hello.nonce,
+        expiresAt: 1_791_000_041_000,
+        sig: SIG,
+      },
+      result: {
+        data: "SGVsbG8=",
+        size: 5,
+        eof: true,
+      },
+    },
     "tool.call": {
       params: { ...toolCall, sig: SIG },
       result: { accepted: true },
@@ -3117,6 +3166,30 @@ const samples: Record<
             restartRequired: true,
             pendingSource: "settings",
             pendingValue: 6,
+          },
+        ],
+      },
+    },
+    "sandbox.host.status": {
+      params: {},
+      result: {
+        mode: "auto",
+        configuredDeviceId: null,
+        configuredFromEnv: false,
+        activeDeviceId: f.ids.vm,
+        activeDeviceName: "Hilda",
+        online: true,
+        runtime: "podman",
+        isHubLocal: false,
+        candidates: [
+          {
+            deviceId: f.ids.vm,
+            name: "Hilda",
+            online: true,
+            os: "linux",
+            kind: "desktop",
+            runtime: "podman",
+            isHubLocal: false,
           },
         ],
       },

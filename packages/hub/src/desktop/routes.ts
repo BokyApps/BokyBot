@@ -15,7 +15,7 @@ import type { Logger } from "../log.ts";
 import { type DesktopService, newDesktopTunnelId } from "./service.ts";
 
 const sessionBody = z.object({
-  deviceId: DeviceId,
+  deviceId: DeviceId.optional(),
   boxId: DesktopBoxId,
 });
 

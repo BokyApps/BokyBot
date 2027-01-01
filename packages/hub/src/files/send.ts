@@ -17,6 +17,7 @@ import {
   defineTool,
   MAX_ATTACHMENTS,
   newId,
+  type SandboxStatResult,
   type ToolCallId,
   type UserId,
 } from "@bokybot/protocol";
@@ -50,12 +51,28 @@ export interface SendFolders {
   allow: string[];
 }
 
+export interface SendFileSandboxBridge {
+  stat(
+    userId: UserId,
+    bot: Bot,
+    paths: readonly string[],
+  ): Promise<SandboxStatResult | null>;
+  readStream(
+    userId: UserId,
+    bot: Bot,
+    relPath: string,
+    size: number,
+  ): ReadableStream<Uint8Array>;
+}
+
 export interface SendFileOptions {
   folders(
     userId: UserId,
     bot: Bot,
     allowedDevices: Bot["allowedDevices"],
   ): Promise<SendFolders | null>;
+  /** Optional signed scratch bridge to the Hub Sandbox Runtime Host for Sandboxed bots. */
+  sandboxFiles?: SendFileSandboxBridge | undefined;
   attachments: Pick<AttachmentStore, "saveFile">;
   maxBytes: number;
   scratch?: string;
@@ -119,27 +136,48 @@ export function sendFileTool(options: SendFileOptions): HubTool {
         ctx.bot,
         ctx.allowedDevices ?? ctx.bot.allowedDevices,
       );
-      if (!folders) {
+      const canUseSandboxBridge =
+        options.sandboxFiles !== undefined &&
+        (ctx.bot.sandbox.mode === "sandboxed" ||
+          ctx.bot.visibility === "shared" ||
+          ctx.bot.userId !== ctx.userId);
+      if (!folders && !canUseSandboxBridge) {
         return toolError(
           "no_folders",
           "This bot has no folders on the Hub that you can reach, so it has nothing to send from.",
         );
       }
-      const roots = (
-        await Promise.all(
-          folders.roots.map((r) => realpath(r).catch(() => null)),
-        )
-      ).filter((r): r is string => r !== null);
-      const deny = await Promise.all(
-        folders.deny.map((d) => realpath(d).catch(() => resolve(d))),
-      );
-      const allow = await Promise.all(
-        folders.allow.map((a) => realpath(a).catch(() => resolve(a))),
-      );
+      const roots = folders
+        ? (
+            await Promise.all(
+              folders.roots.map((r) => realpath(r).catch(() => null)),
+            )
+          ).filter((r): r is string => r !== null)
+        : [];
+      const deny = folders
+        ? await Promise.all(
+            folders.deny.map((d) => realpath(d).catch(() => resolve(d))),
+          )
+        : [];
+      const allow = folders
+        ? await Promise.all(
+            folders.allow.map((a) => realpath(a).catch(() => resolve(a))),
+          )
+        : [];
       const sendable = (real: string) =>
         roots.some((r) => inside(real, r)) &&
         (allow.some((a) => inside(real, a)) ||
           !deny.some((d) => inside(real, d)));
+
+      const normalizeInputPath = (given: string): string => {
+        if (!canUseSandboxBridge) return given;
+        const slashed = given.replaceAll("\\", "/");
+        if (slashed === "/work" || slashed === "/work/") return ".";
+        if (slashed.startsWith("/work/")) {
+          return slashed.slice("/work/".length) || ".";
+        }
+        return given;
+      };
 
       async function openChecked(path: string) {
         await options.beforeOpen?.(path);
@@ -165,26 +203,51 @@ export function sendFileTool(options: SendFileOptions): HubTool {
         }
       }
 
-      const files: { path: string; name: string }[] = [];
+      type SendEntry =
+        | { kind: "local"; path: string; name: string }
+        | {
+            kind: "remote";
+            relPath: string;
+            name: string;
+            size: number;
+            mtimeMs: number;
+          };
+
+      const files: SendEntry[] = [];
       let folderSeen = false;
       const refusals: string[] = [];
+      const missingForBridge: string[] = [];
+
       for (const given of args.paths) {
+        const normalized = normalizeInputPath(given);
+        if (!folders) {
+          missingForBridge.push(given);
+          continue;
+        }
         let real: string;
         try {
-          real = await realpath(resolve(folders.cwd, given));
+          real = await realpath(resolve(folders.cwd, normalized));
         } catch {
-          refusals.push(`${given}: not found`);
+          if (canUseSandboxBridge) {
+            missingForBridge.push(given);
+          } else {
+            refusals.push(`${given}: not found`);
+          }
           continue;
         }
         if (!sendable(real)) {
-          refusals.push(`${given}: outside the folders you may send from`);
+          if (canUseSandboxBridge) {
+            missingForBridge.push(given);
+          } else {
+            refusals.push(`${given}: outside the folders you may send from`);
+          }
           continue;
         }
         const info = await lstat(real);
         if (info.isFile()) {
-          files.push({ path: real, name: basename(real) });
+          files.push({ kind: "local", path: real, name: basename(real) });
         } else if (info.isDirectory()) {
-          folderSeen = true;
+          const beforeCount = files.length;
           const top = basename(real);
           const walk = async (dir: string): Promise<void> => {
             for (const d of await readdir(dir, { withFileTypes: true })) {
@@ -194,6 +257,7 @@ export function sendFileTool(options: SendFileOptions): HubTool {
               if (d.isDirectory()) await walk(child);
               else if (d.isFile()) {
                 files.push({
+                  kind: "local",
                   path: child,
                   name: `${top}/${relative(real, child).split(sep).join("/")}`,
                 });
@@ -201,10 +265,46 @@ export function sendFileTool(options: SendFileOptions): HubTool {
             }
           };
           await walk(real);
+          if (files.length > beforeCount) {
+            folderSeen = true;
+          } else if (canUseSandboxBridge) {
+            missingForBridge.push(given);
+          } else {
+            folderSeen = true;
+          }
         } else {
           refusals.push(`${given}: not a file or folder`);
         }
       }
+
+      if (
+        missingForBridge.length > 0 &&
+        canUseSandboxBridge &&
+        options.sandboxFiles
+      ) {
+        const remote = await options.sandboxFiles
+          .stat(ctx.userId, ctx.bot, missingForBridge)
+          .catch(() => null);
+        if (remote) {
+          if (remote.folderSeen) folderSeen = true;
+          for (const rf of remote.files) {
+            if (files.length > MAX_ZIP_FILES) break;
+            files.push({
+              kind: "remote",
+              relPath: rf.relPath,
+              name: rf.name,
+              size: rf.size,
+              mtimeMs: rf.mtimeMs,
+            });
+          }
+          refusals.push(...remote.refusals);
+        } else {
+          for (const m of missingForBridge) {
+            refusals.push(`${m}: not found`);
+          }
+        }
+      }
+
       if (files.length > MAX_ZIP_FILES) {
         return toolError(
           "too_many_files",
@@ -225,6 +325,30 @@ export function sendFileTool(options: SendFileOptions): HubTool {
       try {
         if (!zip) {
           for (const f of files) {
+            if (f.kind === "remote") {
+              if (f.size === 0) throw new Refused(`${f.name}: empty`);
+              if (f.size > options.maxBytes) {
+                throw new Refused(
+                  `${f.name}: ${humanSize(f.size)} is over the ${humanSize(options.maxBytes)} limit`,
+                );
+              }
+              const bridge = options.sandboxFiles;
+              if (!bridge) throw new Refused(`${f.name}: sandbox unavailable`);
+              sent.push(
+                await options.attachments.saveFile(ctx.userId, callId, {
+                  source: bridge.readStream(
+                    ctx.userId,
+                    ctx.bot,
+                    f.relPath,
+                    f.size,
+                  ),
+                  size: f.size,
+                  name: f.name,
+                  maxBytes: options.maxBytes,
+                }),
+              );
+              continue;
+            }
             const { handle, size } = await openChecked(f.path);
             try {
               if (size === 0) throw new Refused(`${f.name}: empty`);
@@ -247,12 +371,37 @@ export function sendFileTool(options: SendFileOptions): HubTool {
           }
         } else {
           const names = new Set<string>();
-          const staged: { path: string; name: string; mtime: Date }[] = [];
+          type StagedEntry =
+            | { kind: "local"; path: string; name: string; mtime: Date }
+            | {
+                kind: "remote";
+                relPath: string;
+                name: string;
+                size: number;
+                mtime: Date;
+              };
+          const staged: StagedEntry[] = [];
           let total = 0;
           for (const f of files) {
             let name = f.name;
             for (let n = 2; names.has(name); n++) name = `${n}-${f.name}`;
             names.add(name);
+            if (f.kind === "remote") {
+              total += f.size;
+              if (total > options.maxBytes) {
+                throw new Refused(
+                  `the files add up to over the ${humanSize(options.maxBytes)} limit`,
+                );
+              }
+              staged.push({
+                kind: "remote",
+                relPath: f.relPath,
+                name,
+                size: f.size,
+                mtime: new Date(f.mtimeMs),
+              });
+              continue;
+            }
             const info = await lstat(f.path).catch(() => {
               throw new Refused(`${f.path}: not a file you can send`);
             });
@@ -263,7 +412,12 @@ export function sendFileTool(options: SendFileOptions): HubTool {
                 `the files add up to over the ${humanSize(options.maxBytes)} limit`,
               );
             }
-            staged.push({ path: f.path, name, mtime: info.mtime });
+            staged.push({
+              kind: "local",
+              path: f.path,
+              name,
+              mtime: info.mtime,
+            });
           }
 
           const dir = await mkdtemp(
@@ -274,6 +428,31 @@ export function sendFileTool(options: SendFileOptions): HubTool {
             const sink = Bun.file(file).writer();
             let openedTotal = 0;
             const entries: ZipEntry[] = staged.map((s) => {
+              if (s.kind === "remote") {
+                return {
+                  name: s.name,
+                  mtime: s.mtime,
+                  async open() {
+                    openedTotal += s.size;
+                    if (openedTotal > options.maxBytes) {
+                      throw new Refused(
+                        `the files add up to over the ${humanSize(options.maxBytes)} limit`,
+                      );
+                    }
+                    const bridge = options.sandboxFiles;
+                    if (!bridge) {
+                      throw new Refused(`${s.name}: sandbox unavailable`);
+                    }
+                    return bridge.readStream(
+                      ctx.userId,
+                      ctx.bot,
+                      s.relPath,
+                      s.size,
+                    );
+                  },
+                  async close() {},
+                };
+              }
               let handle: FileHandle | undefined;
               return {
                 name: s.name,

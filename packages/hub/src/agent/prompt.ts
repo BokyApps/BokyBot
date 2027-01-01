@@ -322,7 +322,9 @@ function settingsSection(
 }
 
 function devicesSection(devices: string): string {
-  const list = devices.trim().replace(DEVICES_HEAD_RE, "").trim();
+  const trimmed = devices.trim();
+  if (/^## Sandbox\b/.test(trimmed)) return trimmed;
+  const list = trimmed.replace(DEVICES_HEAD_RE, "").trim();
   return list
     ? `${DEVICES_RULES}\n\n${list}`
     : `${DEVICES_RULES}\n\nNo device is online right now, so tools that run on a device can't be used.`;
@@ -502,6 +504,7 @@ export function buildRuntimeInstructions(ctx: {
 function toolGuideSection(
   tools: KnowledgeTools,
   taskContext?: TaskExecutionContext,
+  sandboxAvailable?: boolean,
 ): string {
   const { has, name } = tools;
   const bullets: string[] = [];
@@ -527,7 +530,19 @@ function toolGuideSection(
       `- Run a CLI command on a device that needs a Vault key in an env var: ${name("vault_run")}.`,
     );
   }
-  if (has("shell") || has("files_read")) {
+  if (sandboxAvailable) {
+    const sandboxTools = [
+      has("sandbox") ? name("sandbox") : has("shell") ? name("shell") : "",
+      has("browser") ? name("browser") : "",
+      has("desktop") ? name("desktop") : "",
+      has("files_read") ? "files_*" : "",
+    ].filter(Boolean);
+    if (sandboxTools.length > 0) {
+      bullets.push(
+        `- Your own isolated sandbox (${sandboxTools.join(" / ")}): omit \`device\` to run commands, browse real JS pages, use a full containerized Linux desktop, or work with \`/work\` scratch files directly — zero paired device access needed. Use ${has("send_file") ? name("send_file") : "send_file"} to share files from \`/work\`.`,
+      );
+    }
+  } else if (has("shell") || has("files_read")) {
     bullets.push(
       `- Commands or files on a machine: ${[has("shell") ? name("shell") : "", has("files_read") ? "files_*" : ""].filter(Boolean).join(" / ")}, only on a device listed under Devices.`,
     );
@@ -559,6 +574,7 @@ export function buildSystemPrompt(ctx: {
   taskContext?: TaskExecutionContext;
   taskBrains?: string;
   hasGoogleWorkspace?: boolean;
+  sandboxAvailable?: boolean;
   now?: () => number;
 }): string {
   const apiTools = apiKnowledgeTools(ctx.tools ?? []);
@@ -567,7 +583,7 @@ export function buildSystemPrompt(ctx: {
   return [
     STYLE,
     SAFETY,
-    toolGuideSection(apiTools, ctx.taskContext),
+    toolGuideSection(apiTools, ctx.taskContext, ctx.sandboxAvailable),
     tasksSection(apiTools, ctx.taskContext),
     knowledgeSection(apiTools),
     permissionsSection(apiTools),

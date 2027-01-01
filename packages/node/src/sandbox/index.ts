@@ -7,3 +7,8 @@ export {
   type SandboxToolOptions,
   sandboxTool,
 } from "./sandbox.ts";
+export {
+  createSandboxFileHandlers,
+  type SandboxFileHandlers,
+  type SandboxFileHandlersOptions,
+} from "./scratch-files.ts";

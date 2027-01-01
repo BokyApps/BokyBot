@@ -38,6 +38,7 @@ import {
   confinementFor,
   globPatternRefusal,
   inside,
+  normalizeSandboxWorkPath,
   type PathContext,
   protectedError,
   realAllowed,
@@ -335,17 +336,19 @@ export function registerFilesTools(
     let check: PathCheck = (real) =>
       protectedError(real, ctx, protectedReal, allowedReal);
     let confinement: Confinement | undefined;
+    let effectiveInput = input;
     if (call.sandbox) {
       const c = await confinementFor(call.sandbox, ctx, protectedReal);
       if ("code" in c) return { ok: false, error: c };
       const scoped = { ...ctx, home: c.roots[0].path };
       here = scoped;
       confinement = c;
+      effectiveInput = normalizeSandboxWorkPath(input);
       check = (real, w = false) =>
         protectedError(real, scoped, protectedReal, allowedReal) ??
         confinedError(real, c, scoped, w);
     }
-    const resolved = resolveToolPath(input, here);
+    const resolved = resolveToolPath(effectiveInput, here);
     if (!resolved.ok) return resolved;
     const real = await realTarget(resolved.path, here);
     const error = check(real, write);

@@ -94,7 +94,7 @@ export function useDesktopHandoffs(
       setError(undefined);
       try {
         const { url } = await openDesktop({
-          deviceId: help.deviceId,
+          ...(help.deviceId !== undefined ? { deviceId: help.deviceId } : {}),
           boxId: help.boxId,
         });
         // No "noopener" here, unlike Devices' Open desktop: the handle is the point

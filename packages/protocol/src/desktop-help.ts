@@ -78,7 +78,10 @@ export const DesktopHelp = z.object({
   runId: RunId,
   conversationId: ConversationId,
   botId: BotId,
-  deviceId: DeviceId,
+  /** Host device id; omitted for sandbox-linked hand-offs so host device ids never leak. */
+  deviceId: DeviceId.optional(),
+  /** True when this hand-off targets the bot's own isolated sandbox desktop box. */
+  sandbox: z.boolean().optional(),
   /** The box the card opens, as the node picked it. */
   boxId: DesktopBoxId,
   /** The bot's one line: why it needs a person. Untrusted model text, shown as text. */
@@ -102,6 +105,8 @@ export const DesktopHelpCall = z.object({
   conversationId: ConversationId,
   botId: BotId,
   deviceId: DeviceId,
+  /** True when this hand-off is for an isolated per-(userId, botId) sandbox desktop box. */
+  sandbox: z.boolean().optional(),
   /** A routine (H-30) has nobody watching, so it may not ask a person (as RD-01). */
   unattended: z.boolean().default(false),
 });

@@ -199,6 +199,8 @@ export const DeviceInfo = z.object({
         .optional(),
     })
     .optional(),
+  /** Detected container runtime on this node (`podman`, `docker`, or `null` if unavailable). */
+  containerRuntime: z.enum(["podman", "docker"]).nullable().optional(),
 });
 export type DeviceInfo = z.infer<typeof DeviceInfo>;
 

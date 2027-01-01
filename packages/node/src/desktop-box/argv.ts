@@ -39,6 +39,7 @@ export function desktopEnv(options: {
   hubOrigin: string;
   puid: number;
   pgid: number;
+  workDir?: string | undefined;
 }): Array<[string, string]> {
   return [
     ["PUID", String(validIdNumber(options.puid, "puid"))],
@@ -52,6 +53,9 @@ export function desktopEnv(options: {
     ["SELKIES_ENABLE_GAMEPADS", "false"],
     ["SELKIES_ENABLE_MIC", "false"],
     ["SELKIES_ENABLE_CAMERA", "false"],
+    ...(options.workDir !== undefined
+      ? ([["XDG_DOWNLOAD_DIR", "/work"]] as Array<[string, string]>)
+      : []),
   ];
 }
 
@@ -136,12 +140,35 @@ export interface DesktopRunArgvOptions {
   pgid: number;
   /** Defaults to the pinned `DESKTOP_IMAGE`; a test may pass a fake for the shape only. */
   image?: string;
+  /**
+   * Verified host scratch folder mounted read-write at `/work` inside an isolated
+   * per-(userId, botId) sandbox desktop box. Never set for host device boxes.
+   */
+  workDir?: string | undefined;
+  /** True when this container is an isolated sandbox desktop box (`bokybot.sandbox=1`). */
+  sandbox?: boolean | undefined;
+  /** True on rootless Podman so uid/gid inside the box map cleanly to `/work` ownership. */
+  rootlessPodman?: boolean | undefined;
+}
+
+function validWorkDir(dir: string): string {
+  // Refuse control chars, commas (CSV `--mount` smuggling), and non-absolute paths.
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: refusing controls is the point
+  if (/[\u0000-\u001f\u007f,]/.test(dir)) {
+    throw new TypeError("workDir carries an unsafe character");
+  }
+  const abs = dir.startsWith("/") || /^[A-Za-z]:[\\/]/.test(dir);
+  if (!abs || dir.length > 1024) {
+    throw new TypeError("workDir must be an absolute path");
+  }
+  return dir;
 }
 
 /**
  * The full `run` argv for one box. Ordered so a reader can check it against the card:
- * name, shm, loopback publish, the one named volume, capabilities, no-new-privileges,
- * env, its own network, labels, image.
+ * name, shm, loopback publish, the one named volume (plus optional verified `/work`
+ * scratch mount for sandbox boxes), capabilities, no-new-privileges, env, its own
+ * network, labels, image.
  */
 export function desktopRunArgv(options: DesktopRunArgvOptions): string[] {
   const name = boxName(options.id);
@@ -155,12 +182,21 @@ export function desktopRunArgv(options: DesktopRunArgvOptions): string[] {
     "-d",
     "--name",
     name,
+    ...(options.rootlessPodman === true && options.workDir !== undefined
+      ? ["--userns=keep-id", "--user", "0:0"]
+      : []),
     "--shm-size",
     "1g",
     "-p",
     `127.0.0.1:${port}:${DESKTOP_INNER_PORT}`,
     "-v",
     `${name}:/config`,
+    ...(options.workDir !== undefined
+      ? [
+          "--mount",
+          `type=bind,source=${validWorkDir(options.workDir)},target=/work`,
+        ]
+      : []),
     "--cap-drop",
     "ALL",
   ];
@@ -178,6 +214,7 @@ export function desktopRunArgv(options: DesktopRunArgvOptions): string[] {
     "bokybot.managed=1",
     "--label",
     `bokybot.desktop=${boxBody(options.id)}`,
+    ...(options.sandbox === true ? ["--label", "bokybot.sandbox=1"] : []),
     image,
   );
   return argv;

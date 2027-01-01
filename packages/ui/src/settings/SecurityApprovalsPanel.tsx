@@ -55,6 +55,7 @@ import {
   type BotSecurityPatch,
   devicesFor,
 } from "./BotSecurityCard.tsx";
+import { SandboxHostSection } from "./SandboxHostSection.tsx";
 import {
   SECURITY_BOT_REQUESTED,
   takeSecurityBotRequest,
@@ -550,6 +551,7 @@ export function SecurityApprovalsPanel({
       </section>
 
       <ApprovalBrainSetting client={client} />
+      {owner ? <SandboxHostSection client={client} /> : null}
       <p className="rounded-card border border-border bg-surface-2 px-3 py-2 text-sm">
         {SANDBOXED_ALWAYS_YOLO}
       </p>

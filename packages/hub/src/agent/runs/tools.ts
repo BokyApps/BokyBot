@@ -138,6 +138,7 @@ export interface PreparedRunTools {
   handles: string[];
   ownOnline: DeviceHandle[];
   defaultDeviceId?: DeviceHandle["device"]["id"] | undefined;
+  sandboxAvailable: boolean;
   reach: string;
   devicePrompt: string;
   enabled: ToolSpec[];
@@ -389,10 +390,17 @@ export function prepareRunTools(params: {
     ...(jitEligible ? { canRequest: true } : {}),
     ...(ownedIds ? { ownedIds } : {}),
   });
+  const botIsSandboxed =
+    bot.sandbox.mode === "sandboxed" ||
+    bot.visibility === "shared" ||
+    bot.userId !== userId;
+  const sandboxHostReady =
+    botIsSandboxed && options.resolveSandboxHost?.().ok === true;
   const devicePrompt = renderDevicePrompt(ownOnline, {
     ...(defaultDeviceId ? { defaultDeviceId } : {}),
     tools: enabledNames,
     reach: reach.trim() !== "",
+    ...(sandboxHostReady ? { sandboxAvailable: true } : {}),
   });
 
   const peers =
@@ -466,7 +474,9 @@ export function prepareRunTools(params: {
   const llmTools: LlmToolDef[] = enabled.map((spec) => ({
     name: spec.name,
     description: spec.description,
-    parameters: llmParamsSchema(spec, handles),
+    parameters: llmParamsSchema(spec, handles, {
+      ...(sandboxHostReady ? { sandboxDefault: true } : {}),
+    }),
   }));
 
   const allSkills = options.skills?.() ?? [];
@@ -479,6 +489,7 @@ export function prepareRunTools(params: {
     handles,
     ownOnline,
     ...(defaultDeviceId ? { defaultDeviceId } : {}),
+    sandboxAvailable: sandboxHostReady,
     reach,
     devicePrompt,
     enabled,

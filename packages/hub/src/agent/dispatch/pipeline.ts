@@ -10,16 +10,20 @@ import {
   type ComputerUseUsage,
   DESKTOP_HELP_CALL_TIMEOUT_MS,
   DEVICE_ARG,
+  type DesktopBoxId,
   type DeviceId,
   type ErrorInfo,
   hashArgs,
+  isSandboxDesktopBoxId,
   LIMITS,
   MAX_ATTACHMENTS,
   mentionsSudo,
   newId,
   type Risk,
   type Run,
+  SANDBOX_LINKED_TOOLS,
   type SafetyPreset,
+  sandboxDesktopBoxId,
   splitDeviceArg,
   type TaskId,
   type ToolCallId,
@@ -157,6 +161,11 @@ export interface ToolPipelineContext {
   router: AgentLoopOptions["router"];
   browserHelp: AgentLoopOptions["browserHelp"] | undefined;
   desktopHelp: AgentLoopOptions["desktopHelp"] | undefined;
+  resolveSandboxHost?: AgentLoopOptions["resolveSandboxHost"] | undefined;
+  publicOrigin?: AgentLoopOptions["publicOrigin"] | undefined;
+  registerSandboxDesktop?:
+    | AgentLoopOptions["registerSandboxDesktop"]
+    | undefined;
   computerUse?: AgentLoopOptions["computerUse"] | undefined;
   screenPreview?: AgentLoopOptions["screenPreview"] | undefined;
   hasActiveScreenSession?:
@@ -775,10 +784,49 @@ export function createToolExecutionPipeline(
       ? ctx.access.prepared().defaultDeviceId
       : ctx.defaultDeviceId;
     const effectiveDefaultDeviceId = run.originDeviceId ?? liveDefaultDeviceId;
-    // Hub tools never pass a device id so device-scoped policies cannot loosen them (SEC-14).
-    const policyDeviceId = spec.targetable
-      ? (deviceId ?? effectiveDefaultDeviceId)
-      : undefined;
+
+    const currentBotForTarget = liveBot();
+    const botIsSandboxed =
+      bot.sandbox.mode === "sandboxed" ||
+      currentBotForTarget.sandbox.mode === "sandboxed" ||
+      bot.visibility === "shared" ||
+      bot.userId !== userId;
+    const hasReachableDefault =
+      effectiveDefaultDeviceId !== undefined &&
+      reaches(liveAllowedDevices(), effectiveDefaultDeviceId);
+    const wantsSandboxHost =
+      spec.targetable &&
+      SANDBOX_LINKED_TOOLS.has(spec.name) &&
+      deviceId === undefined &&
+      botIsSandboxed &&
+      ctx.resolveSandboxHost !== undefined;
+
+    let useSandboxHost = false;
+    let resolvedSandboxHost:
+      | Extract<
+          ReturnType<NonNullable<AgentLoopOptions["resolveSandboxHost"]>>,
+          { ok: true }
+        >
+      | undefined;
+    if (wantsSandboxHost && ctx.resolveSandboxHost) {
+      const host = ctx.resolveSandboxHost();
+      if (host.ok) {
+        useSandboxHost = true;
+        resolvedSandboxHost = host;
+      } else if (!hasReachableDefault) {
+        return deny(host.code, host.message, {
+          kind: "tool.refused",
+          argsHash,
+        });
+      }
+    }
+
+    // Hub tools and Sandbox Host calls never pass a host device id to approvals so
+    // device-scoped policies cannot loosen them and host device ids never leak (SEC-14).
+    const policyDeviceId =
+      spec.targetable && !useSandboxHost
+        ? (deviceId ?? effectiveDefaultDeviceId)
+        : undefined;
 
     // H3: Once a shared bot has read the caller's private wiki in this turn, block
     // writing or running commands on another user's device and block external egress
@@ -787,7 +835,10 @@ export function createToolExecutionPipeline(
       const externalEgress =
         spec.name === "web_fetch" ||
         spec.name === "secret_http_request" ||
-        spec.name === "external_app_send";
+        spec.name === "external_app_send" ||
+        spec.name === "browser" ||
+        spec.name === "desktop" ||
+        (spec.name === "sandbox" && valid.args.network === true);
       const foreignDeviceExfil =
         spec.targetable &&
         policyDeviceId !== undefined &&
@@ -887,7 +938,10 @@ export function createToolExecutionPipeline(
       (spec.name === "browser" || spec.name === "desktop") &&
       valid.args.action === "ask_person";
     const isDesktopHandover =
-      askPerson && (spec.name === "desktop" || valid.args.desktop === true);
+      askPerson &&
+      (spec.name === "desktop" ||
+        valid.args.desktop === true ||
+        botIsSandboxed);
     const askTimeoutMs = askPerson
       ? isDesktopHandover
         ? DESKTOP_HELP_CALL_TIMEOUT_MS
@@ -1281,19 +1335,36 @@ export function createToolExecutionPipeline(
     };
     if (policyDeviceId) ensureScreenCall(policyDeviceId);
 
-    const registerHelp = (info: { callId: ToolCallId; deviceId: DeviceId }) => {
+    const registerHelp = (
+      info: { callId: ToolCallId; deviceId: DeviceId },
+      opts?: { sandbox?: boolean; expectedBoxId?: DesktopBoxId },
+    ) => {
       if (!askPerson) return;
       const broker = isDesktopHandover ? ctx.desktopHelp : ctx.browserHelp;
       if (!broker) return;
-      broker.registerCall({
-        callId: info.callId,
-        userId,
-        runId,
-        conversationId: run.conversationId,
-        botId: bot.id,
-        deviceId: info.deviceId,
-        unattended: provenance.unattended,
-      });
+      if (isDesktopHandover && ctx.desktopHelp) {
+        ctx.desktopHelp.registerCall({
+          callId: info.callId,
+          userId,
+          runId,
+          conversationId: run.conversationId,
+          botId: bot.id,
+          deviceId: info.deviceId,
+          unattended: provenance.unattended,
+          ...(opts?.sandbox ? { sandbox: true } : {}),
+          ...(opts?.expectedBoxId ? { expectedBoxId: opts.expectedBoxId } : {}),
+        });
+      } else {
+        broker.registerCall({
+          callId: info.callId,
+          userId,
+          runId,
+          conversationId: run.conversationId,
+          botId: bot.id,
+          deviceId: info.deviceId,
+          unattended: provenance.unattended,
+        });
+      }
       activeHelpBroker = broker;
       activeHelpCallId = info.callId;
     };
@@ -1382,15 +1453,27 @@ export function createToolExecutionPipeline(
           outboundArgs,
           askTimeoutMs,
         );
-        const inherited = inheritedScope();
+        const inherited = useSandboxHost ? undefined : inheritedScope();
+        const expectedSandboxBoxId =
+          spec.name === "desktop" || spec.name === "browser"
+            ? await sandboxDesktopBoxId(bot.id, userId)
+            : undefined;
         dispatched = taint(
           await ctx.router.call({
             userId,
             ...(inherited ? { inherited } : {}),
-            ...(deviceId ? { deviceId } : {}),
-            ...(effectiveDefaultDeviceId
-              ? { defaultDeviceId: effectiveDefaultDeviceId }
-              : {}),
+            ...(resolvedSandboxHost
+              ? {
+                  deviceId: resolvedSandboxHost.deviceId,
+                  sandboxHost: true,
+                  sandboxHostOwnerId: resolvedSandboxHost.device.userId,
+                }
+              : {
+                  ...(deviceId ? { deviceId } : {}),
+                  ...(effectiveDefaultDeviceId
+                    ? { defaultDeviceId: effectiveDefaultDeviceId }
+                    : {}),
+                }),
             allowedDevices: liveAllowedDevices(),
             tool: spec.name,
             args: outboundArgs,
@@ -1409,7 +1492,7 @@ export function createToolExecutionPipeline(
             signal,
             callId,
             beforeDispatch: (info) => {
-              ensureScreenCall(info.deviceId);
+              if (!useSandboxHost) ensureScreenCall(info.deviceId);
               const liveBot = storage.bots.getVisible(userId, bot.id);
               if (!liveBot) throw ctx.notFound();
               deviceOwner = info.ownerId;
@@ -1423,19 +1506,28 @@ export function createToolExecutionPipeline(
                 });
               const fromSnapshot = resolveFor(bot);
               const fromLive = resolveFor(liveBot);
-              const sandbox = narrowerResolution(fromSnapshot, fromLive);
+              const sandbox = useSandboxHost
+                ? narrowerResolution(
+                    { mode: "sandboxed", demoted: false },
+                    narrowerResolution(fromSnapshot, fromLive),
+                  )
+                : narrowerResolution(fromSnapshot, fromLive);
               const dispatchBot = sandbox === fromSnapshot ? bot : liveBot;
               confined = sandbox.mode !== "host";
-              const deviceName =
-                ctx.directory.handles.find((h) => h.device.id === info.deviceId)
-                  ?.device.name ?? info.deviceId;
+              const deviceName = useSandboxHost
+                ? "Sandbox"
+                : (ctx.directory.handles.find(
+                    (h) => h.device.id === info.deviceId,
+                  )?.device.name ?? info.deviceId);
               const onHost = sandbox.mode === "host";
               const viaSharedBot =
+                !useSandboxHost &&
                 inherited?.deviceIds.includes(info.deviceId) === true &&
                 info.ownerId === inherited.botOwnerId;
               // S3 dual identity: who asked, whose bot, whose device.
               const identities =
-                bot.userId !== userId || info.ownerId !== userId
+                !useSandboxHost &&
+                (bot.userId !== userId || info.ownerId !== userId)
                   ? {
                       actorUserId: userId,
                       botOwnerUserId: bot.userId,
@@ -1449,12 +1541,15 @@ export function createToolExecutionPipeline(
                 ts: dispatchedAt,
                 kind: onHost ? "tool.dispatched" : "tool.call",
                 callId: info.callId,
-                deviceId: info.deviceId,
-                summary: `Ran ${spec.name} on ${deviceName} ${
-                  onHost ? "as the host user" : "in a sandbox"
-                }`,
+                ...(useSandboxHost ? {} : { deviceId: info.deviceId }),
+                summary: useSandboxHost
+                  ? `Ran ${spec.name} in isolated sandbox`
+                  : `Ran ${spec.name} on ${deviceName} ${
+                      onHost ? "as the host user" : "in a sandbox"
+                    }`,
                 detail: {
                   sandboxMode: sandbox.mode,
+                  ...(useSandboxHost ? { sandboxHost: true } : {}),
                   ...(sandbox.demoted ? { sandboxReason: sandbox.reason } : {}),
                   ...identities,
                 },
@@ -1486,11 +1581,13 @@ export function createToolExecutionPipeline(
                 callId: info.callId,
                 tool: spec.name,
                 args: previewArgs,
-                deviceId: info.deviceId,
+                ...(useSandboxHost ? {} : { deviceId: info.deviceId }),
                 risk: askPerson ? "read" : risk,
                 startedAt: now(),
               });
-              const sudoUse = runSudoFor(info.deviceId, info.ownerId);
+              const sudoUse = useSandboxHost
+                ? null
+                : runSudoFor(info.deviceId, info.ownerId);
               if (sudoUse !== null && "dropped" in sudoUse) {
                 if (spec.name === "shell") {
                   throw new ToolRouteError(
@@ -1527,6 +1624,9 @@ export function createToolExecutionPipeline(
                 liveBot: dispatchBot === bot ? liveBot : bot,
                 mode: sandbox.mode,
                 deviceId: info.deviceId,
+                userId,
+                isolated: useSandboxHost || sandbox.mode === "sandboxed",
+                publicOrigin: ctx.publicOrigin?.(),
               });
               const fileRefusal = checkConfinedFileCall({
                 tool: spec.name,
@@ -1541,7 +1641,23 @@ export function createToolExecutionPipeline(
                   fileRefusal.message,
                 );
               }
-              registerHelp(info);
+              if (
+                expectedSandboxBoxId !== undefined &&
+                (spec.name === "desktop" || spec.name === "browser")
+              ) {
+                ctx.registerSandboxDesktop?.({
+                  boxId: expectedSandboxBoxId,
+                  userId,
+                  botId: bot.id,
+                  deviceId: info.deviceId,
+                });
+              }
+              registerHelp(info, {
+                sandbox: true,
+                ...(expectedSandboxBoxId
+                  ? { expectedBoxId: expectedSandboxBoxId }
+                  : {}),
+              });
               auditForDeviceOwner();
               return rewrite;
             },
@@ -1756,7 +1872,11 @@ export function createToolExecutionPipeline(
     const sourceDetail =
       spec.name === "shell" ? safeCommandHint(valid.args.command) : undefined;
     const found = ctx.foundIn(
-      place ?? { kind: "tool", tool: spec.name, deviceId: result.deviceId },
+      place ?? {
+        kind: "tool",
+        tool: spec.name,
+        ...(useSandboxHost ? {} : { deviceId: result.deviceId }),
+      },
       {
         ...(deviceOwner ? { ownerId: deviceOwner } : {}),
         ...(sourceDetail ? { sourceDetail } : {}),
@@ -1867,22 +1987,47 @@ export function createToolExecutionPipeline(
       state.attachments.push(...result.attachments);
       state.recordCallAttachments(call.callId ?? callId, result.attachments);
     }
-    if (spec.name === "desktop" && result.status === "ok" && !confined) {
-      const ownedDevice = storage.devices?.get(userId, result.deviceId);
-      if (ownedDevice && ownedDevice.revokedAt === undefined) {
+    if (spec.name === "desktop" && result.status === "ok") {
+      if (confined) {
+        const expectedBoxId = await sandboxDesktopBoxId(bot.id, userId);
         const boxIds = extractRunningDesktopBoxIds(
           valid.args.action,
           cleaned,
           valid.args.boxId,
         );
-        const parsedName = UntrustedLabel.min(1).safeParse(ownedDevice.name);
-        const deviceName = parsedName.success ? parsedName.data : undefined;
         for (const boxId of boxIds) {
-          state.addDesktop({
-            deviceId: result.deviceId,
+          if (!isSandboxDesktopBoxId(boxId) || boxId !== expectedBoxId) {
+            continue;
+          }
+          ctx.registerSandboxDesktop?.({
             boxId,
-            ...(deviceName !== undefined ? { deviceName } : {}),
+            userId,
+            botId: bot.id,
+            deviceId: result.deviceId,
           });
+          state.addDesktop({
+            boxId,
+            sandbox: true,
+            deviceName: "Sandbox",
+          });
+        }
+      } else {
+        const ownedDevice = storage.devices?.get(userId, result.deviceId);
+        if (ownedDevice && ownedDevice.revokedAt === undefined) {
+          const boxIds = extractRunningDesktopBoxIds(
+            valid.args.action,
+            cleaned,
+            valid.args.boxId,
+          );
+          const parsedName = UntrustedLabel.min(1).safeParse(ownedDevice.name);
+          const deviceName = parsedName.success ? parsedName.data : undefined;
+          for (const boxId of boxIds) {
+            state.addDesktop({
+              deviceId: result.deviceId,
+              boxId,
+              ...(deviceName !== undefined ? { deviceName } : {}),
+            });
+          }
         }
       }
     }
@@ -1898,7 +2043,7 @@ export function createToolExecutionPipeline(
       index: state.nextStepIndex(),
       kind: "tool_result",
       callId: result.callId,
-      deviceId: result.deviceId,
+      ...(useSandboxHost ? {} : { deviceId: result.deviceId }),
       status: result.status,
       output,
       truncated: result.truncated || bodyClipped,

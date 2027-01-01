@@ -36,12 +36,13 @@ export interface BaseHelpCall {
   conversationId: string;
   botId: string;
   deviceId: DeviceId;
-  unattended?: boolean;
+  unattended?: boolean | undefined;
+  sandbox?: boolean | undefined;
 }
 export interface BaseHelp {
   id: string;
   userId: UserId;
-  deviceId: DeviceId;
+  deviceId?: DeviceId | undefined;
   status: HelpStatus;
   expiresAt: number;
 }
@@ -92,7 +93,7 @@ export function createHelpBroker<
   logger: Logger;
   now?: (() => number) | undefined;
   ttlMs?: number | undefined;
-  validateOpen?: (call: TCall) => void;
+  validateOpen?: (call: TCall, params: TOpenParams) => void;
   buildHelp: (
     id: THelp["id"],
     call: TCall,
@@ -149,7 +150,7 @@ export function createHelpBroker<
     publish(s.help);
     config.onEnd?.(s, reason);
     if (tellNode) {
-      live(s.help.deviceId)
+      live(s.call.deviceId)
         ?.conn.request(
           `${config.prefix}.finish` as "takeover.finish",
           {
@@ -209,13 +210,13 @@ export function createHelpBroker<
         call.userId,
         call.botId as never,
       );
-      if (!bot || bot.userId !== call.userId) {
+      if (!bot || (call.sandbox !== true && bot.userId !== call.userId)) {
         throw new RpcError(
           ErrorCode.Forbidden,
           "only the bot's owner can be asked",
         );
       }
-      config.validateOpen?.(call);
+      config.validateOpen?.(call, params);
       const existing = byCall.get(call.callId);
       if (existing !== undefined) {
         const s = sessions.get(existing);
@@ -280,7 +281,7 @@ export function createHelpBroker<
         );
       }
       const outcome = params.outcome === "done" ? "done" : "cancel";
-      const node = live(s.help.deviceId);
+      const node = live(s.call.deviceId);
       if (node) {
         await node.conn
           .request(

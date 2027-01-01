@@ -312,4 +312,34 @@ describe("RD-04: the box's own browser, as argv", () => {
     expect(flagAll(args, "--cap-add")).toEqual([...DESKTOP_CAPABILITIES]);
     expect(args.join(" ")).not.toContain("9222");
   });
+
+  test("sandbox desktop box mounts /work, labels bokybot.sandbox=1, sets --userns=keep-id --user 0:0 on rootless Podman, and rejects unsafe workDir", () => {
+    const args = argv({
+      id: "dsb_sb1234567890abcdef12",
+      workDir: "/home/sarel/.bokybot/sandboxes/usr_1/bot_1",
+      sandbox: true,
+      rootlessPodman: true,
+    });
+    expect(flagAll(args, "--mount")).toEqual([
+      "type=bind,source=/home/sarel/.bokybot/sandboxes/usr_1/bot_1,target=/work",
+    ]);
+    expect(flagAll(args, "--label")).toContain("bokybot.sandbox=1");
+    expect(flagAll(args, "-e")).toContain("XDG_DOWNLOAD_DIR=/work");
+    expect(args).toContain("--userns=keep-id");
+    expect(flag(args, "--user")).toBe("0:0");
+
+    // Commas (CSV mount smuggling) and relative paths are rejected before podman run.
+    expect(() =>
+      argv({
+        workDir: "/home/sarel/scratch,readonly=false",
+        sandbox: true,
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      argv({
+        workDir: "relative/path",
+        sandbox: true,
+      }),
+    ).toThrow(TypeError);
+  });
 });

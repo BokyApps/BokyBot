@@ -104,7 +104,19 @@ export function registerBuiltinTools(
     options.redact ??
     (redactor !== undefined ? (s: string) => redactor.redact(s) : undefined);
   const browserRedact = options.browser?.redact ?? sharedRedact;
+  const sharedHome = options.files?.home ?? options.sandbox?.home;
+  const sharedPlatform = options.files?.platform ?? options.sandbox?.platform;
+  const sharedProtected =
+    options.files?.protectedPaths ?? options.sandbox?.protectedPaths;
+  const sharedAllowed =
+    options.files?.allowedSubpaths ?? options.sandbox?.allowedSubpaths;
   registerBrowserTool(node, {
+    ...(sharedHome !== undefined ? { home: sharedHome } : {}),
+    ...(sharedPlatform !== undefined ? { platform: sharedPlatform } : {}),
+    ...(sharedProtected !== undefined
+      ? { protectedPaths: sharedProtected }
+      : {}),
+    ...(sharedAllowed !== undefined ? { allowedSubpaths: sharedAllowed } : {}),
     ...options.browser,
     ...(browserRedact !== undefined ? { redact: browserRedact } : {}),
     desktop: options.browser?.desktop ?? boxBrowser,
@@ -117,6 +129,12 @@ export function registerBuiltinTools(
   const terminal: TerminalTools = registerTerminalTools(node, options.terminal);
   const desktopBoxRedact = options.desktopBox?.redact ?? sharedRedact;
   desktopBox = registerDesktopBox(node, {
+    ...(sharedHome !== undefined ? { home: sharedHome } : {}),
+    ...(sharedPlatform !== undefined ? { platform: sharedPlatform } : {}),
+    ...(sharedProtected !== undefined
+      ? { protectedPaths: sharedProtected }
+      : {}),
+    ...(sharedAllowed !== undefined ? { allowedSubpaths: sharedAllowed } : {}),
     ...options.desktopBox,
     ...(desktopBoxRedact !== undefined ? { redact: desktopBoxRedact } : {}),
   });

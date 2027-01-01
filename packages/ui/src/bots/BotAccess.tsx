@@ -58,7 +58,7 @@ export const ACCESS_LABEL: Record<AccessMode, string> = {
 /** What each mode means, in one line, in the owner's words. */
 export const ACCESS_HELP: Record<AccessMode, string> = {
   sandboxed:
-    "Runs in a container with a scratch folder of its own. Nothing on your device is reachable.",
+    "Runs in its own isolated sandbox (container shell, browser, and desktop box) with a private /work scratch folder. No paired device access needed.",
   scoped: "The container, plus the folders you list below.",
   host: "Runs as the device's own user: everything it can read, and its commands.",
 };

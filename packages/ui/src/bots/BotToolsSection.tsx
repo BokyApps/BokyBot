@@ -106,7 +106,18 @@ export function BotToolsSection({
         )}
       </fieldset>
       <fieldset aria-label="Device tools" className="flex flex-col gap-2">
-        <legend className="text-sm font-medium">Device tools</legend>
+        <legend className="text-sm font-medium">
+          {sandboxMode === "sandboxed"
+            ? "Sandbox & device tools"
+            : "Device tools"}
+        </legend>
+        {sandboxMode === "sandboxed" ? (
+          <p className="text-xs text-muted">
+            Sandboxed bots run <code>sandbox</code>, <code>browser</code>,{" "}
+            <code>desktop</code>, and <code>files_*</code> inside their own
+            isolated sandbox with zero paired device access needed.
+          </p>
+        ) : null}
         {fullAccess ? (
           <p className="text-sm text-muted">
             Full access: this bot gets every device tool, including new ones.

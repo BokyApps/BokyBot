@@ -1044,6 +1044,13 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         router: options.router,
         browserHelp: options.browserHelp,
         desktopHelp: options.desktopHelp,
+        ...(options.resolveSandboxHost
+          ? { resolveSandboxHost: options.resolveSandboxHost }
+          : {}),
+        ...(options.publicOrigin ? { publicOrigin: options.publicOrigin } : {}),
+        ...(options.registerSandboxDesktop
+          ? { registerSandboxDesktop: options.registerSandboxDesktop }
+          : {}),
         ...(options.computerUse ? { computerUse: options.computerUse } : {}),
         ...(options.screenPreview
           ? { screenPreview: options.screenPreview }
@@ -1192,6 +1199,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
                 list: prepared.devicePrompt,
                 reach: prepared.reach,
               },
+              sandboxAvailable: prepared.sandboxAvailable,
               skillsSection: prepared.skillsSection,
               ...(pinnedWikiPrompt ? { pinnedWiki: pinnedWikiPrompt } : {}),
               call: buildHarnessCallBridge({
@@ -1317,6 +1325,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
               access,
               ownOnline: prepared.ownOnline,
               devicePrompt: prepared.devicePrompt,
+              sandboxAvailable: prepared.sandboxAvailable,
               reach: prepared.reach,
               skillsSection: prepared.skillsSection,
               ...(pinnedWikiPrompt ? { pinnedWiki: pinnedWikiPrompt } : {}),

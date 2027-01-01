@@ -13,7 +13,7 @@ import { useState } from "react";
 import { visible } from "../shared/text.ts";
 
 export type OpenDesktopBoxFn = (ref: {
-  deviceId: MessageDesktop["deviceId"];
+  deviceId?: MessageDesktop["deviceId"];
   boxId: MessageDesktop["boxId"];
 }) => Promise<{ url: string }>;
 
@@ -37,10 +37,21 @@ function DesktopLinkCard({
   const [error, setError] = useState<string | undefined>();
   const [fallbackUrl, setFallbackUrl] = useState<string | undefined>();
 
-  const rawName = device?.name ?? desktop.deviceName;
+  const isSandbox = desktop.sandbox === true;
+  const rawName = isSandbox ? undefined : (device?.name ?? desktop.deviceName);
   const label = rawName ? visible(rawName).trim() : "";
-  const buttonText = label ? `Open desktop (${label})` : "Open desktop";
-  const offline = device !== undefined && device.status !== "online";
+  const heading = isSandbox
+    ? "Sandbox desktop"
+    : label
+      ? `Desktop on ${label}`
+      : "Desktop";
+  const buttonText = isSandbox
+    ? "Open sandbox desktop"
+    : label
+      ? `Open desktop (${label})`
+      : "Open desktop";
+  const offline =
+    !isSandbox && device !== undefined && device.status !== "online";
 
   const handleOpen = async () => {
     if (busy) return;
@@ -49,7 +60,9 @@ function DesktopLinkCard({
     setFallbackUrl(undefined);
     try {
       const { url } = await openBox({
-        deviceId: desktop.deviceId,
+        ...(desktop.deviceId !== undefined
+          ? { deviceId: desktop.deviceId }
+          : {}),
         boxId: desktop.boxId,
       });
       const tab = openWindow(url);
@@ -79,7 +92,7 @@ function DesktopLinkCard({
           </span>
           <div className="min-w-0">
             <div className="truncate text-sm font-medium" dir="auto">
-              {label ? `Desktop on ${label}` : "Desktop"}
+              {heading}
             </div>
             <div className="text-xs text-muted">
               {offline ? "Device offline" : "Opens in a new tab"}
@@ -137,12 +150,16 @@ export function DesktopLinkList({
     <ul aria-label="Desktops" className="flex max-w-full flex-col gap-2">
       {desktops.map((desktop) => (
         <li
-          key={`${desktop.deviceId}:${desktop.boxId}`}
+          key={`${desktop.deviceId ?? "sandbox"}:${desktop.boxId}`}
           className="min-w-0 max-w-full"
         >
           <DesktopLinkCard
             desktop={desktop}
-            device={byId.get(desktop.deviceId)}
+            device={
+              desktop.deviceId !== undefined
+                ? byId.get(desktop.deviceId)
+                : undefined
+            }
             openBox={openBox}
             openWindow={openWindow}
           />

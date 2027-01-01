@@ -282,6 +282,7 @@ export interface ExecuteRuntimeContext {
   devices: string[];
   roster: RosterEntry[];
   devicePrompt: { list: string; reach: string };
+  sandboxAvailable?: boolean | undefined;
   skillsSection?: string;
   pinnedWiki?: string;
   allowedDevices: Bot["allowedDevices"];
@@ -531,6 +532,7 @@ export async function executeRuntime(
         }),
     specs: ctx.specs,
     devices: ctx.devices,
+    ...(ctx.sandboxAvailable ? { sandboxDefault: true } : {}),
     addSecret: (value) => logger.addSecret(value),
     call: async (name, args) => {
       inFlightHubMcpCalls++;

@@ -179,6 +179,7 @@ export interface HubConfig {
   fileMaxBytes: number;
   uploadMaxBytes: number;
   projectHostDevice?: DeviceId;
+  sandboxHostDevice?: DeviceId;
   hubNode: boolean;
 }
 
@@ -712,6 +713,7 @@ const CONFIG_FIELDS = {
     intEnv(/^\d{1,10}$/, "must be a whole number of bytes", z.number().int()),
   ),
   projectHostDevice: rt("BOKY_PROJECT_HOST_DEVICE", DeviceId),
+  sandboxHostDevice: rt("BOKY_SANDBOX_HOST_DEVICE", DeviceId),
 } as const satisfies Record<string, ConfigFieldDef>;
 
 type Fields = typeof CONFIG_FIELDS;
@@ -989,6 +991,7 @@ function buildConfigAndProvenance(
   const uploadMaxBytes =
     picked.uploadMaxBytes.value ?? DEFAULT_UPLOAD_MAX_BYTES;
   const projectHostDevice = picked.projectHostDevice.value;
+  const sandboxHostDevice = picked.sandboxHostDevice.value;
 
   const rawConfig: Record<string, unknown> = {
     host: bootstrap.host,
@@ -1030,6 +1033,7 @@ function buildConfigAndProvenance(
     externalSecrets: bootstrap.externalSecrets,
     sessionTokenBudget: sessionTokenBudget || undefined,
     projectHostDevice,
+    sandboxHostDevice,
     modelPrices,
     httpRequestAllow: bootstrap.httpRequestAllow?.length
       ? bootstrap.httpRequestAllow
@@ -1400,6 +1404,8 @@ function runtimeFromConfig(
     out.uploadMaxBytes = config.uploadMaxBytes;
   if (has("projectHostDevice") && config.projectHostDevice !== undefined)
     out.projectHostDevice = config.projectHostDevice;
+  if (has("sandboxHostDevice") && config.sandboxHostDevice !== undefined)
+    out.sandboxHostDevice = config.sandboxHostDevice;
   return out;
 }
 

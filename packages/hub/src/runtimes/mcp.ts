@@ -145,6 +145,8 @@ export function createHubMcp(options: {
   logger?: Pick<Logger, "warn">;
   /** Where the socket's private folder goes; the system temp folder when absent. */
   socketParent?: string;
+  /** True when the bot runs sandbox-linked tools in its own isolated sandbox by default. */
+  sandboxDefault?: boolean | undefined;
 }): HubMcpEndpoint & {
   catalog(): HubToolEntry[];
   addSpecs(incoming: readonly ToolSpec[]): HubToolEntry[];
@@ -249,14 +251,24 @@ export function createHubMcp(options: {
     );
     return words.length > 0 && hits.length > 0 ? hits : catalog;
   };
-  const asTool = (s: ToolSpec): McpTool => ({
-    name: s.name,
-    description: s.description,
-    inputSchema: llmParamsSchema(
-      { ...s, targetable: original.get(s.name)?.targetable ?? false },
-      options.devices,
-    ),
-  });
+  const asTool = (s: ToolSpec): McpTool => {
+    const orig = original.get(s.name);
+    return {
+      name: s.name,
+      description: s.description,
+      inputSchema: llmParamsSchema(
+        {
+          ...s,
+          name: orig?.target ?? s.name,
+          targetable: orig?.targetable ?? false,
+        },
+        options.devices,
+        {
+          ...(options.sandboxDefault ? { sandboxDefault: true } : {}),
+        },
+      ),
+    };
+  };
   let bridge: ReturnType<typeof Bun.serve> | undefined;
   let dir: string | undefined;
   const token = randomBytes(32).toString("hex");

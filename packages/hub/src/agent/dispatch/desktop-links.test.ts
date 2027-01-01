@@ -4,6 +4,7 @@ import {
   DesktopBoxId,
   type DeviceId,
   newId,
+  sandboxDesktopBoxId,
   type ToolCallId,
   type UserId,
 } from "@bokybot/protocol";
@@ -92,6 +93,7 @@ describe("inline Open Desktop links on chat messages", () => {
     const bot = storage.bots.update(tenant.user.id, tenant.bot.id, {
       tools: ["desktop"],
       allowedDevices: "all",
+      sandbox: { mode: "host" },
     });
     if (!bot) throw new Error("bot missing");
 
@@ -250,5 +252,107 @@ describe("inline Open Desktop links on chat messages", () => {
       h.storage.messages.get(h.tenant.user.id, finalMsg?.id ?? newId("message"))
         ?.desktops,
     ).toBeUndefined();
+  });
+
+  test("attaches sandbox MessageDesktop without leaking host deviceId for a Sandboxed bot", async () => {
+    const storage = memoryStorage();
+    const tenant = seedTenant(storage, "Owner", "owner");
+    const bot = storage.bots.update(tenant.user.id, tenant.bot.id, {
+      tools: ["desktop"],
+      allowedDevices: [],
+      sandbox: { mode: "sandboxed" },
+    });
+    if (!bot) throw new Error("bot missing");
+
+    const expectedBoxId = await sandboxDesktopBoxId(bot.id, tenant.user.id);
+    const registered: Array<{ boxId: DesktopBoxId; deviceId: DeviceId }> = [];
+    const router = {
+      call: async (req: ToolCallRequest): Promise<ToolResult> => {
+        const callId = newId("toolCall") as ToolCallId;
+        const deviceId = (req.deviceId ?? tenant.device.id) as DeviceId;
+        await req.beforeDispatch?.({
+          callId,
+          deviceId,
+          ownerId: tenant.user.id,
+          tool: req.tool,
+          risk: req.risk,
+          issuedAt: 0,
+          expiresAt: 0,
+          timeoutMs: 1000,
+        });
+        return {
+          callId,
+          deviceId,
+          status: "ok",
+          output: `The desktop box is running (${expectedBoxId}). An Open desktop button is shown to the user right in chat.`,
+          truncated: false,
+          durationMs: 3,
+        };
+      },
+    };
+    const llm = new MockLlm([
+      reply({
+        toolCalls: [
+          { callId: "call_sb_1", name: "desktop", args: { action: "start" } },
+        ],
+      }),
+      reply({ text: "Your sandbox desktop is ready." }),
+    ]);
+    const loop = createAgentLoop({
+      storage,
+      stream: createEventStream({ storage, logger: silentLogger }),
+      router,
+      devices: () => ({
+        handles: [],
+        online: [],
+        prompt: () => "",
+        resolve: () => null,
+      }),
+      resolveSandboxHost: () => ({
+        ok: true,
+        mode: "auto",
+        deviceId: tenant.device.id,
+        device: tenant.device,
+        node: {
+          userId: tenant.user.id,
+          deviceId: tenant.device.id,
+          tools: new Set(["desktop"]),
+          mcp: new Set(),
+          features: new Set(),
+          conn: {} as never,
+        },
+        runtime: "podman",
+        isHubLocal: false,
+      }),
+      registerSandboxDesktop: (entry) => {
+        registered.push({ boxId: entry.boxId, deviceId: entry.deviceId });
+      },
+      provider: () => ({ llm, model: "mock-1" }),
+      tools: [desktopTool],
+      authorize: () => ({ decision: "allow" }),
+      logger: silentLogger,
+    });
+
+    const sent = await loop.send(tenant.user.id, {
+      conversationId: tenant.conversation.id,
+      text: "Open your sandbox desktop",
+    });
+    const run = await sent.done;
+    const finalMsg = storage.messages.finalForRun(
+      tenant.user.id,
+      tenant.conversation.id,
+      run.id,
+    );
+    expect(finalMsg?.desktops).toEqual([
+      {
+        boxId: expectedBoxId,
+        sandbox: true,
+        deviceName: "Sandbox",
+      },
+    ]);
+    expect(registered).toContainEqual({
+      boxId: expectedBoxId,
+      deviceId: tenant.device.id,
+    });
   });
 });
