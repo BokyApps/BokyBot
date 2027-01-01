@@ -2778,6 +2778,14 @@ function McpServers({
             {visible(server.lastError ?? "the last check failed")}
           </p>
         ) : null}
+        {confirming === server.id && entry?.disconnectWarning !== undefined ? (
+          <p
+            role="note"
+            className="mt-2 rounded-card border border-border bg-bg/60 p-2.5 text-xs text-muted"
+          >
+            {visible(entry.disconnectWarning)}
+          </p>
+        ) : null}
         <div className="mt-2 flex flex-wrap gap-2">
           {signedOut ? (
             <button

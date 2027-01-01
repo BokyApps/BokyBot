@@ -286,21 +286,23 @@ const mapMcpError = (error: unknown): ComposioApiError => {
   if (!(error instanceof McpClientError))
     return new ComposioApiError("unreachable");
   const kind =
-    error.kind === "auth"
-      ? error.status === 403
-        ? "forbidden"
-        : "auth"
-      : error.kind === "rate_limited"
-        ? "quota"
-        : error.kind === "redirect"
-          ? "redirect"
-          : error.kind === "server"
-            ? "server"
-            : error.kind === "protocol" ||
-                error.kind === "invalid" ||
-                error.kind === "http"
-              ? "invalid"
-              : "unreachable";
+    error.kind === "forbidden"
+      ? "forbidden"
+      : error.kind === "auth"
+        ? error.status === 403
+          ? "forbidden"
+          : "auth"
+        : error.kind === "rate_limited"
+          ? "quota"
+          : error.kind === "redirect"
+            ? "redirect"
+            : error.kind === "server"
+              ? "server"
+              : error.kind === "protocol" ||
+                  error.kind === "invalid" ||
+                  error.kind === "http"
+                ? "invalid"
+                : "unreachable";
   return new ComposioApiError(kind, error.status);
 };
 

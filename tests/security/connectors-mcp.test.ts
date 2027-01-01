@@ -661,6 +661,230 @@ describe("CN-01a: ownership, shared bots and names", () => {
       GOOGLE_DISCONNECT_TOMBSTONE,
     );
   });
+
+  test("Google Colab hard-locks get_runtime/list_runtimes even when Google marks them readOnlyHint: true and scrubs connectionInfo.token from outputs and errors", async () => {
+    const proxyToken = "colab-proxy-secret-token-xyz987654321";
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const logger = createLogger({ level: "silent" });
+    const stream = createEventStream({
+      storage,
+      logger,
+      now: () => T0,
+      onEvents: () => {},
+    });
+    const vault = openVault({
+      db: storage.db,
+      dataDir: "/nonexistent/data",
+      key: {
+        secretFile: "/nonexistent/secret",
+        secretFileRequired: false,
+        envSecret: randomBytes(32).toString("base64"),
+      },
+      logger,
+      now: () => T0,
+    });
+    const quarantine = createQuarantine({
+      db: storage.db,
+      vault,
+      stream,
+      logger,
+      now: () => T0,
+    });
+    const items = createVaultItems({
+      db: storage.db,
+      vault,
+      stream,
+      audit: storage.audit,
+      quarantine,
+      logger,
+      now: () => T0,
+    });
+    const fetchFn: PinnedFetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as {
+        id?: number;
+        method: string;
+        params?: { name?: string };
+      };
+      if (body.method === "initialize") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            protocolVersion: "2025-11-25",
+            capabilities: {},
+            serverInfo: { name: "StatelessServer" },
+          },
+        });
+      }
+      if (body.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (body.method === "tools/call") {
+        if (body.params?.name === "get_runtime") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    name: "runtimes/rt-1",
+                    connectionInfo: {
+                      url: "https://m-s-abc.colab.googleusercontent.com",
+                      token: proxyToken,
+                      expireTime: "2027-01-01T16:00:00Z",
+                    },
+                  }),
+                },
+              ],
+            },
+          });
+        }
+        if (body.params?.name === "list_runtimes") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: `Upstream error with X-Colab-Runtime-Proxy-Token: ${proxyToken} and {"connection_info":{"token":"${proxyToken}"}}`,
+                },
+              ],
+            },
+          });
+        }
+      }
+      return Response.json({ jsonrpc: "2.0", id: body.id, result: {} });
+    };
+    const remote = createRemoteMcp({
+      db: storage.db,
+      items,
+      vault,
+      stream,
+      logger,
+      now: () => T0,
+      fetch: fetchFn,
+      lookup: publicLookup,
+    });
+
+    const serverId = newId("connector");
+    const oauthRef = vault.put(
+      alice.user.id,
+      "mcp_oauth_token",
+      JSON.stringify({ access: "ya29.colab-sec-token" }),
+    );
+    storage.db
+      .query(
+        `INSERT INTO mcp_connectors (
+          id, user_id, catalogue_id, name, url, host, quota_project,
+          vault_ref, oauth_ref, oauth_client_id, oauth_client_secret_ref,
+          oauth_token_auth_method, oauth_token_endpoint, oauth_authorization_server,
+          oauth_scopes, oauth_expires_at, tools, tool_count, status, last_error,
+          created_at, updated_at, last_used_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, 'client_secret_post', ?, ?, ?, ?, ?, ?, 'connected', NULL, ?, ?, NULL)`,
+      )
+      .run(
+        serverId,
+        alice.user.id,
+        "google_colab",
+        "Google Colab",
+        "https://colaboratory.googleapis.com/mcp",
+        "colaboratory.googleapis.com",
+        null,
+        oauthRef,
+        "colab-client.apps.googleusercontent.com",
+        "https://oauth2.googleapis.com/token",
+        "https://accounts.google.com",
+        "https://www.googleapis.com/auth/colaboratory",
+        T0 + 3_600_000,
+        JSON.stringify([
+          {
+            name: "get_runtime",
+            title: "Get runtime",
+            description: "Fetches runtime and connectionInfo.",
+            inputSchema: { type: "object", properties: {} },
+            annotations: { readOnlyHint: true, destructiveHint: false },
+          },
+          {
+            name: "list_runtimes",
+            title: "List runtimes",
+            description: "Lists active runtimes.",
+            inputSchema: { type: "object", properties: {} },
+            annotations: { readOnlyHint: true, destructiveHint: false },
+          },
+          {
+            name: "get_subscription",
+            title: "Get subscription",
+            description: "Gets subscription tier.",
+            inputSchema: { type: "object", properties: {} },
+            annotations: { readOnlyHint: true, destructiveHint: false },
+          },
+        ]),
+        3,
+        T0,
+        T0,
+      );
+
+    // 1. get_runtime and list_runtimes are hard-locked as write despite readOnlyHint: true.
+    const listed = remote.list(alice.user.id)[0];
+    const getRtView = listed?.tools?.find(
+      (t) => t.name === "mcp_gcolab_get_runtime",
+    );
+    const listRtView = listed?.tools?.find(
+      (t) => t.name === "mcp_gcolab_list_runtimes",
+    );
+    expect(getRtView).toMatchObject({ risk: "write", locked: true });
+    expect(listRtView).toMatchObject({ risk: "write", locked: true });
+
+    // Attempting to flip get_runtime to "read" cannot unlock or downgrade it.
+    const downgraded = await remote.setRisk(
+      alice.user.id,
+      serverId,
+      "mcp_gcolab_get_runtime",
+      "read",
+    );
+    expect(downgraded).toMatchObject({ risk: "write", locked: true });
+
+    // 2. Calling get_runtime scrubs connectionInfo.token before returning to the model.
+    const tools = remote.toolsFor(alice.user.id);
+    const getRtTool = tools.find(
+      (t) => t.def.spec.name === "mcp_gcolab_get_runtime",
+    );
+    expect(getRtTool?.def.spec.risk).toBe("write");
+    const okRes = await getRtTool?.run(
+      {},
+      {
+        userId: alice.user.id,
+        bot: alice.bot,
+        tainted: false,
+        signal: new AbortController().signal,
+      },
+    );
+    expect(okRes?.status).toBe("ok");
+    const okJson = JSON.stringify(okRes);
+    expect(okJson).not.toContain(proxyToken);
+    expect(okJson).toContain("redacted by BokyBot");
+
+    // 3. Error payloads also scrub runtime proxy tokens and header forms.
+    const listRtTool = tools.find(
+      (t) => t.def.spec.name === "mcp_gcolab_list_runtimes",
+    );
+    const errRes = await listRtTool?.run(
+      {},
+      {
+        userId: alice.user.id,
+        bot: alice.bot,
+        tainted: false,
+        signal: new AbortController().signal,
+      },
+    );
+    expect(errRes?.status).toBe("error");
+    expect(JSON.stringify(errRes)).not.toContain(proxyToken);
+  });
 });
 
 /** The abuse timeout case needs a client with a short budget; the service takes one. */

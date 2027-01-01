@@ -514,6 +514,8 @@ export const McpCatalogueEntry = z.object({
   setupUrl: z.string().max(2048).optional(),
   /** Optional concise data-retention / disconnect-cleanup note for this preset. */
   retentionNote: z.string().min(1).max(400).optional(),
+  /** Optional warning shown when confirming disconnect (for example, active cloud runtimes). */
+  disconnectWarning: z.string().min(1).max(500).optional(),
   /**
    * CN-01b: a client id registered once for this server, for a server whose authorization
    * server has no dynamic registration (RFC 7591). A public client: not a secret.

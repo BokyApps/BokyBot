@@ -361,12 +361,26 @@
       "defaultScopes": ["https://www.googleapis.com/auth/colaboratory"],
       "setupUrl": "https://console.cloud.google.com/auth/clients",
       "setupSteps": [
-        "Open Google Auth Platform → Clients and create (or reuse) an OAuth 2.0 Web application client in any free Google Cloud project (no billing or credit card required).",
-        "Copy BokyBot's Redirect URI below and add it under Authorized redirect URIs on that client.",
-        "Enable the Google Colab API (colaboratory.googleapis.com) in that project. Colab uses your personal Colab subscription (Free, Pro, or Pro+) and does not require Cloud IAM roles like roles/mcp.toolUser.",
-        "Save your Client ID and Client Secret once in BokyBot (or paste below), then click Sign in with Google."
+        "Google's hosted Colab MCP endpoint (colaboratory.googleapis.com/mcp) does not support automatic OAuth registration (DCR/CIMD), so self-hosted apps use a one-time Google OAuth 2.0 Web client from any free Google Cloud project (no billing card required; compute uses your personal Colab Free, Pro, or Pro+ plan).",
+        "Enable the Google Colab API (colaboratory.googleapis.com) in that project. Colab does not require Cloud IAM roles like roles/mcp.toolUser.",
+        "If you already saved your Google OAuth credentials in the setup card above, just press Connect. (Prefer zero Google Cloud setup? Run Google's separate local googlecolab/colab-mcp browser bridge against an open Colab tab on a desktop device.)"
       ],
-      "retentionNote": "Colab runtimes and code execution always ask for approval first. Disconnecting purges cached Google Colab tool outputs and vault secrets automatically.",
+      "retentionNote": "Colab runtimes, runtime inspection, and code execution always ask for approval first, and runtime proxy tokens are redacted before reaching bots. Disconnecting purges cached Colab outputs and vault secrets automatically.",
+      "disconnectWarning": "Disconnecting removes BokyBot's saved tokens and cached Colab outputs, but active Colab runtimes stay running and keep using Compute Units until you stop them in Colab. To revoke Google access for all apps sharing this OAuth client, visit myaccount.google.com/permissions.",
+      "verifyTool": "get_subscription",
+      "toolTimeoutsMs": {
+        "create_runtime": 300000,
+        "execute_code": 660000
+      },
+      "lockedWrites": [
+        "get_runtime",
+        "list_runtimes",
+        "create_runtime",
+        "delete_runtime",
+        "create_session",
+        "delete_session",
+        "execute_code"
+      ],
       "reads": ["get_subscription", "list_runtime_specs", "list_sessions"]
     },
     {

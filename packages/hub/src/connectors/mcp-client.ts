@@ -32,11 +32,14 @@ export const MAX_MCP_BODY = 4 * 1024 * 1024;
 const MAX_TOOL_PAGES = 32;
 export const MAX_MCP_RESULT = 512 * 1024;
 export const MAX_SSE_EVENTS = 1_000;
+export const MAX_CALL_TIMEOUT_MS = 900_000;
+const MAX_ERROR_SNIPPET = 4 * 1024;
 const MAX_ELICITATIONS_PER_CALL = 4;
 const MAX_ELICITATION_PROPERTIES = 32;
 
 export type McpClientErrorKind =
   | "auth"
+  | "forbidden"
   | "unreachable"
   | "private"
   | "redirect"
@@ -50,6 +53,8 @@ export type McpClientErrorKind =
 
 const MESSAGES: Record<McpClientErrorKind, string> = {
   auth: "The MCP server refused the token.",
+  forbidden:
+    "The MCP server denied access (HTTP 403). Check that the required API is enabled and your account has permission.",
   unreachable: "The MCP server couldn't be reached.",
   private: "That address is on a private or reserved network.",
   redirect: "The MCP server redirected; the Hub doesn't follow redirects.",
@@ -66,10 +71,73 @@ export class McpClientError extends Error {
   constructor(
     readonly kind: McpClientErrorKind,
     readonly status?: number,
+    messageOverride?: string,
   ) {
-    super(MESSAGES[kind]);
+    super(messageOverride ?? MESSAGES[kind]);
     this.name = "McpClientError";
   }
+}
+
+/**
+ * Maps untrusted HTTP 403 or JSON-RPC auth/permission error payloads to fixed,
+ * safe user-facing sentences. Never reflects raw upstream error text verbatim.
+ */
+export function mapMcpAccessErrorReason(body: string): {
+  kind: "auth" | "forbidden";
+  message: string;
+} | null {
+  const sample = body.slice(0, MAX_ERROR_SNIPPET);
+  if (
+    /SERVICE_DISABLED|API_NOT_ACTIVATED|has not been used in project|API is not enabled/i.test(
+      sample,
+    )
+  ) {
+    return {
+      kind: "forbidden",
+      message:
+        "Access denied: the required Google API (such as colaboratory.googleapis.com) is not enabled in your Google Cloud project. Enable it in Google Cloud Console and click Refresh tools.",
+    };
+  }
+  if (
+    /ACCESS_TOKEN_SCOPE_INSUFFICIENT|insufficientPermissions|insufficient authentication scopes|Request had insufficient authentication scopes/i.test(
+      sample,
+    )
+  ) {
+    return {
+      kind: "forbidden",
+      message:
+        "Access denied: your Google sign-in is missing required permissions for this server. Sign in again in Settings → Connectors.",
+    };
+  }
+  if (
+    /USER_PROJECT_DENIED|SERVICE_USAGE_CONSUMER|x-goog-user-project|quota project/i.test(
+      sample,
+    )
+  ) {
+    return {
+      kind: "forbidden",
+      message:
+        "Access denied: your account lacks permission on the configured Google Cloud Quota Project (needs Service Usage Consumer role), or leave Quota Project blank.",
+    };
+  }
+  if (
+    /UNAUTHENTICATED|invalid_token|missing required authentication credential|Invalid Credentials/i.test(
+      sample,
+    )
+  ) {
+    return {
+      kind: "auth",
+      message: MESSAGES.auth,
+    };
+  }
+  if (/PERMISSION_DENIED|forbidden/i.test(sample)) {
+    return {
+      kind: "forbidden",
+      message:
+        "Access denied: your Google account or OAuth client doesn't have permission for this MCP server. Check that the API is enabled in your Google Cloud project.",
+    };
+  }
+  return null;
 }
 
 export interface McpRemoteTool {
@@ -153,6 +221,8 @@ export interface McpRequestOptions {
   onElicitation?: McpElicitationHandler;
   /** Optional caller abort signal (for example, the active run's AbortSignal). */
   signal?: AbortSignal;
+  /** Optional per-call timeout override in milliseconds for `tools/call` (clamped to 1s..15m). */
+  timeoutMs?: number;
 }
 
 export interface McpClient {
@@ -572,6 +642,7 @@ interface State {
   quotaProject: string | undefined;
   onElicitation: McpElicitationHandler | undefined;
   outerSignal: AbortSignal | undefined;
+  callTimeoutMs: number | undefined;
   sessionId: string | undefined;
   protocolVersion: McpProtocolVersion | undefined;
   nextId: number;
@@ -587,16 +658,41 @@ const INIT_PARAMS = {
   clientInfo: { name: "BokyBot", version: "0.1" },
 };
 
-function throwHttpStatus(status: number): never {
+function throwHttpStatus(status: number, bodySnippet?: string): never {
   if (status >= 300 && status < 400) {
     throw new McpClientError("redirect", status);
   }
-  if (status === 401 || status === 403) {
+  if (status === 401) {
     throw new McpClientError("auth", status);
+  }
+  if (status === 403) {
+    const mapped =
+      bodySnippet !== undefined ? mapMcpAccessErrorReason(bodySnippet) : null;
+    if (mapped !== null) {
+      throw new McpClientError(mapped.kind, status, mapped.message);
+    }
+    throw new McpClientError("forbidden", status);
   }
   if (status === 429) throw new McpClientError("rate_limited", status);
   if (status >= 500) throw new McpClientError("server", status);
   throw new McpClientError("http", status);
+}
+
+async function readErrorSnippet(
+  response: Response,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  if (!response.body) return undefined;
+  try {
+    return await readStreamText(response, MAX_ERROR_SNIPPET, signal, {
+      timeout: () => new Error("timeout"),
+      tooLarge: () => new Error("too_large"),
+      unreachable: () => new Error("unreachable"),
+    });
+  } catch {
+    cancelBody(response);
+    return undefined;
+  }
 }
 
 export function createMcpClient(options: McpClientOptions = {}): McpClient {
@@ -717,9 +813,10 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
   async function withLinkedTimeout<T>(
     outerSignal: AbortSignal | undefined,
     fn: (signal: AbortSignal) => Promise<T>,
+    limitMs = timeoutMs,
   ): Promise<T> {
     if (outerSignal?.aborted) throw new McpClientError("timeout");
-    return withTimeout(timeoutMs, async (timeoutSignal) => {
+    return withTimeout(limitMs, async (timeoutSignal) => {
       if (!outerSignal) return fn(timeoutSignal);
       const controller = new AbortController();
       const abort = () => controller.abort();
@@ -816,22 +913,38 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
     parse: (result: unknown) => T,
     expectsAnswer: boolean,
   ): Promise<T> {
-    const response = await withLinkedTimeout(state.outerSignal, (signal) =>
-      postRpc(
-        state.url,
-        state.host,
-        requestHeaders(state),
-        { jsonrpc: "2.0", ...(id !== null ? { id } : {}), method, params },
-        signal,
-      ),
+    const activeTimeoutMs =
+      method === "tools/call" && state.callTimeoutMs !== undefined
+        ? state.callTimeoutMs
+        : timeoutMs;
+    const response = await withLinkedTimeout(
+      state.outerSignal,
+      (signal) =>
+        postRpc(
+          state.url,
+          state.host,
+          requestHeaders(state),
+          { jsonrpc: "2.0", ...(id !== null ? { id } : {}), method, params },
+          signal,
+        ),
+      activeTimeoutMs,
     );
     if (response.status === 202 && !expectsAnswer) {
       cancelBody(response);
       return parse(undefined);
     }
     if (!response.ok || (response.status >= 300 && response.status < 400)) {
-      cancelBody(response);
-      throwHttpStatus(response.status);
+      let snippet: string | undefined;
+      if (response.status === 403) {
+        snippet = await withLinkedTimeout(
+          state.outerSignal,
+          (signal) => readErrorSnippet(response, signal),
+          Math.min(timeoutMs, 3_000),
+        ).catch(() => undefined);
+      } else {
+        cancelBody(response);
+      }
+      throwHttpStatus(response.status, snippet);
     }
     const returnedSession = response.headers.get("mcp-session-id");
     if (returnedSession && !hasCtrl(returnedSession)) {
@@ -852,7 +965,7 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
       answer = await readSseAnswer(
         response,
         cap,
-        timeoutMs,
+        activeTimeoutMs,
         id as number,
         state.outerSignal,
         method === "tools/call"
@@ -860,8 +973,10 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
           : undefined,
       );
     } else {
-      const text = await withLinkedTimeout(state.outerSignal, (signal) =>
-        readStreamText(response, cap, signal, STREAM_ERRORS),
+      const text = await withLinkedTimeout(
+        state.outerSignal,
+        (signal) => readStreamText(response, cap, signal, STREAM_ERRORS),
+        activeTimeoutMs,
       );
       let parsed: unknown;
       try {
@@ -970,6 +1085,13 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
       opts?.quotaProject !== undefined
         ? validateQuotaProject(opts.quotaProject)
         : undefined;
+    const callTimeoutMs =
+      opts?.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs)
+        ? Math.max(
+            1_000,
+            Math.min(MAX_CALL_TIMEOUT_MS, Math.floor(opts.timeoutMs)),
+          )
+        : undefined;
     return {
       url: parsed.href,
       host: bareHost(parsed.hostname),
@@ -977,6 +1099,7 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
       quotaProject,
       onElicitation: opts?.onElicitation,
       outerSignal: opts?.signal,
+      callTimeoutMs,
       sessionId: undefined,
       protocolVersion: undefined,
       nextId: 1,

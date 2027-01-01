@@ -342,7 +342,7 @@ describe("Sol's review of #504: an SSE answer on a stream that stays open", () =
       caught = error;
     }
     expect(caught).toBeInstanceOf(McpClientError);
-    expect((caught as McpClientError).kind).toBe("auth");
+    expect((caught as McpClientError).kind).toBe("forbidden");
     expect((caught as McpClientError).status).toBe(403);
   });
 
@@ -688,5 +688,127 @@ describe("MCP form elicitation compatibility", () => {
         },
       },
     ]);
+  });
+
+  test("maps HTTP 403 Google API errors to safe forbidden messages and supports per-call timeoutMs", async () => {
+    const client = createMcpClient({
+      lookup: publicLookup,
+      timeoutMs: 60,
+      fetch: async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as {
+          id?: number;
+          method: string;
+          params?: { name?: string };
+        };
+        if (body.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              protocolVersion: "2025-11-25",
+              capabilities: {},
+              serverInfo: { name: "ColabMock" },
+            },
+          });
+        }
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (body.params?.name === "disabled_api") {
+          return Response.json(
+            {
+              error: {
+                code: 403,
+                status: "PERMISSION_DENIED",
+                message:
+                  "Google Colab API has not been used in project secret-proj-123 before or it is disabled. <script>alert(1)</script>",
+                details: [{ reason: "SERVICE_DISABLED" }],
+              },
+            },
+            { status: 403 },
+          );
+        }
+        if (body.params?.name === "missing_scope") {
+          return Response.json(
+            {
+              error: {
+                code: 403,
+                message: "Request had insufficient authentication scopes.",
+                details: [{ reason: "ACCESS_TOKEN_SCOPE_INSUFFICIENT" }],
+              },
+            },
+            { status: 403 },
+          );
+        }
+        if (body.params?.name === "slow_exec") {
+          await new Promise((resolve) => setTimeout(resolve, 110));
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: "finished slowly" }] },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: body.id, result: {} });
+      },
+    });
+
+    let disabledErr: unknown;
+    try {
+      await client.callTool(
+        "https://colaboratory.googleapis.com/mcp",
+        TOKEN,
+        "disabled_api",
+        {},
+      );
+    } catch (error) {
+      disabledErr = error;
+    }
+    expect(disabledErr).toBeInstanceOf(McpClientError);
+    expect((disabledErr as McpClientError).kind).toBe("forbidden");
+    expect((disabledErr as McpClientError).status).toBe(403);
+    expect((disabledErr as McpClientError).message).toContain(
+      "colaboratory.googleapis.com",
+    );
+    expect((disabledErr as McpClientError).message).not.toContain(
+      "secret-proj-123",
+    );
+    expect((disabledErr as McpClientError).message).not.toContain("<script>");
+
+    let scopeErr: unknown;
+    try {
+      await client.callTool(
+        "https://colaboratory.googleapis.com/mcp",
+        TOKEN,
+        "missing_scope",
+        {},
+      );
+    } catch (error) {
+      scopeErr = error;
+    }
+    expect(scopeErr).toBeInstanceOf(McpClientError);
+    expect((scopeErr as McpClientError).kind).toBe("forbidden");
+    expect((scopeErr as McpClientError).message).toMatch(
+      /missing required permissions/i,
+    );
+
+    // Without per-call timeoutMs, default 60ms timeout aborts the 110ms tool call.
+    await expect(
+      client.callTool(
+        "https://colaboratory.googleapis.com/mcp",
+        TOKEN,
+        "slow_exec",
+        {},
+      ),
+    ).rejects.toMatchObject({ kind: "timeout" });
+
+    // With per-call timeoutMs override, the slow tool call succeeds cleanly.
+    const slowRes = await client.callTool(
+      "https://colaboratory.googleapis.com/mcp",
+      TOKEN,
+      "slow_exec",
+      {},
+      { timeoutMs: 2_000 },
+    );
+    expect(slowRes.text).toBe("finished slowly");
   });
 });

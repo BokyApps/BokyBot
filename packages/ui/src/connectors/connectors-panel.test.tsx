@@ -2604,3 +2604,64 @@ test("connected Custom MCP with anonymous authKind offers Sign in with OAuth and
     capture.restore();
   }
 });
+
+test("Google Colab disconnect confirmation warns about active Colab runtimes continuing to use Compute Units", async () => {
+  const colabEntry: McpCatalogueEntry = {
+    id: "google_colab",
+    name: "Google Colab",
+    icon: "🟠",
+    badge: "Official Google MCP",
+    blurb: "Run Python code on Google Colab.",
+    defaultAddress: "https://colaboratory.googleapis.com/mcp",
+    addressLabel: "Google Colab MCP endpoint",
+    tokenLabel: "OAuth Client Secret",
+    tokenRequired: false,
+    signIn: true,
+    oauthOnly: true,
+    confidentialClient: true,
+    offlineAccess: true,
+    quotaProject: true,
+    disconnectWarning:
+      "Disconnecting removes BokyBot's saved tokens and cached Colab outputs, but active Colab runtimes stay running and keep using Compute Units until you stop them in Colab.",
+  };
+  const colabServer: McpConnectorView = {
+    id: "con_colab_warn1" as ConnectorId,
+    catalogueId: "google_colab",
+    name: "Google Colab",
+    address: "https://colaboratory.googleapis.com/mcp",
+    toolCount: 10,
+    status: "connected",
+    authKind: "oauth",
+    clientId: "saved-colab.apps.googleusercontent.com",
+    hasClientSecret: true,
+    tools: [],
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={client()}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialMcp={{
+        servers: [colabServer],
+        catalogue: [colabEntry],
+        redirectUri: "https://hub.example.com/oauth/callback",
+      }}
+    />,
+  );
+
+  const card = q.getByRole("article", { name: "Google Colab" });
+  expect(card.textContent).not.toContain("Compute Units");
+
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl.within(card).getByRole("button", { name: "Disconnect" }),
+    );
+  });
+
+  expect(card.textContent).toContain("active Colab runtimes stay running");
+  expect(card.textContent).toContain("Compute Units");
+  expect(
+    rtl.within(card).getByRole("button", { name: "Yes, disconnect" }),
+  ).toBeDefined();
+});

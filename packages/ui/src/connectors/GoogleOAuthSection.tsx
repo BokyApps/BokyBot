@@ -200,7 +200,14 @@ export function GoogleOAuthGuideDialog({
             <p className="text-muted">
               <strong className="text-fg">Company Google Workspace:</strong>{" "}
               Choose <strong className="text-fg">Internal</strong> &mdash; one
-              project works for everyone in your organization.
+              project works for everyone in your organization (note: Workspace
+              admins may restrict unverified third-party apps).
+            </p>
+            <p className="text-muted">
+              <strong className="text-fg">Standard External apps:</strong> If
+              you select External instead of Personal Mode, publish the app to
+              Production &mdash; apps left in Testing expire refresh tokens
+              after 7 days.
             </p>
           </div>
 

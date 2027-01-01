@@ -1297,6 +1297,19 @@ describe("Google Workspace Official MCP presets and static confidential OAuth", 
             },
           });
         }
+        if (
+          rpc.method === "tools/call" &&
+          !failRefresh &&
+          headers.authorization?.startsWith("Bearer ")
+        ) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              content: [{ type: "text", text: '{"subscriptionTier":"PRO"}' }],
+            },
+          });
+        }
         return new Response("unauthorized", { status: 401 });
       }
       return new Response("not found", { status: 404 });
@@ -1868,7 +1881,272 @@ describe("Google Workspace Official MCP presets and static confidential OAuth", 
     expect(
       vault.get(alice.user.id, beforeRow?.client_secret_ref ?? ""),
     ).toBeNull();
+    // Already-connected Google servers still keep their independent per-connector sealed secrets.
+    for (const s of aliceServers) {
+      const row = storage.db
+        .query<{ oauth_client_secret_ref: string | null }, [string]>(
+          "SELECT oauth_client_secret_ref FROM mcp_connectors WHERE id = ?",
+        )
+        .get(s.id);
+      expect(row?.oauth_client_secret_ref).toBeTruthy();
+      expect(vault.get(alice.user.id, row?.oauth_client_secret_ref ?? "")).toBe(
+        clientSecret,
+      );
+    }
     expect(logs.join("\n")).not.toContain(clientSecret);
     expect(logs.join("\n")).not.toContain(overrideClientSecret);
+  });
+
+  test("Google Colab verifies sign-in with get_subscription, surfaces 403 SERVICE_DISABLED without wiping tokens, and avoids duplicate retry on timeout", async () => {
+    const clientId = "colab-verify-client.apps.googleusercontent.com";
+    const clientSecret = "GOCSPX-colab-verify-secret-123456";
+    let verifyMode: "disabled_403" | "error_200" | "rate_limit_429" | "ok" =
+      "disabled_403";
+    let createCalls = 0;
+
+    const fetchFn: PinnedFetch = async (url, init) => {
+      const target = new URL(url);
+      if (
+        target.href ===
+        "https://colaboratory.googleapis.com/.well-known/oauth-protected-resource/mcp"
+      ) {
+        return Response.json({
+          resource: "https://colaboratory.googleapis.com/mcp",
+          authorization_servers: ["https://accounts.google.com/"],
+          scopes_supported: ["https://www.googleapis.com/auth/colaboratory"],
+          bearer_methods_supported: ["header"],
+        });
+      }
+      if (
+        target.href ===
+        "https://accounts.google.com/.well-known/oauth-authorization-server"
+      ) {
+        return Response.json({
+          issuer: "https://accounts.google.com",
+          authorization_endpoint:
+            "https://accounts.google.com/o/oauth2/v2/auth",
+          token_endpoint: "https://oauth2.googleapis.com/token",
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: ["client_secret_post"],
+        });
+      }
+      if (target.href === "https://oauth2.googleapis.com/token") {
+        return Response.json({
+          access_token: "ya29.colab-verify-token",
+          refresh_token: "1//colab-verify-refresh",
+          expires_in: 3600,
+          token_type: "Bearer",
+        });
+      }
+      if (target.href === "https://colaboratory.googleapis.com/mcp") {
+        const rpc = JSON.parse(String(init?.body)) as {
+          id?: number;
+          method: string;
+          params?: { name?: string };
+        };
+        if (rpc.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: "2025-11-25",
+              capabilities: {},
+              serverInfo: { name: "StatelessServer" },
+            },
+          });
+        }
+        if (rpc.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (rpc.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              tools: [
+                {
+                  name: "get_subscription",
+                  title: "Get subscription",
+                  description: "Gets Colab tier.",
+                  inputSchema: { type: "object", properties: {} },
+                  annotations: { readOnlyHint: true },
+                },
+                {
+                  name: "create_runtime",
+                  title: "Create runtime",
+                  description: "Creates runtime.",
+                  inputSchema: { type: "object", properties: {} },
+                  annotations: { readOnlyHint: false },
+                },
+              ],
+            },
+          });
+        }
+        if (rpc.method === "tools/call") {
+          if (rpc.params?.name === "get_subscription") {
+            if (verifyMode === "disabled_403") {
+              return Response.json(
+                {
+                  error: {
+                    code: 403,
+                    status: "PERMISSION_DENIED",
+                    message:
+                      "Google Colab API has not been used in project my-proj before or it is disabled.",
+                    details: [{ reason: "SERVICE_DISABLED" }],
+                  },
+                },
+                { status: 403 },
+              );
+            }
+            if (verifyMode === "error_200") {
+              return Response.json({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: {
+                  isError: true,
+                  content: [
+                    {
+                      type: "text",
+                      text: "PERMISSION_DENIED: colaboratory API disabled",
+                    },
+                  ],
+                },
+              });
+            }
+            if (verifyMode === "rate_limit_429") {
+              return new Response("too many requests", { status: 429 });
+            }
+            return Response.json({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{ type: "text", text: '{"tier":"PRO_PLUS"}' }],
+              },
+            });
+          }
+          if (rpc.params?.name === "create_runtime") {
+            createCalls += 1;
+            throw new Error("AbortError");
+          }
+        }
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const clock = T0;
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const logger = createLogger({ level: "silent" });
+    const stream = createEventStream({
+      storage,
+      logger,
+      now: () => clock,
+      onEvents: () => {},
+    });
+    const vault = openVault({
+      db: storage.db,
+      dataDir: "/nonexistent/data",
+      key: {
+        secretFile: "/nonexistent/secret",
+        secretFileRequired: false,
+        envSecret: randomBytes(32).toString("base64"),
+      },
+      logger,
+      now: () => clock,
+    });
+    const quarantine = createQuarantine({
+      db: storage.db,
+      vault,
+      stream,
+      logger,
+      now: () => clock,
+    });
+    const items = createVaultItems({
+      db: storage.db,
+      vault,
+      stream,
+      audit: storage.audit,
+      quarantine,
+      logger,
+      now: () => clock,
+    });
+    const remote = createRemoteMcp({
+      db: storage.db,
+      items,
+      vault,
+      stream,
+      logger,
+      now: () => clock,
+      fetch: fetchFn,
+      lookup: publicLookup,
+      publicOrigin: () => HUB,
+      sessionUser: (t) => (t === ALICE_SESSION ? alice.user.id : null),
+    });
+
+    // 1. OAuth finishes, but get_subscription returns 403 SERVICE_DISABLED -> NOT falsely "connected".
+    const started = await remote.signIn(alice.user.id, {
+      catalogue: "google_colab",
+      address: "https://colaboratory.googleapis.com/mcp",
+      clientId,
+      clientSecret,
+    });
+    const auth = new URL(started.authorizeUrl);
+    const back = new URL(auth.searchParams.get("redirect_uri") ?? "");
+    back.searchParams.set("code", "4/0verify_code");
+    back.searchParams.set("state", auth.searchParams.get("state") ?? "");
+    const cb = await remote.callback(
+      new Request(back.href, {
+        headers: { cookie: `boky_session=${ALICE_SESSION}` },
+      }),
+    );
+    expect(cb.status).toBe(200);
+    const cbHtml = await cb.text();
+    expect(cbHtml).toContain("Almost connected — action needed");
+    expect(cbHtml).toContain("colaboratory.googleapis.com");
+
+    const afterDisabled = remote
+      .list(alice.user.id)
+      .find((s) => s.catalogueId === "google_colab");
+    expect(afterDisabled?.status).toBe("error");
+    expect(afterDisabled?.lastError).toContain("colaboratory.googleapis.com");
+    if (!afterDisabled) throw new Error("expected colab row");
+
+    // 2. HTTP 200 JSON-RPC isError on get_subscription also keeps status as error (never falsely connected).
+    verifyMode = "error_200";
+    const after200Err = await remote.refresh(alice.user.id, afterDisabled.id);
+    expect(after200Err.status).toBe("error");
+
+    // 3. Transient 429 during refresh never wipes OAuth tokens or transitions to needs_sign_in.
+    verifyMode = "rate_limit_429";
+    const after429 = await remote.refresh(alice.user.id, afterDisabled.id);
+    expect(after429.status).toBe("error");
+    expect(after429.status).not.toBe("needs_sign_in");
+
+    // 4. Once API is enabled, refresh succeeds with the preserved OAuth token -> status becomes connected.
+    verifyMode = "ok";
+    const connected = await remote.refresh(alice.user.id, afterDisabled.id);
+    expect(connected.status).toBe("connected");
+    expect(connected.lastError).toBeUndefined();
+
+    // 5. Timed-out create_runtime returns unknown-outcome warning and never auto-retries.
+    const createTool = remote
+      .toolsFor(alice.user.id)
+      .find((t) => t.def.spec.name === "mcp_gcolab_create_runtime");
+    const abortCtrl = new AbortController();
+    abortCtrl.abort();
+    const timeoutRes = await createTool?.run(
+      {},
+      {
+        userId: alice.user.id,
+        bot: alice.bot,
+        tainted: false,
+        signal: abortCtrl.signal,
+      },
+    );
+    expect(timeoutRes?.status).toBe("error");
+    expect(
+      timeoutRes && "error" in timeoutRes ? timeoutRes.error.message : "",
+    ).toContain("outcome is unknown");
+    expect(createCalls).toBe(0);
   });
 });
