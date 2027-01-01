@@ -58,15 +58,14 @@ const EXPECTED: readonly Expectation[] = [
       "Test X search",
       "Fake media provider",
       "Your brains",
-      "Tavily key",
+      "API (from Vault)",
       "Providers",
       "Add an xAI key to the vault to generate video.",
       // OB-75: a Test with nothing chosen says why it is disabled, and there is no shared
       // test box below Save any more.
       "Choose a source first.",
-      "Change test text",
     ],
-    absent: ["Test input"],
+    absent: ["Test input", 'Other key "Replicate"'],
   },
   {
     // OB-75: a media result and the Hub's fixed error sentence, each under its own row.
@@ -97,22 +96,25 @@ const EXPECTED: readonly Expectation[] = [
       "fake-tts",
       "fake-video",
       "gpt-image-2.5",
+      "Antigravity · Google sub",
       "Codex · ChatGPT sub",
       "Grok · SuperGrok sub",
+      "API (from Vault)",
       "Tavily key",
       "Text to speech voice",
       "eve",
     ],
   },
   {
-    // OB-78d: each vault key is its own group, its recipes sit inside it, a slot with no
-    // recipe offers "Set up …", and the saved recipes show one row per status.
+    // Clean capability dropdown: single API (from Vault) entry in main select, Vault
+    // recipes and custom keys in the Vault API key picker, plus saved recipes below.
     file: "settings-capabilities-recipes-light.html",
     present: [
-      'label="NanoGPT key &quot;Work&quot;"',
+      "API (from Vault)",
       "NanoGPT images",
       "NanoGPT speech",
-      "Set up Replicate for video generation…",
+      "Set up another vault key with Boss",
+      "Replicate",
       "Ask Boss to add a service…",
       "Built-in services work out of the box; Boss can add more.",
       "Recipes Boss made",
@@ -125,16 +127,18 @@ const EXPECTED: readonly Expectation[] = [
       "Stopped working — ask Boss to fix it.",
       'data-theme="light"',
     ],
-    absent: ["Test input"],
+    absent: ["Test input", 'Other key "Replicate"'],
   },
   {
     file: "settings-capabilities-recipes-dark.html",
     present: [
       'data-theme="dark"',
       "Recipes Boss made",
-      "Set up Replicate for video generation…",
-      'label="NanoGPT key &quot;Work&quot;"',
+      "API (from Vault)",
+      "Set up another vault key with Boss",
+      "Replicate",
     ],
+    absent: ['Other key "Replicate"'],
   },
   {
     file: "settings-reasoning-luna-light.html",

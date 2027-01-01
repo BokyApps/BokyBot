@@ -133,6 +133,13 @@ async function setup(
 
   const brains: BrainView[] = [
     {
+      id: "harness:antigravity:default",
+      ref: { kind: "harness", runtimeId: "antigravity", accountId: "default" },
+      label: "Antigravity",
+      ready: true,
+      models: [],
+    },
+    {
       id: "harness:codex:default",
       ref: { kind: "harness", runtimeId: "codex", accountId: "default" },
       label: "Codex",
@@ -162,6 +169,16 @@ async function setup(
     slot: string;
   }[] = [];
   const grokMediaCalls: {
+    accountId: string;
+    prompt: string;
+    slot: string;
+  }[] = [];
+  const antigravityMediaCalls: {
+    accountId: string;
+    prompt: string;
+    slot: string;
+  }[] = [];
+  const codexMediaCalls: {
     accountId: string;
     prompt: string;
     slot: string;
@@ -263,6 +280,22 @@ async function setup(
         });
         return '[{"title":"A hit","url":"https://example.com/hit","snippet":"A snippet"}]';
       },
+      antigravityMediaRun: async (input) => {
+        antigravityMediaCalls.push({
+          accountId: input.accountId,
+          prompt: input.prompt,
+          slot: input.slot,
+        });
+        return { bytes: new Uint8Array(png), mediaType: "image/png" };
+      },
+      codexMediaRun: async (input) => {
+        codexMediaCalls.push({
+          accountId: input.accountId,
+          prompt: input.prompt,
+          slot: input.slot,
+        });
+        return { bytes: new Uint8Array(png), mediaType: "image/png" };
+      },
       vaultItems,
       fetch: pinned,
       lookup: async () => ["93.184.216.34"],
@@ -320,6 +353,8 @@ async function setup(
     vaultSelection,
     grokCalls,
     grokMediaCalls,
+    antigravityMediaCalls,
+    codexMediaCalls,
     claudeCalls,
     pinnedCalls,
     secretsSeen,
@@ -337,12 +372,28 @@ test("a slot offers its signed-in brains, matching vault keys and providers, wit
     true,
   );
   expect(listed?.offers.some((o) => o.source?.kind === "provider")).toBe(true);
-  // Straight harness (Sarel 2026-12-09): Codex has no image source of its own.
+  const antigravityImage = listed?.sourceOffers?.find(
+    (o) =>
+      o.slot === "image" &&
+      o.source?.kind === "brain" &&
+      o.source.brainId === "harness:antigravity:default",
+  );
+  expect(antigravityImage?.label).toContain("Google sub");
+  const codexImage = listed?.sourceOffers?.find(
+    (o) =>
+      o.slot === "image" &&
+      o.source?.kind === "brain" &&
+      o.source.brainId === "harness:codex:default",
+  );
+  expect(codexImage?.label).toContain("ChatGPT sub");
+  // Antigravity and Codex only offer image generation, not video or search.
   expect(
     listed?.sourceOffers?.some(
       (o) =>
+        o.slot !== "image" &&
         o.source?.kind === "brain" &&
-        o.source.brainId === "harness:codex:default",
+        (o.source.brainId === "harness:antigravity:default" ||
+          o.source.brainId === "harness:codex:default"),
     ),
   ).toBe(false);
   const grokImage = listed?.sourceOffers?.find(
@@ -737,4 +788,38 @@ test("autoWireForBrain wires Grok x_search/image only and never hijacks web_sear
     source: { kind: "brain", brainId: "harness:grok:default" },
     model: "default",
   });
+});
+
+test("Antigravity and Codex image generation can be selected, saved, tested, and invoked via generate_image", async () => {
+  const h = await setup();
+  for (const [brainId, calls] of [
+    ["harness:antigravity:default", h.antigravityMediaCalls],
+    ["harness:codex:default", h.codexMediaCalls],
+  ] as const) {
+    const selection = h.brain(brainId, "default");
+    await h.set("image", selection);
+    expect(h.capabilities.selections().image).toEqual(selection);
+    const tested = await h.runTest("image", selection, "a small blue cube");
+    expect(tested?.ok).toBe(true);
+    expect(tested?.attachments?.[0]?.mediaType).toBe("image/png");
+    const tool = h.capabilities.tools.find(
+      (t) => t.def.spec.name === "generate_image",
+    );
+    const generated = await tool?.run(
+      { text: "a red apple" },
+      {
+        bot: h.owner.bot,
+        userId: h.owner.user.id,
+        callId: newId("toolCall"),
+        tainted: false,
+        signal: AbortSignal.timeout(5000),
+      },
+    );
+    expect(generated?.status).toBe("ok");
+    expect(generated?.attachments?.[0]?.mediaType).toBe("image/png");
+    expect(calls).toEqual([
+      { accountId: "default", prompt: "a small blue cube", slot: "image" },
+      { accountId: "default", prompt: "a red apple", slot: "image" },
+    ]);
+  }
 });

@@ -265,6 +265,13 @@ for (const recovery of ["reconnect", "Retry", "provider-models-changed"]) {
   });
 }
 
+const antigravityBrainOffer: CapabilityOffer = {
+  slot: "image",
+  source: { kind: "brain", brainId: "harness:antigravity:default" },
+  label: "Antigravity · Google sub",
+  providerName: "Antigravity · Google sub",
+  models: ["default"],
+};
 const brainOffer: CapabilityOffer = {
   slot: "image",
   source: { kind: "brain", brainId: "harness:codex:default" },
@@ -300,7 +307,14 @@ const nanoKey: CapabilityVaultKey = {
   service: "nanogpt",
 };
 
-test("OB-78d: a vault key is its own group, and a broken recipe is disabled with its note as text underneath", () => {
+const torboxKey: CapabilityVaultKey = {
+  itemId: "vlt_00000000000000000000000009",
+  label: 'Other key "Torbox"',
+  serviceName: "Torbox",
+  service: "custom",
+};
+
+test("Vault API keys and broken recipes live behind the single API (from Vault) picker instead of cluttering the main dropdown", () => {
   const recipe: CapabilityOffer = {
     slot: "tts",
     source: {
@@ -313,32 +327,43 @@ test("OB-78d: a vault key is its own group, and a broken recipe is disabled with
     available: false,
     note: "Stopped working — ask Boss to fix it.",
   };
-  const html = renderToStaticMarkup(
+  const q = rtl.render(
     <CapabilityFields
       offers={[recipe]}
-      vaultKeys={[nanoKey]}
+      vaultKeys={[nanoKey, replicateKey, torboxKey]}
       value={{}}
       onChange={() => {}}
+      onSetup={() => {}}
     />,
   );
-  expect(html).toContain('label="NanoGPT key &quot;Work&quot;"');
-  expect(html).toContain(">NanoGPT speech<");
-  // The note is the row's own text, not an option title or suffix.
-  expect(html).toContain(
-    "NanoGPT speech: Stopped working — ask Boss to fix it.",
-  );
-  expect(html).toContain('disabled=""');
+  const ttsSource = q.getByLabelText("Text to speech source");
+  // Main dropdown never lists individual custom Vault keys or "Other key" optgroups.
+  expect(ttsSource.textContent).toContain("API (from Vault)");
+  expect(ttsSource.textContent).not.toContain("Other key");
+  expect(ttsSource.textContent).not.toContain("Torbox");
+  expect(ttsSource.textContent).not.toContain("Set up Replicate");
+  // The broken recipe note is still shown underneath the row as plain text.
+  expect(
+    q.getByText("NanoGPT speech: Stopped working — ask Boss to fix it."),
+  ).toBeTruthy();
+
+  // Picking API (from Vault) reveals the dedicated Vault API key picker with the broken recipe disabled.
+  rtl.fireEvent.change(ttsSource, { target: { value: "api:vault" } });
+  const vaultSelect = q.getByLabelText("Text to speech vault API key");
+  const brokenOption = rtl
+    .within(vaultSelect)
+    .getByRole("option", { name: "NanoGPT speech" }) as HTMLOptionElement;
+  expect(brokenOption.disabled).toBe(true);
 });
 
-test("OB-78d: choosing a Set up entry asks Boss with the right words and saves no selection", async () => {
+test("choosing API (from Vault) lets the user pick a custom Vault key to set up with Boss without saving anything", async () => {
   const asked: string[] = [];
   const saves: Parameters<CapabilitiesClient["capabilitySet"]>[0][] = [];
   const c = client();
-  // A key BokyBot doesn't know is the one Boss has to build for.
   const catalogue = {
     offers: [],
     selections: {},
-    vaultKeys: [nanoKey, replicateKey],
+    vaultKeys: [nanoKey, replicateKey, torboxKey],
   };
   c.capabilityList = async () => catalogue;
   c.capabilitySet = async (p) => {
@@ -356,17 +381,28 @@ test("OB-78d: choosing a Set up entry asks Boss with the right words and saves n
   const select = q.getByLabelText(
     "Video generation source",
   ) as HTMLSelectElement;
-  // A known service's capabilities are built in, so it offers no setup (no "Set up Tavily
-  // for speech to text…"); its group, with nothing to pick, is not drawn at all.
+  // Main dropdown stays clean: single API (from Vault) entry, no per-key setup spam.
+  expect(select.textContent).toContain("API (from Vault)");
+  expect(select.textContent).not.toContain("Replicate");
+  expect(select.textContent).not.toContain("Torbox");
+  expect(select.textContent).not.toContain("NanoGPT");
+
+  rtl.fireEvent.change(select, { target: { value: "api:vault" } });
+  const vaultSelect = q.getByLabelText(
+    "Video generation vault API key",
+  ) as HTMLSelectElement;
+  // Known services without a video recipe (NanoGPT) aren't listed as custom setup keys.
   expect(
-    q.queryByRole("option", { name: "Set up NanoGPT for video generation…" }),
+    rtl.within(vaultSelect).queryByRole("option", { name: "NanoGPT" }),
   ).toBeNull();
-  const option = q.getByRole("option", {
-    name: "Set up Replicate for video generation…",
-  }) as HTMLOptionElement;
-  rtl.fireEvent.change(select, { target: { value: option.value } });
+  const option = rtl
+    .within(vaultSelect)
+    .getByRole("option", { name: "Replicate" }) as HTMLOptionElement;
+  rtl.fireEvent.change(vaultSelect, { target: { value: option.value } });
+  rtl.fireEvent.click(
+    q.getByRole("button", { name: "Set up Replicate with Boss…" }),
+  );
   expect(asked).toEqual(["Set up my Replicate key for video generation."]);
-  expect(select.value).toBe("");
   rtl.fireEvent.click(q.getByRole("button", { name: "Save capabilities" }));
   await q.findByText("Capabilities saved.");
   expect(saves).toEqual([]);
@@ -388,13 +424,18 @@ test("OB-78d: Ask Boss to add a service opens a chat draft with no endpoint or k
   expect(asked).toEqual(["Set up a new service for a capability: "]);
 });
 
-test("sources are grouped under Your brains, Vault keys and Providers, and a slot with no source shows its hint", () => {
+test("sources are grouped under Your brains and Providers, with Vault keys under API (from Vault) and hints when empty", () => {
   const html = renderToStaticMarkup(
     <CapabilitiesPanel
       client={client()}
       initial={{
-        offers: [brainOffer, vaultOffer, providerImage],
-        selections: {},
+        offers: [antigravityBrainOffer, brainOffer, vaultOffer, providerImage],
+        selections: {
+          image: {
+            source: { kind: "vault", itemId: "vlt_0123456789abcdefghjkmnpqrs" },
+            model: "gpt-image-1.5",
+          },
+        },
         hints: [
           { slot: "stt", hint: "Add an OpenAI key to transcribe speech." },
         ],
@@ -402,9 +443,11 @@ test("sources are grouped under Your brains, Vault keys and Providers, and a slo
     />,
   );
   expect(html).toContain('label="Your brains"');
-  expect(html).toContain('label="Vault keys"');
   expect(html).toContain('label="Providers"');
+  expect(html).toContain("API (from Vault)");
+  expect(html).toContain("Antigravity · Google sub");
   expect(html).toContain("Codex · ChatGPT sub");
+  expect(html).toContain('label="Vault keys"');
   expect(html).toContain("OpenAI key &quot;Work&quot;");
   expect(html).toContain("Add an OpenAI key to transcribe speech.");
 });
@@ -459,6 +502,9 @@ test("a source with one model hides the model picker, a source with two shows it
   const q = rtl.render(<CapabilitiesPanel client={c} initial={custom} />);
   await q.findByLabelText("Image generation source");
   rtl.fireEvent.change(q.getByLabelText("Image generation source"), {
+    target: { value: "api:vault" },
+  });
+  rtl.fireEvent.change(q.getByLabelText("Image generation vault API key"), {
     target: { value: "vault:vlt_0123456789abcdefghjkmnpqrs" },
   });
   expect(q.queryByLabelText("Image generation model")).toBeNull();

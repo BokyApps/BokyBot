@@ -126,6 +126,9 @@ const GROUPS = {
   provider: "Providers",
 } as const;
 
+/** Select value for choosing a Vault API key in the dedicated Vault picker. */
+const API_VAULT_VALUE = "api:vault";
+
 /** OB-78d: the select value that asks Boss instead of choosing a source. Never saved. */
 const SETUP_PREFIX = "setup:";
 const setupValue = (itemId: string): string => `${SETUP_PREFIX}${itemId}`;
@@ -138,27 +141,28 @@ function offerVaultKey(offer: CapabilityOffer): string | undefined {
   return undefined;
 }
 
+function isVaultCapabilitySelection(
+  value: CapabilitySelection | undefined,
+): boolean {
+  if (!value) return false;
+  const source = capabilitySelectionSource(value);
+  return source?.kind === "vault" || source?.kind === "recipe";
+}
+
 interface OfferGroup {
-  kind: "builtin" | "brain" | "key" | "vault" | "provider";
+  kind: "builtin" | "brain" | "provider";
   label: string;
   offers: CapabilityOffer[];
-  /** OB-78d: the key this group is, when the Hub named its keys. */
-  key?: CapabilityVaultKey;
 }
 
 /**
- * OB-78d: each vault key is its own group (`NanoGPT key "Work"`), holding the key's own
- * offer and every recipe that runs with it. A key with no offer for this slot still gets a
- * group, so a key BokyBot does not know can offer "Set up Replicate for video generation…". Without
- * `vaultKeys` (an old Hub) the vault and recipe offers share the old "Vault keys" group.
+ * Main capability dropdown groups: built-ins, signed-in brains, and configured providers.
+ * Vault API keys and custom-key setup live behind the single "API (from Vault)" picker so
+ * unrelated Vault items never clutter the main capability dropdown.
  */
-function groupedOffers(
-  offers: readonly CapabilityOffer[],
-  vaultKeys: readonly CapabilityVaultKey[] | undefined,
-): OfferGroup[] {
+function primaryOfferGroups(offers: readonly CapabilityOffer[]): OfferGroup[] {
   const builtin = offers.filter((o) => o.source?.kind === "builtin");
   const brain = offers.filter((o) => o.source?.kind === "brain");
-  const keyed = offers.filter((o) => offerVaultKey(o) !== undefined);
   const provider = offers.filter(
     (o) => o.source === undefined || o.source.kind === "provider",
   );
@@ -167,41 +171,31 @@ function groupedOffers(
     groups.push({ kind: "builtin", label: GROUPS.builtin, offers: builtin });
   if (brain.length > 0)
     groups.push({ kind: "brain", label: GROUPS.brain, offers: brain });
-  if (vaultKeys !== undefined) {
-    const used = new Set<string>();
-    for (const key of vaultKeys) {
-      const list = keyed.filter((o) => offerVaultKey(o) === key.itemId);
-      groups.push({ kind: "key", label: key.label, offers: list, key });
-      used.add(key.itemId);
-    }
-    const rest = keyed.filter((o) => {
-      const id = offerVaultKey(o);
-      return id === undefined || !used.has(id);
-    });
-    if (rest.length > 0)
-      groups.push({ kind: "vault", label: GROUPS.vault, offers: rest });
-  } else if (keyed.length > 0) {
-    groups.push({ kind: "vault", label: GROUPS.vault, offers: keyed });
-  }
   if (provider.length > 0)
     groups.push({ kind: "provider", label: GROUPS.provider, offers: provider });
   return groups;
 }
 
 /**
- * Whether a key offers "Set up … for …" (Sarel's review of the OB-78d proof showed "Set up
- * Tavily for speech to text…", a search key under speech). A known service's capabilities
- * already come as built-in recipes or adapters, offered directly; only a key BokyBot does
- * not know (`custom`, or no service) needs Boss to build one. Anything else goes through
- * "Ask Boss to add a service…".
+ * Whether a key offers Boss-assisted recipe setup. Known services already provide built-in
+ * adapters/recipes; only custom/unknown keys need Boss to build one.
  */
 function offersSetup(key: CapabilityVaultKey): boolean {
   return key.service === undefined || key.service === "custom";
 }
 
-/** OB-78d: the option text that asks Boss for a recipe, never a saved selection. */
-function setupLabel(key: CapabilityVaultKey, slot: CapabilitySlot): string {
-  return `Set up ${key.serviceName} for ${capabilityNoun(slot)}…`;
+function vaultOfferLabel(
+  offer: CapabilityOffer,
+  vaultKeys: readonly CapabilityVaultKey[] | undefined,
+): string {
+  const base = labelOf(offer);
+  const source = offer.source;
+  if (source?.kind !== "recipe") return base;
+  const key = vaultKeys?.find((k) => k.itemId === source.vaultItemId);
+  if (!key) return base;
+  return base.toLowerCase().includes(key.serviceName.toLowerCase())
+    ? base
+    : `${base} (${key.label})`;
 }
 
 /** Shared by Settings and the bot editor; bot changes use the form's single Save. */
@@ -324,10 +318,33 @@ function CapabilityRow({
   const [showText, setShowText] = useState(false);
   const [text, setText] = useState(CAPABILITY_TEST_TEXT[slot]);
   const [file, setFile] = useState<File | null>(null);
+  const [apiOpen, setApiOpen] = useState(false);
+  const [pendingSetupKeyId, setPendingSetupKeyId] = useState("");
   const defaultBuiltin =
     slot === "web_search" && !inherit
       ? offers.find((o) => o.source?.kind === "builtin")
       : undefined;
+  const isVaultSelection = isVaultCapabilitySelection(value);
+  const vaultOffers = offers.filter((o) => offerVaultKey(o) !== undefined);
+  const setupKeys =
+    onSetup !== undefined && vaultKeys !== undefined
+      ? vaultKeys.filter(
+          (key) =>
+            offersSetup(key) &&
+            !vaultOffers.some(
+              (offer) =>
+                offer.source?.kind === "recipe" &&
+                offer.source.vaultItemId === key.itemId,
+            ),
+        )
+      : [];
+  const hasVaultChoices = vaultOffers.length > 0 || setupKeys.length > 0;
+  const showApiOption = hasVaultChoices || isVaultSelection;
+  const showVaultPicker =
+    isVaultSelection ||
+    (apiOpen && hasVaultChoices) ||
+    (showOptions && hasVaultChoices);
+  const pendingSetupKey = setupKeys.find((k) => k.itemId === pendingSetupKeyId);
   const selected = offers.find((o) => offerKey(o) === selectionKey(value));
   const models = enabledModels(selected?.models ?? [], selected?.modelFilter);
   const missing = value !== undefined && !selected;
@@ -361,17 +378,46 @@ function CapabilityRow({
       : onTest && ready && sttNeedsAudio && file === null
         ? "Choose an audio file first."
         : undefined;
-  // OB-78d: a key's own group, its recipes, and the ask-Boss entry when no recipe serves
-  // this slot. A disabled or selected offer says why underneath, as text, not a tooltip.
-  const groups = groupedOffers(offers, vaultKeys);
+  const groups = primaryOfferGroups(offers);
   const shownNotes = offers.flatMap((offer) => {
     if (!offer.note) return [];
-    const selected = offerKey(offer) === selectionKey(value);
-    if (!selected && offer.available !== false) return [];
+    const isCurrent = offerKey(offer) === selectionKey(value);
+    if (!isCurrent && offer.available !== false) return [];
     return [{ key: offerKey(offer), label: labelOf(offer), note: offer.note }];
   });
   const optionCount =
-    1 + groups.reduce((count, group) => count + group.offers.length + 1, 0);
+    1 +
+    (showApiOption ? 1 : 0) +
+    groups.reduce((count, group) => count + group.offers.length + 1, 0);
+  const vaultOptionCount =
+    1 +
+    vaultOffers.length +
+    (vaultOffers.length > 0 ? 1 : 0) +
+    setupKeys.length +
+    (setupKeys.length > 0 ? 1 : 0);
+  const primarySelectValue =
+    isVaultSelection || (apiOpen && hasVaultChoices)
+      ? API_VAULT_VALUE
+      : selectionKey(value);
+  const vaultSelectValue = isVaultSelection
+    ? selectionKey(value)
+    : pendingSetupKey
+      ? setupValue(pendingSetupKey.itemId)
+      : "";
+  const selectOffer = (offer: CapabilityOffer) => {
+    const model = enabledModels(offer.models, offer.modelFilter)[0];
+    const source =
+      offer.source ??
+      (offer.providerId
+        ? { kind: "provider" as const, providerId: offer.providerId }
+        : undefined);
+    if (!source || !model) return;
+    onChange(
+      source.kind === "provider"
+        ? { providerId: source.providerId, model }
+        : { source, model },
+    );
+  };
   return (
     <fieldset className="flex min-w-0 flex-col gap-2" disabled={disabled}>
       <legend className="text-sm font-semibold">{label}</legend>
@@ -395,38 +441,28 @@ function CapabilityRow({
         <select
           className="min-w-0 flex-1 rounded border border-line bg-surface p-2"
           aria-label={`${label} source`}
-          value={selectionKey(value)}
+          value={primarySelectValue}
           size={
-            showOptions ? Math.min(14, Math.max(5, optionCount)) : undefined
+            showOptions ? Math.min(10, Math.max(4, optionCount)) : undefined
           }
           onChange={(e) => {
-            if (isSetupValue(e.target.value)) {
-              const key = vaultKeys?.find(
-                (k) => setupValue(k.itemId) === e.target.value,
-              );
-              // OB-78d: an ask, not a choice: snap the control back and change nothing
-              // that Save would write.
-              e.currentTarget.value = selectionKey(value);
-              if (key) onSetup?.(key);
+            if (e.target.value === API_VAULT_VALUE) {
+              setApiOpen(true);
+              setPendingSetupKeyId("");
               return;
             }
-            const offer = offers.find((o) => offerKey(o) === e.target.value);
+            setApiOpen(false);
+            setPendingSetupKeyId("");
+            const offer = offers.find(
+              (o) =>
+                offerVaultKey(o) === undefined &&
+                offerKey(o) === e.target.value,
+            );
             if (!offer) {
               onChange(undefined);
               return;
             }
-            const model = enabledModels(offer.models, offer.modelFilter)[0];
-            const source =
-              offer.source ??
-              (offer.providerId
-                ? { kind: "provider" as const, providerId: offer.providerId }
-                : undefined);
-            if (!source || !model) return;
-            onChange(
-              source.kind === "provider"
-                ? { providerId: source.providerId, model }
-                : { source, model },
-            );
+            selectOffer(offer);
           }}
         >
           <option value="">
@@ -436,28 +472,72 @@ function CapabilityRow({
                 ? "Default (Free web search — no API key)"
                 : "Not configured"}
           </option>
-          {missing ? (
+          {missing && !isVaultSelection ? (
             <option value={selectionKey(value)}>
               Selected source unavailable
             </option>
           ) : null}
-          {groups.map((group) => {
-            const hasRecipe = group.offers.some(
-              (offer) => offer.source?.kind === "recipe",
-            );
-            // A key with nothing to pick and nothing to set up adds an empty heading.
-            const setup =
-              group.key !== undefined &&
-              onSetup !== undefined &&
-              !hasRecipe &&
-              offersSetup(group.key);
-            if (group.offers.length === 0 && !setup) return null;
-            return (
-              <optgroup
-                key={group.key?.itemId ?? group.label}
-                label={group.label}
-              >
-                {group.offers.map((offer) => {
+          {groups.map((group) => (
+            <optgroup key={group.label} label={group.label}>
+              {group.offers.map((offer) => {
+                const available =
+                  offer.available !== false &&
+                  enabledModels(offer.models, offer.modelFilter).length > 0;
+                return (
+                  <option
+                    key={offerKey(offer)}
+                    value={offerKey(offer)}
+                    disabled={!available}
+                  >
+                    {labelOf(offer)}
+                  </option>
+                );
+              })}
+            </optgroup>
+          ))}
+          {showApiOption ? (
+            <option value={API_VAULT_VALUE}>API (from Vault)</option>
+          ) : null}
+        </select>
+        {showVaultPicker ? (
+          <select
+            className="min-w-0 flex-1 rounded border border-line bg-surface p-2"
+            aria-label={`${label} vault API key`}
+            value={vaultSelectValue}
+            size={
+              showOptions
+                ? Math.min(10, Math.max(4, vaultOptionCount))
+                : undefined
+            }
+            onChange={(e) => {
+              if (e.target.value === "") {
+                setPendingSetupKeyId("");
+                if (isVaultSelection) onChange(undefined);
+                return;
+              }
+              if (isSetupValue(e.target.value)) {
+                const key = setupKeys.find(
+                  (k) => setupValue(k.itemId) === e.target.value,
+                );
+                if (key) setPendingSetupKeyId(key.itemId);
+                return;
+              }
+              setPendingSetupKeyId("");
+              const offer = vaultOffers.find(
+                (o) => offerKey(o) === e.target.value,
+              );
+              if (offer) selectOffer(offer);
+            }}
+          >
+            <option value="">Choose a key from the Vault…</option>
+            {missing && isVaultSelection ? (
+              <option value={selectionKey(value)}>
+                Selected key unavailable
+              </option>
+            ) : null}
+            {vaultOffers.length > 0 ? (
+              <optgroup label={GROUPS.vault}>
+                {vaultOffers.map((offer) => {
                   const available =
                     offer.available !== false &&
                     enabledModels(offer.models, offer.modelFilter).length > 0;
@@ -467,19 +547,23 @@ function CapabilityRow({
                       value={offerKey(offer)}
                       disabled={!available}
                     >
-                      {labelOf(offer)}
+                      {vaultOfferLabel(offer, vaultKeys)}
                     </option>
                   );
                 })}
-                {setup && group.key ? (
-                  <option value={setupValue(group.key.itemId)}>
-                    {setupLabel(group.key, slot)}
-                  </option>
-                ) : null}
               </optgroup>
-            );
-          })}
-        </select>
+            ) : null}
+            {setupKeys.length > 0 ? (
+              <optgroup label="Set up another vault key with Boss">
+                {setupKeys.map((key) => (
+                  <option key={key.itemId} value={setupValue(key.itemId)}>
+                    {key.serviceName}
+                  </option>
+                ))}
+              </optgroup>
+            ) : null}
+          </select>
+        ) : null}
         {showModel ? (
           <select
             className="min-w-0 rounded border border-line bg-surface p-2"
@@ -524,6 +608,24 @@ function CapabilityRow({
           </button>
         ) : null}
       </div>
+      {pendingSetupKey && onSetup ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-line bg-surface p-2 text-sm">
+          <span className="min-w-0 break-words text-muted">
+            {pendingSetupKey.serviceName} isn&apos;t set up for{" "}
+            {capabilityNoun(slot)} yet.
+          </span>
+          <button
+            type="button"
+            className="shrink-0 rounded border border-line px-3 py-1.5 text-sm font-medium"
+            onClick={() => {
+              onSetup(pendingSetupKey);
+              setPendingSetupKeyId("");
+            }}
+          >
+            Set up {pendingSetupKey.serviceName} with Boss…
+          </button>
+        </div>
+      ) : null}
       {shownNotes.map((note) => (
         <p key={note.key} className="text-sm text-muted">
           {note.label}: {note.note}
@@ -1160,8 +1262,8 @@ function RecipesList({
         Recipes Boss made
       </summary>
       <p className="text-xs text-muted">
-        These run with your vault keys and appear under them above. A built-in
-        service is always there.
+        These run with your vault keys and appear under API (from Vault) above.
+        A built-in service is always there.
       </p>
       <ul className="flex min-w-0 flex-col gap-2">
         {recipes.map((recipe) => {

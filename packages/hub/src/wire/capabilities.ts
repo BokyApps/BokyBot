@@ -3,7 +3,9 @@ import type { Bot, RuntimeId, UserId } from "@bokybot/protocol";
 import type { Approvals } from "../approvals/service.ts";
 import { resolveUtilityModelForBot } from "../approvals/utility-model.ts";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
+import { antigravityMediaRun } from "../capabilities/antigravity.ts";
 import { claudeCapabilityRun } from "../capabilities/claude.ts";
+import { codexMediaRun } from "../capabilities/codex.ts";
 import { grokCapabilityRun, grokMediaRun } from "../capabilities/grok.ts";
 import { openAiCapabilityAdapters } from "../capabilities/openai-compatible.ts";
 import { createRecipeTools } from "../capabilities/recipes/boss.ts";
@@ -29,6 +31,7 @@ import {
   shouldUseHubWebSearch,
 } from "../providers/index.ts";
 import { createRegistryService } from "../registry/service.ts";
+import { codexSpawn } from "../runtimes/codex.ts";
 import { createCurator, createLearner } from "../skills/index.ts";
 import {
   type SearchBackend,
@@ -235,6 +238,19 @@ export async function wireCapabilities(
         dataDir: config.dataDir,
         env,
         detect: () => deps.runtimes().claudeCode.detect(),
+      }),
+      antigravityMediaRun: antigravityMediaRun({
+        dataDir: config.dataDir,
+        env,
+        detect: () => deps.runtimes().antigravity.detect(),
+      }),
+      codexMediaRun: codexMediaRun({
+        dataDir: config.dataDir,
+        env,
+        detect: () => deps.runtimes().codex.detect(),
+        auth: () => deps.runtimes().codexAuth(),
+        spawn: (argv, o) =>
+          codexSpawn(deps.runtimes().isolation.wrap(argv, o.env, o.cwd), o),
       }),
       vaultItems,
       recipes: () => [
