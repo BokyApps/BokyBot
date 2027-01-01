@@ -28,6 +28,7 @@ import {
   type TaskId,
   type TaskState,
   type ToolCallId,
+  type ToolName,
   type TrustSource,
   type UserId,
 } from "@bokybot/protocol";
@@ -1787,6 +1788,124 @@ export function createApprovals(options: ApprovalsOptions) {
     }
   }
 
+  async function requestElicitation(req: {
+    userId: UserId;
+    bot: Bot;
+    runId: RunId;
+    conversationId: ConversationId;
+    callId: ToolCallId;
+    toolName: ToolName;
+    serverName: string;
+    message: string;
+    args: Record<string, unknown>;
+    tainted: boolean;
+    taintSources?: readonly TrustSource[];
+    signal: AbortSignal;
+  }): Promise<{
+    decision: "approve" | "deny" | "cancel";
+    approvalId?: ApprovalId;
+  }> {
+    const { userId, runId, conversationId } = req;
+    if (req.signal.aborted) {
+      return { decision: "cancel" };
+    }
+    if ((pendingPerRun.get(runId) ?? 0) >= MAX_PENDING_PER_RUN) {
+      return { decision: "deny" };
+    }
+    const denials = storage.approvals.list(userId, {
+      runId,
+      status: "denied",
+      limit: MAX_DENIALS_PER_RUN,
+    }).length;
+    if (denials >= MAX_DENIALS_PER_RUN) {
+      return { decision: "deny" };
+    }
+
+    const cleanServer = req.serverName.trim() || "MCP server";
+    const cleanMessage = req.message.trim();
+    const rawSummary = cleanMessage
+      ? `${cleanServer} asks to confirm: ${cleanMessage}`
+      : `${cleanServer} asks to confirm ${req.toolName}`;
+    const summary =
+      rawSummary.length > 2000 ? `${rawSummary.slice(0, 1999)}…` : rawSummary;
+    const argsHash = await hashArgs(req.args);
+    const run = storage.runs.get(userId, runId);
+    const reason = req.tainted ? ("tainted" as const) : ("policy" as const);
+    const sources = req.tainted
+      ? (req.taintSources ?? run?.taintSources ?? []).slice(0, 16)
+      : undefined;
+    const at = now();
+
+    const approval = stream.commit((emit) => {
+      const created = storage.approvals.create(userId, {
+        id: newId("approval"),
+        runId,
+        conversationId,
+        callId: req.callId,
+        tool: req.toolName,
+        risk: "write",
+        summary,
+        args: req.args,
+        argsHash,
+        reason,
+        ...(sources && sources.length > 0 ? { taintSources: sources } : {}),
+        status: "pending",
+        createdAt: at,
+        expiresAt: at + ttlMs,
+      });
+      emit(userId, {
+        type: "approval.requested",
+        data: { approval: created },
+      });
+      return created;
+    });
+
+    pendingPerRun.set(runId, (pendingPerRun.get(runId) ?? 0) + 1);
+    setRunStatus(userId, runId, "running", "awaiting_approval");
+
+    const status = await new Promise<Approval["status"]>((resolve) => {
+      let done = false;
+      const settle = (s: Approval["status"]) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        req.signal.removeEventListener("abort", onAbort);
+        const set = waiters.get(approval.id);
+        if (set) {
+          set.delete(waiter);
+          if (set.size === 0) waiters.delete(approval.id);
+        }
+        resolve(s);
+      };
+      const timer = setTimeout(
+        () => close(userId, approval.id, "expired"),
+        Math.max(0, approval.expiresAt - now()),
+      );
+      const onAbort = () => close(userId, approval.id, "cancelled");
+      const waiter: Waiter = { userId, runId, settle };
+      const set = waiters.get(approval.id) ?? new Set<Waiter>();
+      set.add(waiter);
+      waiters.set(approval.id, set);
+      req.signal.addEventListener("abort", onAbort, { once: true });
+      if (req.signal.aborted) onAbort();
+    });
+
+    const left = (pendingPerRun.get(runId) ?? 1) - 1;
+    if (left > 0) pendingPerRun.set(runId, left);
+    else {
+      pendingPerRun.delete(runId);
+      setRunStatus(userId, runId, "awaiting_approval", "running");
+    }
+
+    if (status === "approved") {
+      return { decision: "approve", approvalId: approval.id };
+    }
+    if (status === "denied") {
+      return { decision: "deny", approvalId: approval.id };
+    }
+    return { decision: "cancel", approvalId: approval.id };
+  }
+
   function decided(
     call: CallToAuthorize,
     approvalId: ApprovalId,
@@ -2579,6 +2698,7 @@ export function createApprovals(options: ApprovalsOptions) {
   return {
     authorize,
     requestPermission,
+    requestElicitation,
     clearRun(runId: RunId) {
       const prefix = `${runId}:`;
       for (const k of [...deniedPermissionKeys]) {

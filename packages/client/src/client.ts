@@ -1763,6 +1763,20 @@ export class HubClient {
     return this.#request("mcpServer.risk", input);
   }
 
+  /** Saves reusable per-user Google OAuth client credentials (secret sealed in Vault). */
+  mcpServerGoogleOAuthSet(
+    input: ParamsIn<typeof ClientToHub, "mcpServer.googleOAuthSet">,
+  ): Promise<ResultOf<typeof ClientToHub, "mcpServer.googleOAuthSet">> {
+    return this.#request("mcpServer.googleOAuthSet", input);
+  }
+
+  /** Clears the caller's saved reusable Google OAuth client credentials. */
+  mcpServerGoogleOAuthClear(): Promise<
+    ResultOf<typeof ClientToHub, "mcpServer.googleOAuthClear">
+  > {
+    return this.#request("mcpServer.googleOAuthClear", {});
+  }
+
   // BE-01/BE-02: bot email through AgentMail. A status never carries the key; connecting
   // is the only call that sends one, and it goes straight into the vault.
 

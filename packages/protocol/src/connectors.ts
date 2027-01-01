@@ -390,7 +390,10 @@ export const McpCatalogueId = z.enum([
   "google_drive",
   "google_docs",
   "google_sheets",
+  "google_slides",
+  "google_chat",
   "google_tasks",
+  "google_contacts",
   "google_colab",
 ]);
 export type McpCatalogueId = z.infer<typeof McpCatalogueId>;
@@ -424,7 +427,10 @@ export const MCP_CATALOGUE_SLUGS: Readonly<
   google_drive: "gdrive",
   google_docs: "gdocs",
   google_sheets: "gsheets",
+  google_slides: "gslides",
+  google_chat: "gchat",
   google_tasks: "gtasks",
+  google_contacts: "gcontacts",
   google_colab: "gcolab",
 };
 
@@ -448,6 +454,8 @@ export const McpConnectorView = z.object({
    * revoked), so the tile shows "Sign in again" and nothing is called until it is done.
    */
   status: z.enum(["connected", "error", "needs_sign_in"]),
+  /** How this server is authenticated (`oauth`, `token`, or anonymous `none`). */
+  authKind: z.enum(["none", "token", "oauth"]).optional(),
   /** Non-secret OAuth client id saved for this connector, when present (helps re-auth UX). */
   clientId: z.string().min(1).max(256).optional(),
   /** True when a confidential OAuth client secret is sealed in the Secret Vault. */
@@ -556,6 +564,30 @@ export const McpSignInResult = z.object({
   authorizeUrl: z.string().min(1).max(4096),
 });
 export type McpSignInResult = z.infer<typeof McpSignInResult>;
+
+/**
+ * Per-user saved Google OAuth client configuration (paste-once, reuse across all official
+ * Google Workspace & Colab MCP presets). Never contains the client secret.
+ */
+export const GoogleOAuthClientView = z.object({
+  configured: z.boolean(),
+  clientId: z.string().min(1).max(256).optional(),
+  hasClientSecret: z.boolean(),
+  updatedAt: Timestamp.optional(),
+});
+export type GoogleOAuthClientView = z.infer<typeof GoogleOAuthClientView>;
+
+/**
+ * Save or update the caller's reusable Google OAuth client credentials.
+ * `clientSecret` is sealed in the Secret Vault and never returned on views or events.
+ * When updating an existing saved client with the same `clientId`, `clientSecret` may be
+ * omitted to retain the sealed secret.
+ */
+export const GoogleOAuthSetParams = z.object({
+  clientId: z.string().trim().min(1).max(256),
+  clientSecret: z.string().min(1).max(4096).optional(),
+});
+export type GoogleOAuthSetParams = z.infer<typeof GoogleOAuthSetParams>;
 
 /*
  * BE-01/BE-02: bot email through AgentMail or Purelymail (SMTP + configurable POP3/IMAP).

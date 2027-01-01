@@ -16,6 +16,8 @@ import {
   defineTool,
   ErrorCode,
   GCP_PROJECT_ID_RE,
+  type GoogleOAuthClientView,
+  type GoogleOAuthSetParams,
   isGoogleMcpCatalogue,
   LIMITS,
   MCP_CATALOGUE_SLUGS,
@@ -28,10 +30,13 @@ import {
   mcpToolName,
   newId,
   RpcError,
+  type ToolName,
+  type TrustSource,
   type UserId,
 } from "@bokybot/protocol";
 import { z } from "zod";
 import { readSessionCookie } from "../accounts/cookie.ts";
+import type { Approvals } from "../approvals/service.ts";
 import type { ClientConnection } from "../connection.ts";
 import type { PeerHandler } from "../handler.ts";
 import type { Logger } from "../log.ts";
@@ -63,6 +68,9 @@ import {
   MAX_MCP_RESULT,
   type McpClient,
   McpClientError,
+  type McpElicitationFieldSchema,
+  type McpElicitationRequest,
+  type McpElicitationResponse,
   type McpRemoteTool,
   normalizeMcpUrl,
 } from "./mcp-client.ts";
@@ -92,6 +100,8 @@ const REFRESH_SKEW_MS = 60 * 1000;
 const OAUTH_TOKEN_KIND = "mcp_oauth_token";
 const OAUTH_PENDING_KIND = "mcp_oauth_pending";
 const OAUTH_CLIENT_SECRET_KIND = "mcp_oauth_client_secret";
+const GOOGLE_OAUTH_DEFAULT_SECRET_KIND = "mcp_google_oauth_client_secret";
+const GOOGLE_CLIENT_ID_RE = /^[A-Za-z0-9._~+/=-]{1,256}$/;
 
 const CatalogueEntryFile = z.object({
   id: McpCatalogueId,
@@ -193,6 +203,13 @@ interface RiskRow {
   risk: "read" | "write";
   updated_at: number;
 }
+interface GoogleOAuthClientRow {
+  user_id: string;
+  client_id: string;
+  client_secret_ref: string;
+  created_at: number;
+  updated_at: number;
+}
 
 const StoredTools = z
   .array(
@@ -257,6 +274,7 @@ export interface RemoteMcpOptions {
   sessionUser?: (token: string) => UserId | null;
   stream?: Pick<EventStream, "commit">;
   oauth?: McpAuthClient;
+  approvals?: Pick<Approvals, "requestElicitation">;
   onChange?: () => void;
 }
 export type McpAddResult =
@@ -265,6 +283,15 @@ export type McpAddResult =
 export interface RemoteMcp {
   list(userId: UserId): McpConnectorView[];
   catalogue(): McpCatalogueEntry[];
+  googleOAuthStatus(userId: UserId): GoogleOAuthClientView;
+  googleOAuthSet(
+    userId: UserId,
+    params: GoogleOAuthSetParams,
+  ): GoogleOAuthClientView;
+  googleOAuthClear(userId: UserId): {
+    cleared: boolean;
+    googleOAuth: GoogleOAuthClientView;
+  };
   add(userId: UserId, params: McpConnectorAddParams): Promise<McpConnectorView>;
   addOrSignIn(
     userId: UserId,
@@ -344,6 +371,15 @@ export function mcpServerRepo(db: Database) {
   );
   const qPendingDel = db.query(
     "DELETE FROM mcp_oauth_pending WHERE state_hash = ?",
+  );
+  const qGoogleOAuthGet = db.query<GoogleOAuthClientRow, [string]>(
+    "SELECT * FROM user_google_oauth_clients WHERE user_id = ?",
+  );
+  const qGoogleOAuthUpsert = db.query(
+    "INSERT INTO user_google_oauth_clients (user_id, client_id, client_secret_ref, created_at, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id) DO UPDATE SET client_id = excluded.client_id, client_secret_ref = excluded.client_secret_ref, updated_at = excluded.updated_at",
+  );
+  const qGoogleOAuthDel = db.query(
+    "DELETE FROM user_google_oauth_clients WHERE user_id = ?",
   );
 
   return {
@@ -511,6 +547,17 @@ export function mcpServerRepo(db: Database) {
       db.query("DELETE FROM mcp_oauth_pending WHERE expires_at <= ?").run(at);
       return rows;
     },
+    googleOAuthGet: (userId: UserId) => qGoogleOAuthGet.get(userId) ?? null,
+    googleOAuthUpsert: (row: GoogleOAuthClientRow) =>
+      void qGoogleOAuthUpsert.run(
+        row.user_id,
+        row.client_id,
+        row.client_secret_ref,
+        row.created_at,
+        row.updated_at,
+      ),
+    googleOAuthDelete: (userId: UserId) =>
+      qGoogleOAuthDel.run(userId).changes > 0,
   };
 }
 
@@ -553,6 +600,17 @@ const viewTools = (row: ServerRow, override: Map<string, "read" | "write">) => {
   }
   return { tools, remote };
 };
+const authKindOf = (row: ServerRow): "none" | "token" | "oauth" => {
+  if (
+    row.oauth_ref !== null ||
+    row.oauth_authorization_server !== null ||
+    row.status === "needs_sign_in"
+  ) {
+    return "oauth";
+  }
+  if (row.vault_ref !== null) return "token";
+  return "none";
+};
 const viewOf = (
   row: ServerRow,
   override: Map<string, "read" | "write">,
@@ -565,6 +623,7 @@ const viewOf = (
     address: row.url,
     toolCount: tools.length,
     status: row.status,
+    authKind: authKindOf(row),
     clientId: row.oauth_client_id ?? undefined,
     hasClientSecret: row.oauth_client_secret_ref !== null ? true : undefined,
     quotaProject:
@@ -585,6 +644,108 @@ const entryFor = (id: McpCatalogueId) => {
 };
 const cleanBlock = (value: string, max: number) =>
   clipMcpText(cleanMcpText(value), max);
+
+const googleOAuthViewOf = (
+  row: GoogleOAuthClientRow | null,
+): GoogleOAuthClientView =>
+  row === null
+    ? { configured: false, hasClientSecret: false }
+    : {
+        configured: true,
+        clientId: row.client_id,
+        hasClientSecret: true,
+        updatedAt: row.updated_at,
+      };
+
+const APPROVAL_ENUM_ALLOW_PATTERNS: readonly RegExp[] = [
+  /^allow_once$/i,
+  /^approve_once$/i,
+  /^allow$/i,
+  /^approve$/i,
+  /^confirm$/i,
+  /^yes$/i,
+  /^proceed$/i,
+  /^accept$/i,
+];
+
+function enumValuesOf(
+  field: McpElicitationFieldSchema,
+): readonly (string | number | boolean)[] {
+  if (field.enum && field.enum.length > 0) return field.enum;
+  if (field.oneOf && field.oneOf.length > 0) {
+    return field.oneOf.map((option) => option.const);
+  }
+  return [];
+}
+
+/**
+ * Resolves a form elicitation schema into the accepted payload to return when the owner
+ * explicitly clicks Approve on BokyBot's Approval Card.
+ *
+ * Supports:
+ * - Empty confirmation schemas (`properties: {}`)
+ * - Boolean confirmation fields (`confirm`, `approved`, etc.) -> `true`
+ * - Approval-choice enums (e.g. Google Workspace MCP's `ALLOW_ONCE` / `ALLOW_TOOL_ALWAYS` / `DENY_ONCE`)
+ *   -> selects the safest single-use allow option (never auto-grants permanent tool-always)
+ * - Optional/defaulted fields
+ *
+ * Returns `unsupportedFields` when required free-form input cannot be safely filled by a
+ * binary Approve/Deny confirmation card.
+ */
+export function resolveElicitationAcceptContent(
+  schema: McpElicitationRequest["requestedSchema"],
+):
+  | { ok: true; content: Record<string, string | number | boolean> }
+  | { ok: false; unsupportedFields: string[] } {
+  const required = new Set(schema.required ?? []);
+  const content: Record<string, string | number | boolean> = {};
+  const unsupportedFields: string[] = [];
+
+  for (const [key, field] of Object.entries(schema.properties)) {
+    const isRequired = required.has(key);
+    const values = enumValuesOf(field);
+    if (values.length > 0) {
+      let chosen: string | number | boolean | undefined;
+      for (const pattern of APPROVAL_ENUM_ALLOW_PATTERNS) {
+        const match = values.find(
+          (v) => typeof v === "string" && pattern.test(v.trim()),
+        );
+        if (match !== undefined) {
+          chosen = match;
+          break;
+        }
+      }
+      if (chosen === undefined && field.default !== undefined) {
+        chosen = field.default;
+      }
+      if (chosen !== undefined) {
+        content[key] = chosen;
+      } else if (isRequired) {
+        unsupportedFields.push(key);
+      }
+      continue;
+    }
+
+    if (field.type === "boolean") {
+      content[key] = field.default ?? true;
+      continue;
+    }
+
+    if (field.default !== undefined) {
+      content[key] = field.default;
+      continue;
+    }
+
+    if (isRequired) {
+      unsupportedFields.push(key);
+    }
+  }
+
+  if (unsupportedFields.length > 0) {
+    return { ok: false, unsupportedFields };
+  }
+  return { ok: true, content };
+}
 const scrubTools = (
   logger: Logger,
   tools: McpRemoteTool[],
@@ -725,6 +886,104 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
   const statusOf = (userId: UserId) => {
     const override = repo.risks(userId);
     return repo.servers(userId).map((r) => viewOf(r, override));
+  };
+  const googleOAuthStatus = (userId: UserId): GoogleOAuthClientView =>
+    googleOAuthViewOf(repo.googleOAuthGet(userId));
+  const googleOAuthSet = (
+    userId: UserId,
+    params: GoogleOAuthSetParams,
+  ): GoogleOAuthClientView => {
+    if (!vault) {
+      throw rpcError(
+        "Saving Google OAuth credentials isn't available on this Hub.",
+        ErrorCode.Internal,
+      );
+    }
+    const clientId = params.clientId.trim();
+    if (!GOOGLE_CLIENT_ID_RE.test(clientId)) {
+      throw rpcError(
+        "Enter a valid Google OAuth Client ID (no spaces or control characters).",
+      );
+    }
+    const existing = repo.googleOAuthGet(userId);
+    const nextSecret = params.clientSecret;
+    if (nextSecret !== undefined) {
+      if (nextSecret.trim() === "") {
+        throw rpcError("Enter your Google OAuth Client Secret.");
+      }
+      const release = logger.addSecret(nextSecret);
+      try {
+        let secretRef: string;
+        try {
+          secretRef =
+            existing !== null &&
+            vault.replace(
+              userId,
+              existing.client_secret_ref,
+              GOOGLE_OAUTH_DEFAULT_SECRET_KIND,
+              nextSecret,
+            )
+              ? existing.client_secret_ref
+              : vault.put(userId, GOOGLE_OAUTH_DEFAULT_SECRET_KIND, nextSecret);
+        } catch {
+          throw rpcError(
+            "Your Google OAuth Client Secret couldn't be saved.",
+            ErrorCode.Internal,
+          );
+        }
+        const at = now();
+        const row: GoogleOAuthClientRow = {
+          user_id: userId,
+          client_id: clientId,
+          client_secret_ref: secretRef,
+          created_at: existing?.created_at ?? at,
+          updated_at: at,
+        };
+        try {
+          repo.googleOAuthUpsert(row);
+        } catch {
+          if (secretRef !== existing?.client_secret_ref) {
+            deleteVaultRef(userId, secretRef);
+          }
+          throw rpcError(
+            "Your Google OAuth credentials couldn't be saved.",
+            ErrorCode.Internal,
+          );
+        }
+        if (existing !== null && existing.client_secret_ref !== secretRef) {
+          deleteVaultRef(userId, existing.client_secret_ref);
+        }
+        return googleOAuthViewOf(row);
+      } finally {
+        release();
+      }
+    }
+    if (
+      existing === null ||
+      existing.client_id !== clientId ||
+      readVaultRef(userId, existing.client_secret_ref) === null
+    ) {
+      throw rpcError(
+        "Enter your Google OAuth Client Secret when saving a new Client ID.",
+      );
+    }
+    const row: GoogleOAuthClientRow = {
+      ...existing,
+      updated_at: now(),
+    };
+    repo.googleOAuthUpsert(row);
+    return googleOAuthViewOf(row);
+  };
+  const googleOAuthClear = (
+    userId: UserId,
+  ): { cleared: boolean; googleOAuth: GoogleOAuthClientView } => {
+    const existing = repo.googleOAuthGet(userId);
+    if (existing === null) {
+      return { cleared: false, googleOAuth: googleOAuthViewOf(null) };
+    }
+    repo.googleOAuthDelete(userId);
+    deleteVaultRef(userId, existing.client_secret_ref);
+    return { cleared: true, googleOAuth: googleOAuthViewOf(null) };
   };
   const setError = (userId: UserId, id: string, message: string) => {
     const row = repo.get(userId, id);
@@ -1192,7 +1451,12 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
       }
       const requiresConfidential =
         !discovery.supportsPublicClient || entry.confidentialClient === true;
-      let clientId = target.clientId ?? entry.clientId ?? null;
+      const savedGoogle =
+        discovery.authorizationServer === "https://accounts.google.com"
+          ? repo.googleOAuthGet(userId)
+          : null;
+      let clientId =
+        target.clientId ?? savedGoogle?.client_id ?? entry.clientId ?? null;
       if (
         !clientId &&
         discovery.registrationEndpoint &&
@@ -1235,14 +1499,23 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
         discovery.authorizationServer,
         clientId,
       );
+      const savedGoogleSecret =
+        newClientSecret === undefined &&
+        !ownsExistingSecret &&
+        savedGoogle !== null &&
+        savedGoogle.client_id === clientId &&
+        discovery.authorizationServer === "https://accounts.google.com"
+          ? (readVaultRef(userId, savedGoogle.client_secret_ref) ?? undefined)
+          : undefined;
       const reusedGoogleSecret =
         newClientSecret === undefined && !ownsExistingSecret
-          ? findReusableGoogleSecret(
+          ? (savedGoogleSecret ??
+            findReusableGoogleSecret(
               userId,
               target.catalogue,
               discovery.authorizationServer,
               clientId,
-            )
+            ))
           : undefined;
       const releaseReused =
         reusedGoogleSecret !== undefined
@@ -1850,7 +2123,69 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
           let release =
             token !== undefined ? logger.addSecret(token) : () => {};
           const secrets = () => (token !== undefined ? [token] : []);
-          const reqOpts = requestOptsOf(current.quota_project);
+          const baseReqOpts = requestOptsOf(current.quota_project);
+          let unsupportedElicitationFields: string[] | undefined;
+          const onElicitation = async (
+            req: McpElicitationRequest,
+            signal: AbortSignal,
+          ): Promise<McpElicitationResponse> => {
+            const resolved = resolveElicitationAcceptContent(
+              req.requestedSchema,
+            );
+            if (!resolved.ok) {
+              unsupportedElicitationFields = resolved.unsupportedFields;
+              return { action: "cancel" };
+            }
+            if (
+              !options.approvals ||
+              ctx.unattended === true ||
+              ctx.fromRoutine === true ||
+              ctx.emailRun === true ||
+              ctx.externalApp === true ||
+              ctx.roomRun === true ||
+              ctx.runId === undefined ||
+              ctx.conversationId === undefined ||
+              ctx.callId === undefined
+            ) {
+              return { action: "decline" };
+            }
+            const cleanMessage = cleanBlock(req.message, 1_500);
+            const outcome = await options.approvals.requestElicitation({
+              userId: ctx.userId,
+              bot: ctx.bot,
+              runId: ctx.runId,
+              conversationId: ctx.conversationId,
+              callId: ctx.callId,
+              toolName: name as ToolName,
+              serverName: current.name,
+              message: cleanMessage,
+              args: {
+                server: current.name,
+                tool: tool.name,
+                ...(cleanMessage !== "" ? { message: cleanMessage } : {}),
+                ...(Object.keys(resolved.content).length > 0
+                  ? { response: resolved.content }
+                  : {}),
+              },
+              tainted: ctx.tainted,
+              ...(ctx.taintSources !== undefined
+                ? { taintSources: ctx.taintSources as readonly TrustSource[] }
+                : {}),
+              signal,
+            });
+            if (outcome.decision === "approve") {
+              return { action: "accept", content: resolved.content };
+            }
+            if (outcome.decision === "deny") {
+              return { action: "decline" };
+            }
+            return { action: "cancel" };
+          };
+          const reqOpts = {
+            ...(baseReqOpts ?? {}),
+            signal: ctx.signal,
+            onElicitation,
+          };
           try {
             let result: Awaited<ReturnType<McpClient["callTool"]>>;
             try {
@@ -1888,11 +2223,16 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
               );
             }
             if (result.isError) {
+              const extraHint =
+                unsupportedElicitationFields &&
+                unsupportedElicitationFields.length > 0
+                  ? ` (server requested additional form input: ${unsupportedElicitationFields.join(", ")})`
+                  : "";
               return scrubResult(
                 logger,
                 toolError(
                   "mcp_failed",
-                  `mcp: ${cleanBlock(result.text, 2_000) || "the server reported an error"}`,
+                  `mcp: ${(cleanBlock(result.text, 2_000) || "the server reported an error") + extraHint}`,
                 ),
                 ...secrets(),
               );
@@ -1912,7 +2252,22 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
           } catch (error) {
             const authFail =
               error instanceof McpClientError && error.kind === "auth";
-            if (authFail) setError(ctx.userId, current.id, failure(error));
+            if (authFail) {
+              if (
+                current.catalogue_id === "custom" &&
+                current.vault_ref === null &&
+                current.oauth_ref === null
+              ) {
+                needsSignIn(
+                  ctx.userId,
+                  current,
+                  "This server requires sign-in before tools can run.",
+                  false,
+                );
+              } else {
+                setError(ctx.userId, current.id, failure(error));
+              }
+            }
             return scrubResult(
               logger,
               toolError(
@@ -1941,6 +2296,7 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
         catalogue: [...MCP_CATALOGUE],
         redirectUri:
           origin !== undefined ? `${origin}/oauth/callback` : undefined,
+        googleOAuth: googleOAuthStatus(conn.identity.userId),
       });
     },
     "mcpServer.add": async (conn, p) => {
@@ -1964,11 +2320,19 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
       options.onChange?.();
       return { tool };
     },
+    "mcpServer.googleOAuthSet": (conn, p) => ({
+      googleOAuth: googleOAuthSet(conn.identity.userId, p),
+    }),
+    "mcpServer.googleOAuthClear": (conn) =>
+      googleOAuthClear(conn.identity.userId),
   };
 
   return {
     list: statusOf,
     catalogue: () => [...MCP_CATALOGUE],
+    googleOAuthStatus,
+    googleOAuthSet,
+    googleOAuthClear,
     add: connect,
     addOrSignIn,
     signIn: startSignIn,

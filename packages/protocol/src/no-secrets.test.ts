@@ -86,6 +86,7 @@ describe("no raw secrets in the contract (PR-34)", () => {
     // MCP). Sealed straight into the Secret Vault; never returned on views, events or logs.
     "ClientToHub mcpServer.add params .clientSecret",
     "ClientToHub mcpServer.signIn params .clientSecret",
+    "ClientToHub mcpServer.googleOAuthSet params .clientSecret",
     // GitHub / Forgejo account personal access tokens typed in Settings; stored in the
     // Secret Vault and never returned on views or events.
     "ClientToHub git.account.add params .token",

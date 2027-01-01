@@ -27,6 +27,7 @@ import {
   type ConnectorProviderView,
   type ConnectorView,
   GCP_PROJECT_ID_RE,
+  type GoogleOAuthClientView,
   isGoogleMcpCatalogue,
   MCP_CATALOGUE_SLUGS,
   type McpCatalogueEntry,
@@ -43,6 +44,11 @@ import {
   type GitAccountsClient,
   GitAccountsSection,
 } from "./GitAccountsSection.tsx";
+import {
+  GoogleOAuthGuideDialog,
+  GoogleOAuthSetupCard,
+  RedirectUriCopyBox,
+} from "./GoogleOAuthSection.tsx";
 
 export type ConnectorsPanelClient = Pick<
   HubClient,
@@ -67,7 +73,12 @@ export type ConnectorsPanelClient = Pick<
   Partial<
     Pick<
       HubClient,
-      "botList" | "botUpdate" | "composioPreset" | "composioRenameAccount"
+      | "botList"
+      | "botUpdate"
+      | "composioPreset"
+      | "composioRenameAccount"
+      | "mcpServerGoogleOAuthSet"
+      | "mcpServerGoogleOAuthClear"
     >
   > &
   Partial<GitAccountsClient> & {
@@ -89,6 +100,8 @@ export interface McpServersData {
   catalogue: readonly McpCatalogueEntry[];
   /** Hub's OAuth callback URL (`<publicOrigin>/oauth/callback`), when configured. */
   redirectUri?: string;
+  /** Caller's saved reusable Google OAuth client metadata (never its secret). */
+  googleOAuth?: GoogleOAuthClientView;
 }
 
 /** CN-09: the optional tile's own state, with the last toolkit search on screen. */
@@ -2241,12 +2254,14 @@ function McpServers({
   const [wantsClientSecret, setWantsClientSecret] = useState(false);
   const [showCustomOauth, setShowCustomOauth] = useState(false);
   const [copiedRedirect, setCopiedRedirect] = useState(false);
+  const [googleGuideOpen, setGoogleGuideOpen] = useState(false);
   const [editingCredsId, setEditingCredsId] = useState<ConnectorId | null>(
     null,
   );
   const [editClientId, setEditClientId] = useState("");
   const [editClientSecret, setEditClientSecret] = useState("");
   const [editQuotaProject, setEditQuotaProject] = useState("");
+  const [editNeedsSecret, setEditNeedsSecret] = useState(false);
   /** CN-01b: a sign-in is open in another tab; the event clears this. */
   const [waiting, setWaiting] = useState(false);
   const [confirming, setConfirming] = useState<ConnectorId | null>(null);
@@ -2259,6 +2274,9 @@ function McpServers({
           catalogue: result.catalogue,
           ...(result.redirectUri !== undefined
             ? { redirectUri: result.redirectUri }
+            : {}),
+          ...(result.googleOAuth !== undefined
+            ? { googleOAuth: result.googleOAuth }
             : {}),
         });
         setLoadError(undefined);
@@ -2284,6 +2302,9 @@ function McpServers({
           catalogue: result.catalogue,
           ...(result.redirectUri !== undefined
             ? { redirectUri: result.redirectUri }
+            : {}),
+          ...(result.googleOAuth !== undefined
+            ? { googleOAuth: result.googleOAuth }
             : {}),
         });
       },
@@ -2393,6 +2414,61 @@ function McpServers({
     }
   };
 
+  const saveGoogleOAuth = async (input: {
+    clientId: string;
+    clientSecret?: string;
+  }) => {
+    if (!client.mcpServerGoogleOAuthSet) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const result = await client.mcpServerGoogleOAuthSet(input);
+      setData((current) =>
+        current ? { ...current, googleOAuth: result.googleOAuth } : current,
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clearGoogleOAuth = async () => {
+    if (!client.mcpServerGoogleOAuthClear) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const result = await client.mcpServerGoogleOAuthClear();
+      setData((current) =>
+        current ? { ...current, googleOAuth: result.googleOAuth } : current,
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** 1-click Google preset connect using the caller's saved reusable Google OAuth client. */
+  const quickConnectGoogle = async (entry: McpCatalogueEntry) => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const result = await client.mcpServerSignIn({
+        catalogue: entry.id,
+        ...(entry.defaultAddress !== undefined
+          ? { address: entry.defaultAddress }
+          : {}),
+      });
+      openSignIn(result.authorizeUrl);
+    } catch (reason) {
+      setForm(entry.id);
+      setAddress(entry.defaultAddress ?? "");
+      setClientId(data?.googleOAuth?.clientId ?? "");
+      setClientSecret("");
+      setQuotaProject("");
+      setError(readProblem(reason, "the sign-in couldn't be started"));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   /** OAuth sign-in flow (BokyDo, official Google presets, or custom static OAuth). */
   const signIn = async (entry: McpCatalogueEntry) => {
     const trimmedQuota = quotaProject.trim();
@@ -2443,7 +2519,7 @@ function McpServers({
       if (
         entry.oauthOnly === true ||
         wants === "client_id" ||
-        (showCustomOauth && (clientId.trim() !== "" || clientSecret !== ""))
+        showCustomOauth
       ) {
         await signIn(entry);
         return;
@@ -2477,7 +2553,7 @@ function McpServers({
     }
   };
 
-  /** The connected tile's "Sign in again": reuses saved OAuth credentials unless updated. */
+  /** The connected tile's "Sign in again" / "Sign in with OAuth": reuses saved OAuth credentials unless updated. */
   const reconnect = async (
     id: ConnectorId,
     creds?: {
@@ -2520,8 +2596,34 @@ function McpServers({
         setEditClientId("");
         setEditClientSecret("");
         setEditQuotaProject("");
+        setEditNeedsSecret(false);
       }
     } catch (reason) {
+      if (reason instanceof RpcError) {
+        const errData =
+          reason.data && typeof reason.data === "object"
+            ? (reason.data as {
+                needsClientId?: unknown;
+                needsClientSecret?: unknown;
+              })
+            : {};
+        if (
+          errData.needsClientId === true ||
+          errData.needsClientSecret === true
+        ) {
+          const target = data?.servers.find((s) => s.id === id);
+          setEditingCredsId(id);
+          setEditClientId(
+            creds?.clientId ??
+              target?.clientId ??
+              data?.googleOAuth?.clientId ??
+              "",
+          );
+          setEditClientSecret("");
+          setEditQuotaProject(target?.quotaProject ?? "");
+          setEditNeedsSecret(errData.needsClientSecret === true);
+        }
+      }
       setError(readProblem(reason, "the sign-in couldn't be started"));
     } finally {
       setBusy(false);
@@ -2599,42 +2701,34 @@ function McpServers({
     }
   };
 
-  const redirectUriBox = () =>
-    data?.redirectUri !== undefined ? (
-      <div className="flex flex-col gap-1 rounded-card border border-border bg-bg/60 p-2 text-xs">
-        <span className="font-medium text-fg">Hub Redirect URI</span>
-        <div className="flex flex-wrap items-center gap-2">
-          <code
-            dir="ltr"
-            className="min-w-0 flex-1 break-all text-[11px] text-muted"
-          >
-            {visible(data.redirectUri)}
-          </code>
-          <button
-            type="button"
-            onClick={() => void copyRedirectUri()}
-            className="min-h-8 shrink-0 rounded-card border border-border px-2.5 text-xs text-fg hover:bg-surface-2"
-          >
-            {copiedRedirect ? "Copied" : "Copy Redirect URI"}
-          </button>
-        </div>
-      </div>
-    ) : (
-      <p className="rounded-card border border-border bg-bg/60 p-2 text-xs text-muted">
-        Hub public URL is not configured yet. Set{" "}
-        <code>BOKY_ALLOWED_ORIGINS</code> to your Hub's HTTPS origin before
-        signing in.
-      </p>
-    );
+  const redirectUriBox = () => (
+    <RedirectUriCopyBox
+      redirectUri={data?.redirectUri}
+      copied={copiedRedirect}
+      onCopy={() => void copyRedirectUri()}
+    />
+  );
 
   const connectedTile = (server: McpConnectorView) => {
     const entry = data?.catalogue.find((c) => c.id === server.catalogueId);
     const signedOut = server.status === "needs_sign_in";
+    const isCustom = server.catalogueId === "custom";
+    const isGoogleServer = isGoogleMcpCatalogue(server.catalogueId);
     const isConfidential =
       server.hasClientSecret === true || entry?.confidentialClient === true;
+    const canConfigureOAuth =
+      isConfidential || isCustom || server.authKind === "oauth";
     const supportsQuota =
       entry?.quotaProject === true || server.quotaProject !== undefined;
     const isEditingCreds = editingCredsId === server.id;
+    const editCanReuseSavedGoogle =
+      isGoogleServer &&
+      data?.googleOAuth?.configured === true &&
+      data.googleOAuth.clientId === editClientId.trim();
+    const editSecretRequired =
+      (isConfidential || editNeedsSecret) &&
+      !server.hasClientSecret &&
+      !editCanReuseSavedGoogle;
     return (
       <article
         key={server.id}
@@ -2674,6 +2768,9 @@ function McpServers({
           <p className="text-xs text-muted">
             {server.toolCount} {server.toolCount === 1 ? "tool" : "tools"} · off
             for every bot until ticked in its Tools
+            {isCustom && server.authKind === "none"
+              ? " · connected without sign-in"
+              : ""}
           </p>
         )}
         {!signedOut && server.status === "error" ? (
@@ -2692,14 +2789,32 @@ function McpServers({
               {busy ? "Opening…" : "Sign in again"}
             </button>
           ) : (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void refresh(server.id)}
-              className={quietClass}
-            >
-              {busy ? "Checking…" : "Refresh tools"}
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void refresh(server.id)}
+                className={quietClass}
+              >
+                {busy ? "Checking…" : "Refresh tools"}
+              </button>
+              {isCustom ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void reconnect(server.id)}
+                  className={
+                    server.authKind === "none" ? primaryClass : quietClass
+                  }
+                >
+                  {busy
+                    ? "Opening…"
+                    : server.authKind === "oauth"
+                      ? "Sign in again"
+                      : "Sign in with OAuth"}
+                </button>
+              ) : null}
+            </>
           )}
           {confirming === server.id ? (
             <>
@@ -2731,7 +2846,7 @@ function McpServers({
             </button>
           )}
         </div>
-        {isConfidential ? (
+        {canConfigureOAuth ? (
           isEditingCreds ? (
             <form
               className="mt-3 flex flex-col gap-2 rounded-card border border-border bg-bg/60 p-3"
@@ -2756,12 +2871,18 @@ function McpServers({
                 });
               }}
             >
+              {isCustom ? redirectUriBox() : null}
               <label className={labelClass}>
-                <span className="text-xs text-muted">OAuth Client ID</span>
+                <span className="text-xs text-muted">
+                  OAuth Client ID
+                  {isCustom && !editNeedsSecret
+                    ? " (optional for auto-registration)"
+                    : ""}
+                </span>
                 <input
                   type="text"
                   dir="ltr"
-                  required
+                  required={!isCustom || editNeedsSecret}
                   value={editClientId}
                   autoComplete="off"
                   spellCheck={false}
@@ -2769,17 +2890,38 @@ function McpServers({
                   className={inputClass}
                 />
               </label>
+              {isGoogleServer &&
+              data?.googleOAuth?.configured === true &&
+              data.googleOAuth.clientId !== undefined &&
+              data.googleOAuth.clientId !== editClientId.trim() ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditClientId(data.googleOAuth?.clientId ?? "");
+                    setEditClientSecret("");
+                  }}
+                  className="self-start text-xs text-muted underline"
+                >
+                  Use saved Google OAuth client
+                </button>
+              ) : null}
               <label className={labelClass}>
                 <span className="text-xs text-muted">
                   OAuth Client Secret
-                  {server.hasClientSecret ? " (leave blank to keep saved)" : ""}
+                  {server.hasClientSecret || editCanReuseSavedGoogle
+                    ? " (leave blank to keep saved)"
+                    : !editSecretRequired
+                      ? " (optional)"
+                      : ""}
                 </span>
                 <input
                   type="password"
-                  required={!server.hasClientSecret}
+                  required={editSecretRequired}
                   value={editClientSecret}
                   placeholder={
-                    server.hasClientSecret ? "Saved in Secret Vault" : ""
+                    server.hasClientSecret || editCanReuseSavedGoogle
+                      ? "Saved in Secret Vault"
+                      : "Sealed in Secret Vault"
                   }
                   autoComplete="new-password"
                   autoCorrect="off"
@@ -2838,6 +2980,7 @@ function McpServers({
                     setEditClientId("");
                     setEditClientSecret("");
                     setEditQuotaProject("");
+                    setEditNeedsSecret(false);
                   }}
                   className={quietClass}
                 >
@@ -2854,10 +2997,13 @@ function McpServers({
                 setEditClientId(server.clientId ?? "");
                 setEditClientSecret("");
                 setEditQuotaProject(server.quotaProject ?? "");
+                setEditNeedsSecret(false);
               }}
               className="mt-2 self-start text-xs text-muted underline"
             >
-              Update OAuth credentials
+              {isCustom && server.authKind !== "oauth"
+                ? "Configure OAuth credentials"
+                : "Update OAuth credentials"}
             </button>
           )
         ) : null}
@@ -2921,6 +3067,7 @@ function McpServers({
       s.hasClientSecret === true &&
       s.clientId !== undefined,
   );
+  const googleOAuthConfigured = data?.googleOAuth?.configured === true;
 
   const formTile = (entry: McpCatalogueEntry) => {
     const open = form === entry.id;
@@ -2934,12 +3081,14 @@ function McpServers({
     const canReuseGoogleSecret =
       isGoogle &&
       clientId.trim() !== "" &&
-      data?.servers.some(
-        (s) =>
-          isGoogleMcpCatalogue(s.catalogueId) &&
-          s.hasClientSecret === true &&
-          s.clientId === clientId.trim(),
-      ) === true;
+      ((data?.googleOAuth?.configured === true &&
+        data.googleOAuth.clientId === clientId.trim()) ||
+        data?.servers.some(
+          (s) =>
+            isGoogleMcpCatalogue(s.catalogueId) &&
+            s.hasClientSecret === true &&
+            s.clientId === clientId.trim(),
+        ) === true);
     const setupHref = externalUrl(entry.setupUrl);
     return (
       <article
@@ -3055,11 +3204,22 @@ function McpServers({
                   </p>
                 ) : null}
                 <label className={labelClass}>
-                  <span className="text-xs text-muted">Client ID</span>
+                  <span className="text-xs text-muted">
+                    Client ID
+                    {entry.id === "custom" &&
+                    showCustomOauth &&
+                    wants !== "client_id"
+                      ? " (optional for auto-registration)"
+                      : ""}
+                  </span>
                   <input
                     type="text"
                     dir="ltr"
-                    required
+                    required={
+                      isConfidentialPreset ||
+                      wants === "client_id" ||
+                      clientSecret !== ""
+                    }
                     value={clientId}
                     placeholder={
                       isGoogle
@@ -3236,6 +3396,40 @@ function McpServers({
               <Note text={entry.retentionNote} />
             ) : null}
           </form>
+        ) : isGoogle && googleOAuthConfigured ? (
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void quickConnectGoogle(entry)}
+              className={primaryClass}
+            >
+              {busy ? "Connecting…" : "Connect"}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => {
+                setForm(entry.id);
+                setAddress(entry.defaultAddress ?? "");
+                setToken("");
+                setClientId(
+                  data?.googleOAuth?.clientId ??
+                    savedGoogleClient?.clientId ??
+                    "",
+                );
+                setClientSecret("");
+                setQuotaProject("");
+                setWants("none");
+                setWantsClientSecret(false);
+                setShowCustomOauth(false);
+                setError(undefined);
+              }}
+              className={quietClass}
+            >
+              Options
+            </button>
+          </div>
         ) : (
           <button
             type="button"
@@ -3243,7 +3437,13 @@ function McpServers({
               setForm(entry.id);
               setAddress(entry.defaultAddress ?? "");
               setToken("");
-              setClientId(isGoogle ? (savedGoogleClient?.clientId ?? "") : "");
+              setClientId(
+                isGoogle
+                  ? (data?.googleOAuth?.clientId ??
+                      savedGoogleClient?.clientId ??
+                      "")
+                  : "",
+              );
               setClientSecret("");
               setQuotaProject("");
               setWants("none");
@@ -3317,22 +3517,42 @@ function McpServers({
         {custom ? formTile(custom) : null}
       </div>
       {googleEntries.length > 0 ? (
-        <div className="mt-2 flex min-w-0 flex-col gap-2">
+        <div className="mt-2 flex min-w-0 flex-col gap-3">
           <div>
             <h3 className="text-sm font-semibold">
               Google Workspace &amp; Colab (Official MCP)
             </h3>
             <p className="text-xs text-muted">
-              Connect Gmail, Calendar, Drive, Docs, Sheets, Tasks, and Google
-              Colab directly through Google's official MCP servers.
+              Connect Gmail, Calendar, Drive, Docs, Sheets, Slides, Chat, Tasks,
+              Contacts, and Google Colab directly through Google&apos;s official
+              MCP servers.
             </p>
           </div>
+          <GoogleOAuthSetupCard
+            googleOAuth={data.googleOAuth}
+            redirectUri={data.redirectUri}
+            copiedRedirect={copiedRedirect}
+            onCopyRedirect={() => void copyRedirectUri()}
+            guideOpen={googleGuideOpen}
+            onOpenGuide={() => setGoogleGuideOpen(true)}
+            busy={busy}
+            canSave={client.mcpServerGoogleOAuthSet !== undefined}
+            onSave={saveGoogleOAuth}
+            onClear={clearGoogleOAuth}
+          />
           <div className="grid min-w-0 gap-4 sm:grid-cols-2">
             {googleEntries.map((entry) => {
               const connected = googleServerById.get(entry.id);
               return connected ? connectedTile(connected) : formTile(entry);
             })}
           </div>
+          <GoogleOAuthGuideDialog
+            open={googleGuideOpen}
+            onClose={() => setGoogleGuideOpen(false)}
+            redirectUri={data.redirectUri}
+            copiedRedirect={copiedRedirect}
+            onCopyRedirect={() => void copyRedirectUri()}
+          />
         </div>
       ) : null}
     </section>

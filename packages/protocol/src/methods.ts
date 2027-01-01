@@ -76,6 +76,8 @@ import {
   ConnectorCatalogueEntry,
   ConnectorConnectParams,
   ConnectorView,
+  GoogleOAuthClientView,
+  GoogleOAuthSetParams,
   McpCatalogueEntry,
   McpConnectorAddParams,
   McpConnectorToolView,
@@ -2365,6 +2367,8 @@ export const ClientToHub = {
       catalogue: z.array(McpCatalogueEntry).max(24),
       /** Hub's OAuth callback URL (`<publicOrigin>/oauth/callback`), when configured. */
       redirectUri: z.string().max(2048).optional(),
+      /** Caller's saved reusable Google OAuth client metadata (never its secret). */
+      googleOAuth: GoogleOAuthClientView.optional(),
     }),
   ),
   /**
@@ -2414,6 +2418,26 @@ export const ClientToHub = {
       risk: z.enum(["read", "write"]),
     }),
     z.object({ tool: McpConnectorToolView }),
+  ),
+  /**
+   * Saves the caller's reusable Google OAuth Client ID and Client Secret (encrypted in the
+   * Secret Vault, strictly per user) so connecting any official Google Workspace or Colab MCP
+   * preset becomes 1-click without re-pasting credentials.
+   */
+  "mcpServer.googleOAuthSet": request(
+    GoogleOAuthSetParams,
+    z.object({ googleOAuth: GoogleOAuthClientView }),
+  ),
+  /**
+   * Clears the caller's saved reusable Google OAuth credentials and deletes the sealed vault
+   * secret. Existing connected Google MCP servers keep their own sealed copies until removed.
+   */
+  "mcpServer.googleOAuthClear": request(
+    z.object({}),
+    z.object({
+      cleared: z.boolean(),
+      googleOAuth: GoogleOAuthClientView,
+    }),
   ),
   /**
    * BE-01: the caller's AgentMail state: whether a key is saved, every bot of theirs with an

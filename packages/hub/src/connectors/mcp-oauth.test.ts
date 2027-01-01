@@ -534,7 +534,7 @@ function fakeGoogleWorkspaceMcp(opts?: {
 }
 
 describe("Google Workspace Official MCP presets and static confidential OAuth", () => {
-  test("catalogue defines all 6 official Google presets with expected slugs, endpoints, and scopes", () => {
+  test("catalogue defines all 10 official Google presets with expected slugs, endpoints, and scopes", () => {
     const expected: Array<[string, string, string]> = [
       ["google_gmail", "ggmail", "https://gmailmcp.googleapis.com/mcp/v1"],
       [
@@ -545,7 +545,10 @@ describe("Google Workspace Official MCP presets and static confidential OAuth", 
       ["google_drive", "gdrive", "https://drivemcp.googleapis.com/mcp/v1"],
       ["google_docs", "gdocs", "https://docsmcp.googleapis.com/mcp/v1"],
       ["google_sheets", "gsheets", "https://sheetsmcp.googleapis.com/mcp/v1"],
+      ["google_slides", "gslides", "https://slidesmcp.googleapis.com/mcp/v1"],
+      ["google_chat", "gchat", "https://chatmcp.googleapis.com/mcp/v1"],
       ["google_tasks", "gtasks", "https://tasksmcp.googleapis.com/mcp/v1"],
+      ["google_contacts", "gcontacts", "https://people.googleapis.com/mcp/v1"],
       ["google_colab", "gcolab", "https://colaboratory.googleapis.com/mcp"],
     ];
     for (const [id, slug, endpoint] of expected) {
@@ -1631,5 +1634,241 @@ describe("Google Workspace Official MCP presets and static confidential OAuth", 
       "dcr-public-list-client",
     );
     expect(remote.list(alice.user.id)).toHaveLength(0);
+  });
+
+  test("reusable per-user Google OAuth enables 1-click sign-in across Slides/Chat/Contacts, isolates users, masks secrets, and cleans up vault on clear", async () => {
+    const clientId = "reusable-12345.apps.googleusercontent.com";
+    const clientSecret = "GOCSPX-super-secret-reusable-999";
+    const overrideClientId = "override-999.apps.googleusercontent.com";
+    const overrideClientSecret = "GOCSPX-override-secret-777";
+    let clock = T0;
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const bob = seedTenant(storage, "bob", "member");
+    const logs: string[] = [];
+    const logger = createLogger({ level: "debug", sink: (l) => logs.push(l) });
+    const stream = createEventStream({
+      storage,
+      logger,
+      now: () => clock,
+      onEvents: () => {},
+    });
+    const vault = openVault({
+      db: storage.db,
+      dataDir: "/nonexistent/data",
+      key: {
+        secretFile: "/nonexistent/secret",
+        secretFileRequired: false,
+        envSecret: randomBytes(32).toString("base64"),
+      },
+      logger,
+      now: () => clock,
+    });
+    const quarantine = createQuarantine({
+      db: storage.db,
+      vault,
+      stream,
+      logger,
+      now: () => clock,
+    });
+    const items = createVaultItems({
+      db: storage.db,
+      vault,
+      stream,
+      audit: storage.audit,
+      quarantine,
+      logger,
+      now: () => clock,
+    });
+
+    const seenTokenBodies: string[] = [];
+    const fetchFn: PinnedFetch = async (url, init) => {
+      if (url.includes("/.well-known/oauth-protected-resource")) {
+        const resource = url.replace(
+          "/.well-known/oauth-protected-resource",
+          "",
+        );
+        return Response.json({
+          resource,
+          authorization_servers: ["https://accounts.google.com/"],
+          scopes_supported: [
+            "https://www.googleapis.com/auth/presentations",
+            "https://www.googleapis.com/auth/drive.file",
+            "https://www.googleapis.com/auth/drive.readonly",
+            "https://www.googleapis.com/auth/chat.spaces",
+            "https://www.googleapis.com/auth/chat.messages",
+            "https://www.googleapis.com/auth/chat.memberships.readonly",
+            "https://www.googleapis.com/auth/contacts.readonly",
+            "https://www.googleapis.com/auth/directory.readonly",
+            "https://www.googleapis.com/auth/userinfo.profile",
+          ],
+        });
+      }
+      if (
+        url ===
+          "https://accounts.google.com/.well-known/openid-configuration" ||
+        url ===
+          "https://accounts.google.com/.well-known/oauth-authorization-server"
+      ) {
+        return Response.json({
+          issuer: "https://accounts.google.com",
+          authorization_endpoint:
+            "https://accounts.google.com/o/oauth2/v2/auth",
+          token_endpoint: "https://oauth2.googleapis.com/token",
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: ["client_secret_post"],
+        });
+      }
+      if (url === "https://oauth2.googleapis.com/token") {
+        const raw = String(init?.body ?? "");
+        seenTokenBodies.push(raw);
+        const form = new URLSearchParams(raw);
+        const okMain =
+          form.get("client_id") === clientId &&
+          form.get("client_secret") === clientSecret;
+        const okOverride =
+          form.get("client_id") === overrideClientId &&
+          form.get("client_secret") === overrideClientSecret;
+        if (!okMain && !okOverride) {
+          return Response.json({ error: "invalid_client" }, { status: 401 });
+        }
+        return Response.json({
+          access_token: `ya29.tok_${seenTokenBodies.length}`,
+          refresh_token: `1//ref_${seenTokenBodies.length}`,
+          token_type: "Bearer",
+          expires_in: 3600,
+        });
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+        string,
+        unknown
+      >;
+      if (body.method === "initialize") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            protocolVersion: "2025-11-25",
+            capabilities: { tools: {} },
+            serverInfo: { name: "Google MCP" },
+          },
+        });
+      }
+      if (body.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (body.method === "tools/list") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            tools: [{ name: "list_items", inputSchema: { type: "object" } }],
+          },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const remote = createRemoteMcp({
+      db: storage.db,
+      items,
+      vault,
+      stream,
+      logger,
+      now: () => clock,
+      fetch: fetchFn,
+      lookup: publicLookup,
+      publicOrigin: () => HUB,
+      sessionUser: (t) => (t === ALICE_SESSION ? alice.user.id : null),
+    });
+
+    // Initially unconfigured for both Alice and Bob.
+    expect(remote.googleOAuthStatus(alice.user.id)).toEqual({
+      configured: false,
+      hasClientSecret: false,
+    });
+
+    // Alice saves her Google OAuth credentials once.
+    const saved = remote.googleOAuthSet(alice.user.id, {
+      clientId,
+      clientSecret,
+    });
+    expect(saved.configured).toBe(true);
+    expect(saved.clientId).toBe(clientId);
+    expect(saved.hasClientSecret).toBe(true);
+    expect(JSON.stringify(saved)).not.toContain(clientSecret);
+
+    // Bob is strictly isolated from Alice's saved credentials.
+    expect(remote.googleOAuthStatus(bob.user.id)).toEqual({
+      configured: false,
+      hasClientSecret: false,
+    });
+    await expect(
+      remote.signIn(bob.user.id, { catalogue: "google_slides" }),
+    ).rejects.toMatchObject({ code: -32602 });
+
+    // Alice connects Slides, Chat, and Contacts in 1 click (no clientId/clientSecret passed!).
+    for (const catalogue of [
+      "google_slides",
+      "google_chat",
+      "google_contacts",
+    ] as const) {
+      const started = await remote.signIn(alice.user.id, { catalogue });
+      const authUrl = new URL(started.authorizeUrl);
+      expect(authUrl.searchParams.get("client_id")).toBe(clientId);
+      const state = authUrl.searchParams.get("state") ?? "";
+      const cb = await remote.callback(
+        new Request(
+          `${HUB}/oauth/callback?code=ok_${catalogue}&state=${state}`,
+          {
+            headers: { cookie: `boky_session=${ALICE_SESSION}` },
+          },
+        ),
+      );
+      expect(cb.status).toBe(200);
+    }
+
+    const aliceServers = remote.list(alice.user.id);
+    expect(aliceServers.map((s) => s.catalogueId).sort()).toEqual([
+      "google_chat",
+      "google_contacts",
+      "google_slides",
+    ]);
+
+    // Updating same Client ID without secret preserves the sealed Vault secret.
+    clock += 1000;
+    const retained = remote.googleOAuthSet(alice.user.id, { clientId });
+    expect(retained.configured).toBe(true);
+    expect(retained.hasClientSecret).toBe(true);
+
+    // Per-connector override works without changing Alice's saved reusable client.
+    const overridden = await remote.signIn(alice.user.id, {
+      catalogue: "google_gmail",
+      clientId: overrideClientId,
+      clientSecret: overrideClientSecret,
+    });
+    expect(new URL(overridden.authorizeUrl).searchParams.get("client_id")).toBe(
+      overrideClientId,
+    );
+    expect(remote.googleOAuthStatus(alice.user.id).clientId).toBe(clientId);
+
+    // Clearing deletes the saved row and its sealed Vault secret.
+    const beforeRow = storage.db
+      .query<{ client_secret_ref: string }, [string]>(
+        "SELECT client_secret_ref FROM user_google_oauth_clients WHERE user_id = ?",
+      )
+      .get(alice.user.id);
+    expect(beforeRow?.client_secret_ref).toBeTruthy();
+
+    const cleared = remote.googleOAuthClear(alice.user.id);
+    expect(cleared).toEqual({
+      cleared: true,
+      googleOAuth: { configured: false, hasClientSecret: false },
+    });
+    expect(
+      vault.get(alice.user.id, beforeRow?.client_secret_ref ?? ""),
+    ).toBeNull();
+    expect(logs.join("\n")).not.toContain(clientSecret);
+    expect(logs.join("\n")).not.toContain(overrideClientSecret);
   });
 });

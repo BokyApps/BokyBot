@@ -462,3 +462,231 @@ describe("Sol's review of #504: an SSE answer on a stream that stays open", () =
     expect(calls).toBe(0);
   });
 });
+
+describe("MCP form elicitation compatibility", () => {
+  test("declares elicitation.form capability and handles interleaved SSE elicitation/create requests", async () => {
+    const seenMethods: string[] = [];
+    let initCapabilities: unknown;
+    let replyBody: Record<string, unknown> | undefined;
+    let replyHeaders: Record<string, string> = {};
+    let resolveReplyReceived!: () => void;
+    const replyReceived = new Promise<void>((r) => {
+      resolveReplyReceived = r;
+    });
+
+    const client = createMcpClient({
+      lookup: publicLookup,
+      timeoutMs: 80,
+      fetch: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+          string,
+          unknown
+        >;
+        const method =
+          typeof body.method === "string" ? body.method : "(reply)";
+        seenMethods.push(method);
+
+        if (method === "initialize") {
+          initCapabilities = (body.params as Record<string, unknown>)
+            ?.capabilities;
+          return Response.json(
+            {
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                protocolVersion: "2025-11-25",
+                capabilities: { tools: {} },
+                serverInfo: { name: "gmailmcp" },
+              },
+            },
+            { headers: { "mcp-session-id": "sess-elicit-1" } },
+          );
+        }
+        if (method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (method === "tools/call") {
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              const elicitEvent = `data: ${JSON.stringify({
+                jsonrpc: "2.0",
+                id: "elicit-42",
+                method: "elicitation/create",
+                params: {
+                  mode: "form",
+                  message: "Confirm sending email to bob@example.com?",
+                  requestedSchema: {
+                    type: "object",
+                    properties: {
+                      decision: {
+                        type: "string",
+                        enum: ["ALLOW_ONCE", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"],
+                      },
+                    },
+                    required: ["decision"],
+                  },
+                },
+              })}\n\n`;
+              controller.enqueue(encoder.encode(elicitEvent));
+              await replyReceived;
+              const finalEvent = `data: ${JSON.stringify({
+                jsonrpc: "2.0",
+                id: body.id,
+                result: {
+                  content: [{ type: "text", text: "Message sent" }],
+                  isError: false,
+                },
+              })}\n\n`;
+              controller.enqueue(encoder.encode(finalEvent));
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        if (body.id === "elicit-42") {
+          replyBody = body;
+          replyHeaders = Object.fromEntries(
+            Object.entries((init?.headers ?? {}) as Record<string, string>).map(
+              ([k, v]) => [k.toLowerCase(), v],
+            ),
+          );
+          resolveReplyReceived();
+          return new Response(null, { status: 202 });
+        }
+        return new Response("unexpected", { status: 400 });
+      },
+    });
+
+    const elicited: string[] = [];
+    const res = await client.callTool(
+      "https://gmailmcp.googleapis.com/mcp/v1",
+      TOKEN,
+      "send_message",
+      { to: "bob@example.com" },
+      {
+        onElicitation: async (req) => {
+          elicited.push(req.message);
+          // Pause longer than timeoutMs to verify idle timer pauses during human approval.
+          await Bun.sleep(110);
+          return { action: "accept", content: { decision: "ALLOW_ONCE" } };
+        },
+      },
+    );
+
+    expect(initCapabilities).toEqual({ elicitation: { form: {} } });
+    expect(elicited).toEqual(["Confirm sending email to bob@example.com?"]);
+    expect(replyBody).toEqual({
+      jsonrpc: "2.0",
+      id: "elicit-42",
+      result: { action: "accept", content: { decision: "ALLOW_ONCE" } },
+    });
+    expect(replyHeaders["mcp-session-id"]).toBe("sess-elicit-1");
+    expect(replyHeaders.authorization).toBe(`Bearer ${TOKEN}`);
+    expect(res).toEqual({ isError: false, text: "Message sent" });
+    expect(seenMethods).toContain("tools/call");
+  });
+
+  test("rejects unsupported elicitation mode and unknown server requests with standard JSON-RPC errors", async () => {
+    const replies: Record<string, unknown>[] = [];
+    let sentReplies = 0;
+    let resolveBoth!: () => void;
+    const bothReplied = new Promise<void>((r) => {
+      resolveBoth = r;
+    });
+
+    const client = createMcpClient({
+      lookup: publicLookup,
+      fetch: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+          string,
+          unknown
+        >;
+        if (body.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              protocolVersion: "2025-11-25",
+              capabilities: { tools: {} },
+              serverInfo: { name: "test" },
+            },
+          });
+        }
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (body.method === "tools/call") {
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: "req-unknown",
+                    method: "sampling/createMessage",
+                    params: {},
+                  })}\n\ndata: ${JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: "req-url-mode",
+                    method: "elicitation/create",
+                    params: { mode: "url", message: "Open URL" },
+                  })}\n\n`,
+                ),
+              );
+              await bothReplied;
+              controller.enqueue(
+                encoder.encode(
+                  `data: ${JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: body.id,
+                    result: { content: [{ type: "text", text: "done" }] },
+                  })}\n\n`,
+                ),
+              );
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        replies.push(body);
+        sentReplies += 1;
+        if (sentReplies >= 2) resolveBoth();
+        return new Response(null, { status: 202 });
+      },
+    });
+
+    const res = await client.callTool(
+      "https://mcp.example.com/mcp",
+      TOKEN,
+      "op",
+      {},
+    );
+    expect(res.text).toBe("done");
+    expect(replies).toEqual([
+      {
+        jsonrpc: "2.0",
+        id: "req-unknown",
+        error: {
+          code: -32601,
+          message: "Unsupported client request method: sampling/createMessage",
+        },
+      },
+      {
+        jsonrpc: "2.0",
+        id: "req-url-mode",
+        error: {
+          code: -32602,
+          message: "Unsupported elicitation mode: url.",
+        },
+      },
+    ]);
+  });
+});

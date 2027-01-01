@@ -32,6 +32,8 @@ export const MAX_MCP_BODY = 4 * 1024 * 1024;
 const MAX_TOOL_PAGES = 32;
 export const MAX_MCP_RESULT = 512 * 1024;
 export const MAX_SSE_EVENTS = 1_000;
+const MAX_ELICITATIONS_PER_CALL = 4;
+const MAX_ELICITATION_PROPERTIES = 32;
 
 export type McpClientErrorKind =
   | "auth"
@@ -108,9 +110,49 @@ export interface McpAuthProbe {
   resourceMetadata: string | null;
 }
 
+export interface McpElicitationFieldSchema {
+  type?: "string" | "number" | "integer" | "boolean";
+  title?: string;
+  description?: string;
+  enum?: readonly (string | number | boolean)[];
+  enumNames?: readonly string[];
+  oneOf?: readonly { const: string | number | boolean; title?: string }[];
+  default?: string | number | boolean;
+  format?: string;
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+}
+
+export interface McpElicitationRequest {
+  id: string | number;
+  mode: "form";
+  message: string;
+  requestedSchema: {
+    type: "object";
+    properties: Record<string, McpElicitationFieldSchema>;
+    required?: readonly string[];
+  };
+}
+
+export type McpElicitationResponse =
+  | { action: "accept"; content: Record<string, string | number | boolean> }
+  | { action: "decline" }
+  | { action: "cancel" };
+
+export type McpElicitationHandler = (
+  request: McpElicitationRequest,
+  signal: AbortSignal,
+) => Promise<McpElicitationResponse>;
+
 export interface McpRequestOptions {
   /** Validated Google Cloud Project ID sent via the `x-goog-user-project` header. */
   quotaProject?: string;
+  /** Optional interactive handler for MCP form elicitation (`elicitation/create`) requests. */
+  onElicitation?: McpElicitationHandler;
+  /** Optional caller abort signal (for example, the active run's AbortSignal). */
+  signal?: AbortSignal;
 }
 
 export interface McpClient {
@@ -226,6 +268,42 @@ const TextPart = z.object({
   type: z.literal("text"),
   text: z.string().max(MAX_MCP_RESULT),
 });
+const ElicitationPrimitive = z.union([z.string(), z.number(), z.boolean()]);
+const ElicitationField = z
+  .object({
+    type: z.enum(["string", "number", "integer", "boolean"]).optional(),
+    title: z.string().max(256).optional(),
+    description: z.string().max(1000).optional(),
+    enum: z.array(ElicitationPrimitive).max(64).optional(),
+    enumNames: z.array(z.string().max(256)).max(64).optional(),
+    oneOf: z
+      .array(
+        z.object({
+          const: ElicitationPrimitive,
+          title: z.string().max(256).optional(),
+        }),
+      )
+      .max(64)
+      .optional(),
+    default: ElicitationPrimitive.optional(),
+    format: z.string().max(64).optional(),
+    minimum: z.number().optional(),
+    maximum: z.number().optional(),
+    minLength: z.number().int().optional(),
+    maxLength: z.number().int().optional(),
+  })
+  .passthrough();
+const ElicitationParams = z.object({
+  mode: z.string().max(32).optional(),
+  message: z.string().max(4000).default(""),
+  requestedSchema: z
+    .object({
+      type: z.literal("object"),
+      properties: z.record(z.string().max(128), ElicitationField).default({}),
+      required: z.array(z.string().max(128)).max(64).optional(),
+    })
+    .optional(),
+});
 
 const STREAM_ERRORS = {
   timeout: () => new McpClientError("timeout"),
@@ -239,8 +317,16 @@ interface JsonRpcAnswer {
   error?: { code?: unknown; message?: unknown };
 }
 
+interface JsonRpcServerRequest {
+  id: string | number;
+  method: string;
+  params: unknown;
+}
+
 function asAnswer(value: unknown): JsonRpcAnswer | null {
   if (!isRecord(value) || value.jsonrpc !== "2.0") return null;
+  // A JSON-RPC message with a `method` is a server-initiated request or notification, not an answer.
+  if (typeof value.method === "string") return null;
   const id =
     typeof value.id === "number" ||
     typeof value.id === "string" ||
@@ -257,26 +343,115 @@ function asAnswer(value: unknown): JsonRpcAnswer | null {
   };
 }
 
-function answerIn(event: string, id: number): unknown {
+function asServerRequest(value: unknown): JsonRpcServerRequest | null {
+  if (!isRecord(value) || value.jsonrpc !== "2.0") return null;
+  if (typeof value.method !== "string" || value.method === "") return null;
+  if (typeof value.id !== "number" && typeof value.id !== "string") return null;
+  return {
+    id: value.id,
+    method: value.method,
+    params: value.params,
+  };
+}
+
+function parseSseMessages(event: string): unknown[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(event) as unknown;
   } catch {
-    return undefined;
+    return [];
   }
-  for (const candidate of Array.isArray(parsed) ? parsed : [parsed]) {
+  return Array.isArray(parsed) ? parsed : [parsed];
+}
+
+function answerIn(event: string, id: number): unknown {
+  for (const candidate of parseSseMessages(event)) {
     const answer = asAnswer(candidate);
     if (answer !== null && answer.id === id) return candidate;
   }
   return undefined;
 }
 
-/** Streams an SSE answer and cancels the rest of the stream upon finding `id`. */
+function parseElicitationRequest(
+  req: JsonRpcServerRequest,
+):
+  | { ok: true; request: McpElicitationRequest }
+  | { ok: false; reason: string } {
+  const parsed = ElicitationParams.safeParse(req.params ?? {});
+  if (!parsed.success) {
+    return { ok: false, reason: "Invalid elicitation parameters." };
+  }
+  const mode = parsed.data.mode ?? "form";
+  if (mode !== "form") {
+    return {
+      ok: false,
+      reason: `Unsupported elicitation mode: ${mode}.`,
+    };
+  }
+  const schema = parsed.data.requestedSchema ?? {
+    type: "object" as const,
+    properties: {},
+  };
+  const keys = Object.keys(schema.properties);
+  if (keys.length > MAX_ELICITATION_PROPERTIES) {
+    return { ok: false, reason: "Too many elicitation fields." };
+  }
+  const cleanProps: Record<string, McpElicitationFieldSchema> = {};
+  for (const key of keys) {
+    const raw = schema.properties[key];
+    if (!raw) continue;
+    cleanProps[key] = {
+      ...(raw.type !== undefined ? { type: raw.type } : {}),
+      ...(raw.title !== undefined ? { title: raw.title } : {}),
+      ...(raw.description !== undefined
+        ? { description: raw.description }
+        : {}),
+      ...(raw.enum !== undefined ? { enum: raw.enum } : {}),
+      ...(raw.enumNames !== undefined ? { enumNames: raw.enumNames } : {}),
+      ...(raw.oneOf !== undefined
+        ? {
+            oneOf: raw.oneOf.map((option) => ({
+              const: option.const,
+              ...(option.title !== undefined ? { title: option.title } : {}),
+            })),
+          }
+        : {}),
+      ...(raw.default !== undefined ? { default: raw.default } : {}),
+      ...(raw.format !== undefined ? { format: raw.format } : {}),
+      ...(raw.minimum !== undefined ? { minimum: raw.minimum } : {}),
+      ...(raw.maximum !== undefined ? { maximum: raw.maximum } : {}),
+      ...(raw.minLength !== undefined ? { minLength: raw.minLength } : {}),
+      ...(raw.maxLength !== undefined ? { maxLength: raw.maxLength } : {}),
+    };
+  }
+  return {
+    ok: true,
+    request: {
+      id: req.id,
+      mode: "form",
+      message: parsed.data.message,
+      requestedSchema: {
+        type: "object",
+        properties: cleanProps,
+        ...(schema.required !== undefined ? { required: schema.required } : {}),
+      },
+    },
+  };
+}
+
+/**
+ * Streams an SSE answer, dispatching any interleaved server->client JSON-RPC requests
+ * (such as `elicitation/create`) before returning the response matching `id`.
+ * The per-chunk idle timeout pauses while `onServerRequest` is running so interactive
+ * human confirmations are governed by `outerSignal` rather than the short network timeout.
+ */
 async function readSseAnswer(
   response: Response,
   max: number,
-  signal: AbortSignal,
+  idleTimeoutMs: number,
   id: number,
+  outerSignal?: AbortSignal,
+  onServerRequest?: (req: JsonRpcServerRequest) => Promise<void>,
 ): Promise<unknown> {
   if (!response.body) throw new McpClientError("invalid");
   const reader = response.body.getReader();
@@ -286,19 +461,32 @@ async function readSseAnswer(
   let pending = "";
   let data: string[] = [];
 
-  const finishEvent = (): unknown => {
+  const handleEvent = async (event: string): Promise<unknown> => {
+    for (const candidate of parseSseMessages(event)) {
+      const answer = asAnswer(candidate);
+      if (answer !== null && answer.id === id) return candidate;
+      const serverReq = asServerRequest(candidate);
+      if (serverReq !== null && onServerRequest) {
+        await onServerRequest(serverReq);
+      }
+    }
+    return undefined;
+  };
+
+  const finishEvent = async (): Promise<unknown> => {
     if (data.length === 0) return undefined;
     const event = data.join("\n");
     data = [];
     if (++events > MAX_SSE_EVENTS) throw new McpClientError("too_large");
-    return answerIn(event, id);
+    return handleEvent(event);
   };
-  const takeLines = (final: boolean): unknown => {
+
+  const takeLines = async (final: boolean): Promise<unknown> => {
     const lines = pending.split(RE_LINE_SPLIT);
     pending = final ? "" : (lines.pop() ?? "");
     for (const line of lines) {
       if (line === "") {
-        const answer = finishEvent();
+        const answer = await finishEvent();
         if (answer !== undefined) return answer;
       } else if (line.startsWith("data:")) {
         data.push(line.slice(5).replace(/^ /, ""));
@@ -306,25 +494,51 @@ async function readSseAnswer(
     }
     return final ? finishEvent() : undefined;
   };
+
+  const readChunkWithTimeout = async () => {
+    if (outerSignal?.aborted) throw new McpClientError("timeout");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onOuterAbort: (() => void) | undefined;
+    try {
+      return await new Promise<Awaited<ReturnType<typeof reader.read>>>(
+        (resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(new McpClientError("timeout"));
+          }, idleTimeoutMs);
+          if (outerSignal) {
+            onOuterAbort = () => reject(new McpClientError("timeout"));
+            outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+          }
+          reader.read().then(resolve, reject);
+        },
+      );
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (outerSignal && onOuterAbort) {
+        outerSignal.removeEventListener("abort", onOuterAbort);
+      }
+    }
+  };
+
   try {
     for (;;) {
-      const { done, value } = await reader.read();
-      if (signal.aborted) throw new McpClientError("timeout");
+      const { done, value } = await readChunkWithTimeout();
+      if (outerSignal?.aborted) throw new McpClientError("timeout");
       if (done) {
         pending += decoder.decode();
-        const answer = takeLines(true);
+        const answer = await takeLines(true);
         if (answer !== undefined) return answer;
         throw new McpClientError("invalid");
       }
       total += value.byteLength;
       if (total > max) throw new McpClientError("too_large");
       pending += decoder.decode(value, { stream: true });
-      const answer = takeLines(false);
+      const answer = await takeLines(false);
       if (answer !== undefined) return answer;
     }
   } catch (error) {
     if (error instanceof McpClientError) throw error;
-    throw new McpClientError(signal.aborted ? "timeout" : "unreachable");
+    throw new McpClientError(outerSignal?.aborted ? "timeout" : "unreachable");
   } finally {
     void reader.cancel().catch(() => {});
   }
@@ -356,6 +570,8 @@ interface State {
   host: string;
   token: string | undefined;
   quotaProject: string | undefined;
+  onElicitation: McpElicitationHandler | undefined;
+  outerSignal: AbortSignal | undefined;
   sessionId: string | undefined;
   protocolVersion: McpProtocolVersion | undefined;
   nextId: number;
@@ -363,7 +579,11 @@ interface State {
 
 const INIT_PARAMS = {
   protocolVersion: MCP_OFFERED_VERSION,
-  capabilities: {},
+  capabilities: {
+    elicitation: {
+      form: {},
+    },
+  },
   clientInfo: { name: "BokyBot", version: "0.1" },
 };
 
@@ -407,24 +627,45 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
     signal: AbortSignal,
   ): Promise<Response> {
     const addresses = await reachable(url, host);
+    if (signal.aborted) throw new McpClientError("timeout");
     try {
-      return await pinnedSend(
-        url,
-        {
-          method: "POST",
-          headers: {
-            accept: "application/json, text/event-stream",
-            "content-type": "application/json",
-            "user-agent": "BokyBot/0.1 (mcp)",
-            ...headers,
+      const response = await new Promise<Response>((resolve, reject) => {
+        const onAbort = () => reject(new McpClientError("timeout"));
+        signal.addEventListener("abort", onAbort, { once: true });
+        pinnedSend(
+          url,
+          {
+            method: "POST",
+            headers: {
+              accept: "application/json, text/event-stream",
+              "content-type": "application/json",
+              "user-agent": "BokyBot/0.1 (mcp)",
+              ...headers,
+            },
+            body: JSON.stringify(body),
+            signal,
           },
-          body: JSON.stringify(body),
-          signal,
-        },
-        addresses,
-        fetchFn,
-      );
-    } catch {
+          addresses,
+          fetchFn,
+        ).then(
+          (res) => {
+            signal.removeEventListener("abort", onAbort);
+            if (signal.aborted) {
+              cancelBody(res);
+              reject(new McpClientError("timeout"));
+              return;
+            }
+            resolve(res);
+          },
+          (err) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        );
+      });
+      return response;
+    } catch (error) {
+      if (error instanceof McpClientError) throw error;
       throw new McpClientError(signal.aborted ? "timeout" : "unreachable");
     }
   }
@@ -454,6 +695,119 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
     });
   }
 
+  function requestHeaders(state: State): Record<string, string> {
+    return {
+      ...(state.token !== undefined
+        ? authHeader === "authorization"
+          ? { authorization: `Bearer ${state.token}` }
+          : { [authHeader]: state.token }
+        : {}),
+      ...(state.quotaProject !== undefined
+        ? { "x-goog-user-project": state.quotaProject }
+        : {}),
+      ...(state.sessionId !== undefined
+        ? { "mcp-session-id": state.sessionId }
+        : {}),
+      ...(state.protocolVersion !== undefined
+        ? { "mcp-protocol-version": state.protocolVersion }
+        : {}),
+    };
+  }
+
+  async function withLinkedTimeout<T>(
+    outerSignal: AbortSignal | undefined,
+    fn: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    if (outerSignal?.aborted) throw new McpClientError("timeout");
+    return withTimeout(timeoutMs, async (timeoutSignal) => {
+      if (!outerSignal) return fn(timeoutSignal);
+      const controller = new AbortController();
+      const abort = () => controller.abort();
+      timeoutSignal.addEventListener("abort", abort, { once: true });
+      outerSignal.addEventListener("abort", abort, { once: true });
+      try {
+        return await fn(controller.signal);
+      } finally {
+        timeoutSignal.removeEventListener("abort", abort);
+        outerSignal.removeEventListener("abort", abort);
+      }
+    });
+  }
+
+  async function postClientReply(
+    state: State,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    await withLinkedTimeout(state.outerSignal, async (signal) => {
+      const reply = await postRpc(
+        state.url,
+        state.host,
+        requestHeaders(state),
+        payload,
+        signal,
+      );
+      cancelBody(reply);
+      if (reply.status === 202 || reply.ok) return;
+      throwHttpStatus(reply.status);
+    });
+  }
+
+  async function handleServerRequest(
+    state: State,
+    req: JsonRpcServerRequest,
+    elicitationsUsed: { count: number },
+  ): Promise<void> {
+    if (req.method !== "elicitation/create") {
+      await postClientReply(state, {
+        jsonrpc: "2.0",
+        id: req.id,
+        error: {
+          code: -32601,
+          message: `Unsupported client request method: ${req.method}`,
+        },
+      });
+      return;
+    }
+    if (elicitationsUsed.count >= MAX_ELICITATIONS_PER_CALL) {
+      await postClientReply(state, {
+        jsonrpc: "2.0",
+        id: req.id,
+        result: { action: "decline" },
+      });
+      return;
+    }
+    elicitationsUsed.count += 1;
+    const parsed = parseElicitationRequest(req);
+    if (!parsed.ok) {
+      await postClientReply(state, {
+        jsonrpc: "2.0",
+        id: req.id,
+        error: { code: -32602, message: parsed.reason },
+      });
+      return;
+    }
+    let response: McpElicitationResponse;
+    if (!state.onElicitation) {
+      response = { action: "decline" };
+    } else {
+      const signal = state.outerSignal ?? new AbortController().signal;
+      try {
+        response = await state.onElicitation(parsed.request, signal);
+      } catch {
+        response = { action: "cancel" };
+      }
+    }
+    const result =
+      response.action === "accept"
+        ? { action: "accept", content: response.content }
+        : { action: response.action };
+    await postClientReply(state, {
+      jsonrpc: "2.0",
+      id: req.id,
+      result,
+    });
+  }
+
   async function send<T>(
     state: State,
     id: number | null,
@@ -462,71 +816,67 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
     parse: (result: unknown) => T,
     expectsAnswer: boolean,
   ): Promise<T> {
-    return withTimeout(timeoutMs, async (signal) => {
-      const headers: Record<string, string> = {
-        ...(state.token !== undefined
-          ? authHeader === "authorization"
-            ? { authorization: `Bearer ${state.token}` }
-            : { [authHeader]: state.token }
-          : {}),
-        ...(state.quotaProject !== undefined
-          ? { "x-goog-user-project": state.quotaProject }
-          : {}),
-        ...(state.sessionId !== undefined
-          ? { "mcp-session-id": state.sessionId }
-          : {}),
-        ...(state.protocolVersion !== undefined
-          ? { "mcp-protocol-version": state.protocolVersion }
-          : {}),
-      };
-      const response = await postRpc(
+    const response = await withLinkedTimeout(state.outerSignal, (signal) =>
+      postRpc(
         state.url,
         state.host,
-        headers,
+        requestHeaders(state),
         { jsonrpc: "2.0", ...(id !== null ? { id } : {}), method, params },
         signal,
+      ),
+    );
+    if (response.status === 202 && !expectsAnswer) {
+      cancelBody(response);
+      return parse(undefined);
+    }
+    if (!response.ok || (response.status >= 300 && response.status < 400)) {
+      cancelBody(response);
+      throwHttpStatus(response.status);
+    }
+    const returnedSession = response.headers.get("mcp-session-id");
+    if (returnedSession && !hasCtrl(returnedSession)) {
+      state.sessionId = returnedSession.slice(0, 200);
+    }
+    if (!expectsAnswer) {
+      cancelBody(response);
+      return parse(undefined);
+    }
+    const type = (response.headers.get("content-type") ?? "")
+      .split(";")[0]
+      ?.trim()
+      .toLowerCase();
+    const cap = method === "tools/call" ? MAX_MCP_RESULT : MAX_MCP_BODY;
+    let answer: unknown;
+    if (type === "text/event-stream") {
+      const elicitationsUsed = { count: 0 };
+      answer = await readSseAnswer(
+        response,
+        cap,
+        timeoutMs,
+        id as number,
+        state.outerSignal,
+        method === "tools/call"
+          ? (req) => handleServerRequest(state, req, elicitationsUsed)
+          : undefined,
       );
-      if (response.status === 202 && !expectsAnswer) {
-        cancelBody(response);
-        return parse(undefined);
+    } else {
+      const text = await withLinkedTimeout(state.outerSignal, (signal) =>
+        readStreamText(response, cap, signal, STREAM_ERRORS),
+      );
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text) as unknown;
+      } catch {
+        throw new McpClientError("invalid");
       }
-      if (!response.ok || (response.status >= 300 && response.status < 400)) {
-        cancelBody(response);
-        throwHttpStatus(response.status);
-      }
-      const returnedSession = response.headers.get("mcp-session-id");
-      if (returnedSession && !hasCtrl(returnedSession)) {
-        state.sessionId = returnedSession.slice(0, 200);
-      }
-      if (!expectsAnswer) {
-        cancelBody(response);
-        return parse(undefined);
-      }
-      const type = (response.headers.get("content-type") ?? "")
-        .split(";")[0]
-        ?.trim()
-        .toLowerCase();
-      const cap = method === "tools/call" ? MAX_MCP_RESULT : MAX_MCP_BODY;
-      let answer: unknown;
-      if (type === "text/event-stream") {
-        answer = await readSseAnswer(response, cap, signal, id as number);
-      } else {
-        const text = await readStreamText(response, cap, signal, STREAM_ERRORS);
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(text) as unknown;
-        } catch {
-          throw new McpClientError("invalid");
-        }
-        const candidates = Array.isArray(parsed) ? parsed : [parsed];
-        answer = candidates.find((c) => asAnswer(c)?.id === id);
-        if (answer === undefined) throw new McpClientError("invalid");
-      }
-      const message = asAnswer(answer);
-      if (message === null) throw new McpClientError("invalid");
-      if (message.error !== undefined) throw new McpClientError("server");
-      return parse(message.result);
-    });
+      const candidates = Array.isArray(parsed) ? parsed : [parsed];
+      answer = candidates.find((c) => asAnswer(c)?.id === id);
+      if (answer === undefined) throw new McpClientError("invalid");
+    }
+    const message = asAnswer(answer);
+    if (message === null) throw new McpClientError("invalid");
+    if (message.error !== undefined) throw new McpClientError("server");
+    return parse(message.result);
   }
 
   const request = <T>(
@@ -625,6 +975,8 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
       host: bareHost(parsed.hostname),
       token,
       quotaProject,
+      onElicitation: opts?.onElicitation,
+      outerSignal: opts?.signal,
       sessionId: undefined,
       protocolVersion: undefined,
       nextId: 1,

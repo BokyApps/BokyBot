@@ -190,25 +190,30 @@ connection until you do; nothing else is lost.
 
 ## Google Workspace & Colab (Official MCP)
 
-BokyBot includes ready-made presets under **MCP servers** for Google's six official Workspace MCP servers (**Google Gmail**, **Google Calendar**, **Google Drive**, **Google Docs**, **Google Sheets**, and **Google Tasks**) plus Google's official hosted **Google Colab** MCP server (`https://colaboratory.googleapis.com/mcp`). Google requires AI agents to use the official Workspace MCP servers starting February 1, 2027.
+BokyBot includes ready-made presets under **MCP servers** for Google's nine official Workspace MCP servers (**Google Gmail**, **Google Calendar**, **Google Drive**, **Google Docs**, **Google Sheets**, **Google Slides**, **Google Chat**, **Google Tasks**, and **Google Contacts / People**) plus Google's official hosted **Google Colab** MCP server (`https://colaboratory.googleapis.com/mcp`). Google requires AI agents to use the official Workspace MCP servers starting February 1, 2027.
 
-### Google Workspace presets
+### Save Google OAuth once, then 1-click Connect
 
-1. Open Google Cloud Console → **APIs & Services → Credentials** and create an OAuth 2.0 **Web application** client.
-2. Enable **“Use this client for an AI-powered agent”** (Personal Mode on Google's free Standard Tier — up to 5,000 requests/day).
-3. Copy BokyBot's **Redirect URI** shown on the preset card and add it under **Authorized redirect URIs**.
-4. Enable the matching Google Workspace MCP server (for example `gmailmcp.googleapis.com`) in your Google Cloud project.
-5. Paste your **Client ID** and **Client Secret** into the preset tile and press **Sign in with Google**.
+At the top of **Google Workspace & Colab (Official MCP)**, BokyBot lets each user save their Google OAuth **Client ID** and **Client Secret** once (strictly per user, sealed in your [[bokybot-vault]], never returned in plaintext after saving). Click the **`?`** help button next to the setup card to open the interactive step-by-step setup guide with direct Google Cloud Console links and a one-click **Copy Redirect URI** button:
+
+1. Create or pick a free Google Cloud project.
+2. Open **Google Auth Platform → Audience** and pick **Personal Mode** (for personal `@gmail.com` — free Standard Tier up to 5,000 requests/day per app, no billing card, no app verification, no 7-day token expiry) or **Internal** (one project for a company Google Workspace domain).
+3. Open **Google Auth Platform → Clients**, create an OAuth 2.0 **Web application** client, turn on **“Use this client for an AI-powered agent”**, and add BokyBot's **Redirect URI** under **Authorized redirect URIs**.
+4. Enable the official Google MCP services you plan to connect (such as `gmailmcp.googleapis.com`, `calendarmcp.googleapis.com`, `drivemcp.googleapis.com`, `docsmcp.googleapis.com`, `sheetsmcp.googleapis.com`, `slidesmcp.googleapis.com`, `chatmcp.googleapis.com`, `tasksmcp.googleapis.com`, `people.googleapis.com`, or `colaboratory.googleapis.com`).
+5. Paste your **Client ID** and **Client Secret** once in BokyBot and press **Save Google OAuth**. Every Google app tile below switches to a 1-click **Connect** button (with an **Options** button if you ever want per-connector overrides or Colab's optional Quota Project ID).
+
+### Interactive confirmations (MCP form elicitation)
+
+BokyBot's MCP client declares MCP form elicitation support (`capabilities.elicitation.form`) and handles `elicitation/create` requests over Streamable HTTP SSE streams. When an official Google Workspace MCP tool (such as sending Gmail on `/mcp/v1`) requests interactive confirmation, BokyBot pauses the tool call and presents a standard inline approval card in chat — approving sends `{ action: "accept" }` (picking single-use `ALLOW_ONCE` rather than permanent always-allow), while denying or unattended runs decline safely.
 
 ### Google Colab preset
 
 **Google Colab** lets your bots check your Colab tier and GPU/TPU availability, manage cloud runtimes and Jupyter sessions, and run Python code headlessly on Google Colab through `https://colaboratory.googleapis.com/mcp`.
 
-Because Google's hosted remote MCP servers do not support Dynamic Client Registration (DCR) or Client ID Metadata Documents (CIMD), self-hosted clients like BokyBot need a Google OAuth 2.0 Web client from any free Google Cloud project (no billing account or credit card required; compute comes from your personal Colab Free, Pro, or Pro+ tier):
+Because Google's hosted remote MCP servers do not support Dynamic Client Registration (DCR) or Client ID Metadata Documents (CIMD), self-hosted clients like BokyBot use your saved Google OAuth 2.0 Web client from any free Google Cloud project (no billing account or credit card required; compute comes from your personal Colab Free, Pro, or Pro+ tier):
 
-1. Open Google Cloud Console → **APIs & Services → Credentials** and create (or reuse) an OAuth 2.0 **Web application** client with BokyBot's **Redirect URI** listed under **Authorized redirect URIs**.
-2. Enable the Google Colab API (`colaboratory.googleapis.com`) in that Google Cloud project. Colab does **not** require Cloud IAM roles such as `roles/mcp.toolUser`.
-3. Paste your **Client ID** and **Client Secret** (if you already connected another official Google preset with the same Client ID, you can leave Client Secret blank to reuse your saved secret) and press **Sign in with Google**. Leave **Advanced: Google Cloud Quota Project ID** blank unless you explicitly want to override the `x-goog-user-project` header.
+1. Enable the Google Colab API (`colaboratory.googleapis.com`) in that Google Cloud project. Colab does **not** require Cloud IAM roles such as `roles/mcp.toolUser`.
+2. If you already saved your Google OAuth credentials in the setup card above, click **Connect** on Google Colab (or open **Options** to override credentials or set **Advanced: Google Cloud Quota Project ID** for `x-goog-user-project`).
 
 Colab runtime creation, runtime/session deletion, and Python code execution (`execute_code`) are locked as writes and **always ask for approval first** — they never run silently on untrusted runs or on shared bots. All Colab tool outputs are marked externally tainted, and disconnecting purges cached Colab tool outputs and vault secrets automatically.
 
@@ -221,10 +226,9 @@ Your Client Secret and OAuth tokens are encrypted in your [[bokybot-vault]] and 
 **Add an MCP server by address** is for any other remote MCP server that speaks the Streamable
 HTTP transport. Type its address and press **Connect**:
 
-- if the server asks you to sign in, a tab opens its own sign-in page — allow BokyBot there and
-  the tile connects by itself;
+- if the server asks you to sign in — or answers `tools/list` anonymously while advertising OAuth metadata (`/.well-known/oauth-protected-resource`) — BokyBot starts OAuth sign-in automatically (and reuses your saved Google OAuth client if the server authenticates with Google);
 - if it answers that it needs a token instead, the form shows a token field;
-- a server that runs without a sign-in connects straight away.
+- a server that runs without a sign-in connects straight away, and its connected tile still keeps a **Sign in with OAuth** button and **Configure OAuth credentials** option if tools later require sign-in.
 
 The same rules apply to every server:
 

@@ -2984,6 +2984,30 @@ const samples: Record<
         },
       },
     },
+    "mcpServer.googleOAuthSet": {
+      params: {
+        clientId: "1234567890-abc.apps.googleusercontent.com",
+        clientSecret: "[redacted]",
+      },
+      result: {
+        googleOAuth: {
+          configured: true,
+          clientId: "1234567890-abc.apps.googleusercontent.com",
+          hasClientSecret: true,
+          updatedAt: 1_791_000_000_000,
+        },
+      },
+    },
+    "mcpServer.googleOAuthClear": {
+      params: {},
+      result: {
+        cleared: true,
+        googleOAuth: {
+          configured: false,
+          hasClientSecret: false,
+        },
+      },
+    },
     "embed.xPost": {
       params: { url: "https://x.com/sarel/status/1791000000000000000" },
       result: {

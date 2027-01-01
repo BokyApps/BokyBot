@@ -256,6 +256,7 @@ describe("no secrets in the schema", () => {
     // is AES-256-GCM encrypted in `vault_entries`, never stored in plaintext.
     "mcp_connectors.oauth_client_secret_ref",
     "mcp_oauth_pending.client_secret_ref",
+    "user_google_oauth_clients.client_secret_ref",
     // External Bot Bridge: the bearer token's SHA-256 digest and its first characters for
     // display (neither authenticates), and a vault ref to the sealed webhook secret.
     "external_apps.token_hash",

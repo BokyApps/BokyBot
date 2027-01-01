@@ -2323,3 +2323,284 @@ test("Google Colab preset pre-fills saved Google Client ID for secret reuse and 
     capture.restore();
   }
 });
+
+test("Google OAuth paste-once setup card, ? interactive setup guide dialog, and 1-click Connect across new Google Workspace presets", async () => {
+  const capture = captureOpened();
+  try {
+    const googlePresets: McpCatalogueEntry[] = [
+      {
+        id: "google_slides",
+        name: "Google Slides",
+        icon: "📽️",
+        badge: "Official Google MCP",
+        blurb: "Create, read, and edit presentations.",
+        defaultAddress: "https://slidesmcp.googleapis.com/mcp/v1",
+        addressLabel: "Google Slides MCP endpoint",
+        addressHint: "https://slidesmcp.googleapis.com/mcp/v1",
+        tokenLabel: "OAuth Client Secret",
+        tokenRequired: false,
+        signIn: true,
+        oauthOnly: true,
+        confidentialClient: true,
+        offlineAccess: true,
+        defaultScopes: ["https://www.googleapis.com/auth/presentations"],
+        setupUrl: "https://console.cloud.google.com/auth/clients",
+      },
+      {
+        id: "google_chat",
+        name: "Google Chat",
+        icon: "💬",
+        badge: "Official Google MCP",
+        blurb: "Read and post Google Chat messages.",
+        defaultAddress: "https://chatmcp.googleapis.com/mcp/v1",
+        addressLabel: "Google Chat MCP endpoint",
+        addressHint: "https://chatmcp.googleapis.com/mcp/v1",
+        tokenLabel: "OAuth Client Secret",
+        tokenRequired: false,
+        signIn: true,
+        oauthOnly: true,
+        confidentialClient: true,
+        offlineAccess: true,
+        defaultScopes: ["https://www.googleapis.com/auth/chat.messages"],
+      },
+      {
+        id: "google_contacts",
+        name: "Google Contacts",
+        icon: "👥",
+        badge: "Official Google MCP",
+        blurb: "Search your Google Contacts and directory.",
+        defaultAddress: "https://people.googleapis.com/mcp/v1",
+        addressLabel: "Google Contacts / People MCP endpoint",
+        addressHint: "https://people.googleapis.com/mcp/v1",
+        tokenLabel: "OAuth Client Secret",
+        tokenRequired: false,
+        signIn: true,
+        oauthOnly: true,
+        confidentialClient: true,
+        offlineAccess: true,
+        defaultScopes: ["https://www.googleapis.com/auth/contacts.readonly"],
+      },
+    ];
+
+    const savedCalls: Array<{ clientId: string; clientSecret?: string }> = [];
+    let clearedCount = 0;
+    const signInCalls: Array<Record<string, unknown>> = [];
+
+    const c = {
+      ...client(),
+      mcpServerGoogleOAuthSet: async (input: {
+        clientId: string;
+        clientSecret?: string;
+      }) => {
+        savedCalls.push(input);
+        return {
+          googleOAuth: {
+            configured: true,
+            clientId: input.clientId,
+            hasClientSecret: true,
+            updatedAt: 100,
+          },
+        };
+      },
+      mcpServerGoogleOAuthClear: async () => {
+        clearedCount += 1;
+        return {
+          cleared: true,
+          googleOAuth: { configured: false, hasClientSecret: false },
+        };
+      },
+      mcpServerSignIn: async (input: Record<string, unknown>) => {
+        signInCalls.push(input);
+        return {
+          authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=s1",
+        };
+      },
+    };
+
+    const q = rtl.render(
+      <ConnectorsSection
+        client={c}
+        initial={{ connectors: [], catalogue: CATALOGUE }}
+        initialMcp={{
+          catalogue: [...MCP_CATALOGUE, ...googlePresets],
+          servers: [],
+          redirectUri: "https://hub.example.com/oauth/callback",
+          googleOAuth: { configured: false, hasClientSecret: false },
+        }}
+      />,
+    );
+
+    // 1. Open interactive `?` help dialog and verify callout, links, Redirect URI, and Escape close.
+    const helpBtn = q.getByRole("button", {
+      name: /How to set up Google OAuth/i,
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(helpBtn);
+    });
+    const dialog = q.getByRole("dialog");
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    expect(dialog.textContent).toContain("Personal Mode");
+    expect(dialog.textContent).toContain("Internal");
+    expect(dialog.textContent).toContain(
+      "Use this client for an AI-powered agent",
+    );
+    expect(dialog.textContent).toContain(
+      "https://hub.example.com/oauth/callback",
+    );
+    const links = Array.from(dialog.querySelectorAll("a"));
+    expect(links.length).toBeGreaterThanOrEqual(4);
+    for (const link of links) {
+      expect(link.getAttribute("target")).toBe("_blank");
+      expect(link.getAttribute("rel")).toContain("noopener");
+      expect(link.getAttribute("href")).toMatch(/^https:\/\//);
+    }
+    await rtl.act(async () => {
+      rtl.fireEvent.keyDown(document, { key: "Escape" });
+    });
+    expect(q.queryByRole("dialog")).toBeNull();
+
+    // 2. Save Google OAuth credentials once in the reusable card.
+    const secret = "GOCSPX-ui-secret-do-not-render";
+    await rtl.act(async () => {
+      rtl.fireEvent.change(q.getByLabelText("Google OAuth Client ID"), {
+        target: { value: "once.apps.googleusercontent.com" },
+      });
+      rtl.fireEvent.change(q.getByLabelText(/Google OAuth Client Secret/), {
+        target: { value: secret },
+      });
+      rtl.fireEvent.click(q.getByRole("button", { name: "Save Google OAuth" }));
+    });
+
+    await rtl.waitFor(() => {
+      expect(savedCalls).toEqual([
+        { clientId: "once.apps.googleusercontent.com", clientSecret: secret },
+      ]);
+      expect(q.container.textContent).toContain("Google OAuth saved");
+      expect(q.container.textContent).toContain("Ready for 1-click connect");
+    });
+    // Secret must never be rendered in DOM after save.
+    expect(q.container.textContent).not.toContain(secret);
+
+    // 3. All three new presets are rendered and support 1-click Connect without opening a form.
+    const slidesTile = q.getByRole("article", { name: "Google Slides" });
+    expect(q.getByRole("article", { name: "Google Chat" })).toBeDefined();
+    expect(q.getByRole("article", { name: "Google Contacts" })).toBeDefined();
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(slidesTile).getByRole("button", { name: "Connect" }),
+      );
+    });
+    await rtl.waitFor(() => {
+      expect(signInCalls).toEqual([
+        {
+          catalogue: "google_slides",
+          address: "https://slidesmcp.googleapis.com/mcp/v1",
+        },
+      ]);
+    });
+    expect(capture.opened[0]).toContain("accounts.google.com");
+
+    // 4. Clearing asks for confirmation and resets back to unconfigured state.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Clear" }));
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(q.getByRole("button", { name: "Yes, clear" }));
+    });
+    await rtl.waitFor(() => {
+      expect(clearedCount).toBe(1);
+      expect(q.container.textContent).toContain("Google OAuth setup");
+    });
+  } finally {
+    capture.restore();
+  }
+});
+
+test("connected Custom MCP with anonymous authKind offers Sign in with OAuth and opens inline OAuth form when server requires client credentials", async () => {
+  const capture = captureOpened();
+  try {
+    const signInCalls: Array<Record<string, unknown>> = [];
+    const customServer: McpConnectorView = {
+      id: "con_0123456789abcdefghjkmnpqrc" as ConnectorId,
+      catalogueId: "custom",
+      name: "colaboratory.googleapis.com",
+      address: "https://colaboratory.googleapis.com/mcp",
+      toolCount: 10,
+      status: "connected",
+      authKind: "none",
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    const c = {
+      ...client(),
+      mcpServerSignIn: async (input: Record<string, unknown>) => {
+        signInCalls.push(input);
+        if (input.clientId === undefined) {
+          throw new RpcError(
+            ErrorCode.InvalidParams,
+            "This server needs an OAuth Client ID and Client Secret.",
+            { needsClientId: true, needsClientSecret: true },
+          );
+        }
+        return {
+          authorizeUrl: "https://accounts.google.com/o/oauth2/v2/auth?state=c1",
+        };
+      },
+    };
+
+    const q = rtl.render(
+      <ConnectorsSection
+        client={c}
+        initial={{ connectors: [], catalogue: CATALOGUE }}
+        initialMcp={{
+          catalogue: MCP_CATALOGUE,
+          servers: [customServer],
+          redirectUri: "https://hub.example.com/oauth/callback",
+        }}
+      />,
+    );
+
+    const card = q.getByRole("article", {
+      name: "colaboratory.googleapis.com",
+    });
+    expect(card.textContent).toContain("connected without sign-in");
+
+    // Clicking "Sign in with OAuth" tries sign-in and automatically opens inline OAuth form on needsClientId.
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(card).getByRole("button", { name: "Sign in with OAuth" }),
+      );
+    });
+
+    await rtl.waitFor(() => {
+      expect(signInCalls[0]).toEqual({ id: customServer.id });
+      expect(rtl.within(card).getByLabelText(/OAuth Client ID/)).toBeDefined();
+      expect(card.textContent).toContain(
+        "https://hub.example.com/oauth/callback",
+      );
+    });
+
+    await rtl.act(async () => {
+      rtl.fireEvent.change(rtl.within(card).getByLabelText(/OAuth Client ID/), {
+        target: { value: "custom-cid.apps.googleusercontent.com" },
+      });
+      rtl.fireEvent.change(
+        rtl.within(card).getByLabelText(/OAuth Client Secret/),
+        { target: { value: "GOCSPX-custom-secret" } },
+      );
+      rtl.fireEvent.submit(card.querySelector("form") as HTMLFormElement);
+    });
+
+    await rtl.waitFor(() => {
+      expect(signInCalls[1]).toEqual({
+        id: customServer.id,
+        clientId: "custom-cid.apps.googleusercontent.com",
+        clientSecret: "GOCSPX-custom-secret",
+      });
+    });
+    expect(capture.opened[0]).toContain("accounts.google.com");
+  } finally {
+    capture.restore();
+  }
+});

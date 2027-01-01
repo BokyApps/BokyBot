@@ -1,5 +1,6 @@
 /** RF-12: mail/calendar, Composio, remote MCP, git repos, AgentMail, and External Bot Bridge wiring. */
 import type { Accounts } from "../accounts/index.ts";
+import type { Approvals } from "../approvals/service.ts";
 import { type BridgeService, createBridgeService } from "../bridge/index.ts";
 import { hubPublicOrigin } from "../config.ts";
 import {
@@ -28,6 +29,7 @@ export interface WireConnectorsDeps extends WireContext {
   boot: WireStorage;
   vaultItems: VaultItems;
   accounts: Accounts;
+  approvals?: Pick<Approvals, "requestElicitation">;
   gatewayAdapters?: GatewayAdapterRegistry;
 }
 
@@ -63,6 +65,7 @@ export function wireConnectors(deps: WireConnectorsDeps): WireConnectors {
     ...base,
     vault,
     stream,
+    ...(deps.approvals !== undefined ? { approvals: deps.approvals } : {}),
     publicOrigin: () => hubPublicOrigin(config),
     sessionUser: (token) => accounts.sessionUser(token),
   });

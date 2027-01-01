@@ -211,6 +211,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
     boot,
     vaultItems: secretsW.vaultItems,
     accounts: accountsW.accounts,
+    approvals: sec.approvals,
     ...(options.gatewayAdapters !== undefined
       ? { gatewayAdapters: options.gatewayAdapters }
       : {}),

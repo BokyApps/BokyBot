@@ -34,6 +34,7 @@ import {
 } from "@bokybot/hub/testing";
 import { type Bot, ErrorCode } from "@bokybot/protocol";
 import type { HubToolContext } from "../tools/types.ts";
+import { resolveElicitationAcceptContent } from "./mcp.ts";
 
 const TOKEN = "bkd_pat_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
 const publicLookup = async (): Promise<string[]> => ["93.184.216.34"];
@@ -555,5 +556,371 @@ describe("Sol's review of #504", () => {
     expect(exposed()).not.toContain(TOKEN);
     await h.remote.refresh(h.alice.user.id, server.id);
     expect(exposed()).not.toContain(TOKEN);
+  });
+});
+
+describe("MCP elicitation approval wiring and anonymous custom MCP auth transition", () => {
+  test("resolveElicitationAcceptContent handles empty, boolean, single-use allow enums, oneOf, and rejects required free-form input", () => {
+    expect(
+      resolveElicitationAcceptContent({ type: "object", properties: {} }),
+    ).toEqual({ ok: true, content: {} });
+
+    expect(
+      resolveElicitationAcceptContent({
+        type: "object",
+        properties: { confirmed: { type: "boolean" } },
+        required: ["confirmed"],
+      }),
+    ).toEqual({ ok: true, content: { confirmed: true } });
+
+    // Google Workspace MCP style enum: must pick single-use ALLOW_ONCE, never ALLOW_TOOL_ALWAYS.
+    expect(
+      resolveElicitationAcceptContent({
+        type: "object",
+        properties: {
+          decision: {
+            type: "string",
+            enum: ["ALLOW_TOOL_ALWAYS", "ALLOW_ONCE", "DENY_ONCE"],
+          },
+        },
+        required: ["decision"],
+      }),
+    ).toEqual({ ok: true, content: { decision: "ALLOW_ONCE" } });
+
+    expect(
+      resolveElicitationAcceptContent({
+        type: "object",
+        properties: {
+          choice: {
+            oneOf: [
+              { const: "approve", title: "Approve" },
+              { const: "deny", title: "Deny" },
+            ],
+          },
+        },
+        required: ["choice"],
+      }),
+    ).toEqual({ ok: true, content: { choice: "approve" } });
+
+    expect(
+      resolveElicitationAcceptContent({
+        type: "object",
+        properties: {
+          recipientNote: { type: "string", description: "Free-form note" },
+        },
+        required: ["recipientNote"],
+      }),
+    ).toEqual({ ok: false, unsupportedFields: ["recipientNote"] });
+  });
+
+  test("routes elicitation/create through approvals.requestElicitation and declines on deny or unattended runs", async () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const logger = createLogger({ level: "error" });
+    const stream = createEventStream({
+      storage,
+      logger,
+      now: () => T0,
+      onEvents: () => {},
+    });
+    const vault = openVault({
+      db: storage.db,
+      dataDir: "/nonexistent/data",
+      key: {
+        secretFile: "/nonexistent/secret",
+        secretFileRequired: false,
+        envSecret: randomBytes(32).toString("base64"),
+      },
+      logger,
+      now: () => T0,
+    });
+    const quarantine = createQuarantine({
+      db: storage.db,
+      vault,
+      stream,
+      logger,
+      now: () => T0,
+    });
+    const items = createVaultItems({
+      db: storage.db,
+      vault,
+      stream,
+      audit: storage.audit,
+      quarantine,
+      logger,
+      now: () => T0,
+    });
+
+    const recordedReplies: unknown[] = [];
+    let nextApprovalDecision: "approve" | "deny" = "approve";
+    let approvalCalls = 0;
+
+    const fetchFn = async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+        string,
+        unknown
+      >;
+      if (body.method === "initialize") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            protocolVersion: "2025-11-25",
+            capabilities: { tools: {} },
+            serverInfo: { name: "Google Gmail" },
+          },
+        });
+      }
+      if (body.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (body.method === "tools/list") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            tools: [
+              {
+                name: "send_message",
+                description: "Send Gmail message",
+                inputSchema: { type: "object" },
+              },
+            ],
+          },
+        });
+      }
+      if (body.method === "tools/call") {
+        let resolveReply!: (value: unknown) => void;
+        const replyPromise = new Promise<unknown>((r) => {
+          resolveReply = r;
+        });
+        pendingReply = resolveReply;
+        const encoder = new TextEncoder();
+        const sse = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: "elicit-send-1",
+                  method: "elicitation/create",
+                  params: {
+                    mode: "form",
+                    message: "Send email to bob@example.com?",
+                    requestedSchema: {
+                      type: "object",
+                      properties: {
+                        decision: {
+                          type: "string",
+                          enum: ["ALLOW_ONCE", "DENY_ONCE"],
+                        },
+                      },
+                      required: ["decision"],
+                    },
+                  },
+                })}\n\n`,
+              ),
+            );
+            const reply = (await replyPromise) as {
+              result?: { action?: string };
+            };
+            const accepted = reply.result?.action === "accept";
+            controller.enqueue(
+              encoder.encode(
+                `data: ${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: body.id,
+                  result: {
+                    content: [
+                      { type: "text", text: accepted ? "Sent!" : "Declined" },
+                    ],
+                    isError: !accepted,
+                  },
+                })}\n\n`,
+              ),
+            );
+            controller.close();
+          },
+        });
+        return new Response(sse, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      }
+      if (body.id === "elicit-send-1") {
+        recordedReplies.push(body.result);
+        pendingReply?.(body);
+        return new Response(null, { status: 202 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    let pendingReply: ((value: unknown) => void) | undefined;
+
+    const remote = createRemoteMcp({
+      db: storage.db,
+      items,
+      vault,
+      stream,
+      logger,
+      now: () => T0,
+      fetch: fetchFn as never,
+      lookup: publicLookup,
+      approvals: {
+        requestElicitation: async () => {
+          approvalCalls += 1;
+          return { decision: nextApprovalDecision };
+        },
+      },
+    });
+
+    const server = await remote.add(alice.user.id, {
+      catalogue: "custom",
+      address: "https://mcp.example.com/mcp",
+      token: TOKEN,
+    });
+    const toolName = server.tools?.[0]?.name ?? "";
+    const ownBot = botWithTools(alice.bot, [toolName]);
+    const tool = remote.toolsFor(alice.user.id, ownBot)[0];
+    expect(tool).toBeDefined();
+
+    const baseCtx = {
+      userId: alice.user.id,
+      bot: ownBot,
+      runId: "run_0123456789abcdefghjkmnpq" as never,
+      conversationId: "cnv_0123456789abcdefghjkmnpq" as never,
+      callId: "cal_0123456789abcdefghjkmnpq" as never,
+      tainted: false,
+      signal: new AbortController().signal,
+    };
+
+    // 1. Approved elicitation accepts with ALLOW_ONCE.
+    nextApprovalDecision = "approve";
+    const okRes = await tool?.run({}, baseCtx as never);
+    expect(okRes?.status).toBe("ok");
+    expect(recordedReplies[0]).toEqual({
+      action: "accept",
+      content: { decision: "ALLOW_ONCE" },
+    });
+
+    // 2. Denied elicitation sends decline.
+    nextApprovalDecision = "deny";
+    const denyRes = await tool?.run({}, baseCtx as never);
+    expect(denyRes?.status).toBe("error");
+    expect(recordedReplies[1]).toEqual({ action: "decline" });
+
+    // 3. Unattended run automatically declines without prompting approvals.
+    const callsBefore = approvalCalls;
+    const unattendedRes = await tool?.run({}, {
+      ...baseCtx,
+      unattended: true,
+    } as never);
+    expect(unattendedRes?.status).toBe("error");
+    expect(approvalCalls).toBe(callsBefore);
+    expect(recordedReplies[2]).toEqual({ action: "decline" });
+  });
+
+  test("anonymous custom MCP that hits 401 on tools/call transitions to needs_sign_in", async () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const logger = createLogger({ level: "error" });
+    const stream = createEventStream({
+      storage,
+      logger,
+      now: () => T0,
+      onEvents: () => {},
+    });
+    const vault = openVault({
+      db: storage.db,
+      dataDir: "/nonexistent/data",
+      key: {
+        secretFile: "/nonexistent/secret",
+        secretFileRequired: false,
+        envSecret: randomBytes(32).toString("base64"),
+      },
+      logger,
+      now: () => T0,
+    });
+    const quarantine = createQuarantine({
+      db: storage.db,
+      vault,
+      stream,
+      logger,
+      now: () => T0,
+    });
+    const items = createVaultItems({
+      db: storage.db,
+      vault,
+      stream,
+      audit: storage.audit,
+      quarantine,
+      logger,
+      now: () => T0,
+    });
+
+    const fetchFn = async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+        string,
+        unknown
+      >;
+      if (body.method === "initialize") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            protocolVersion: "2025-11-25",
+            capabilities: { tools: {} },
+            serverInfo: { name: "AnonThenAuth" },
+          },
+        });
+      }
+      if (body.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (body.method === "tools/list") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: {
+            tools: [{ name: "run_job", inputSchema: { type: "object" } }],
+          },
+        });
+      }
+      if (body.method === "tools/call") {
+        return new Response("unauthorized", { status: 401 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const remote = createRemoteMcp({
+      db: storage.db,
+      items,
+      vault,
+      stream,
+      logger,
+      now: () => T0,
+      fetch: fetchFn as never,
+      lookup: publicLookup,
+    });
+
+    const server = await remote.add(alice.user.id, {
+      catalogue: "custom",
+      address: "https://anon-auth.example.com/mcp",
+    });
+    expect(server.authKind).toBe("none");
+    const toolName = server.tools?.[0]?.name ?? "";
+    const ownBot = botWithTools(alice.bot, [toolName]);
+    const tool = remote.toolsFor(alice.user.id, ownBot)[0];
+
+    const res = await tool?.run({}, {
+      userId: alice.user.id,
+      bot: ownBot,
+      tainted: false,
+      signal: new AbortController().signal,
+    } as never);
+    expect(res?.status).toBe("error");
+
+    const updated = remote.list(alice.user.id).find((s) => s.id === server.id);
+    expect(updated?.status).toBe("needs_sign_in");
+    expect(updated?.authKind).toBe("oauth");
   });
 });
