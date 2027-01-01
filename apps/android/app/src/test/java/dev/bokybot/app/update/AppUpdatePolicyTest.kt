@@ -141,4 +141,60 @@ class AppUpdatePolicyTest {
     val overflow = AppUpdatePolicy.sha256Hex(ByteArrayInputStream("abcd".toByteArray(Charsets.UTF_8)), maxBytes = 3L)
     assertNull(overflow)
   }
+
+  @Test
+  fun `classifies a-only updates and suppresses passive reminders while allowing z y x reminders`() {
+    assertEquals(
+      AppUpdatePolicy.VersionBumpLevel.A,
+      AppUpdatePolicy.classifyVersionBump("0.9.0.0", "0.9.0.1"),
+    )
+    assertEquals(
+      AppUpdatePolicy.VersionBumpLevel.A,
+      AppUpdatePolicy.classifyVersionBump("0.8.2", "0.8.2.1"),
+    )
+    assertEquals(
+      AppUpdatePolicy.VersionBumpLevel.A,
+      AppUpdatePolicy.classifyVersionBump("0.9.0.1", "0.9.0.3"),
+    )
+    assertTrue(AppUpdatePolicy.isAOnlyUpdate("0.9.0.0", "0.9.0.1"))
+    assertTrue(AppUpdatePolicy.isAOnlyUpdate("0.8.2", "0.8.2.1"))
+
+    assertEquals(
+      AppUpdatePolicy.VersionBumpLevel.Z,
+      AppUpdatePolicy.classifyVersionBump("0.9.0.2", "0.9.1.0"),
+    )
+    assertEquals(
+      AppUpdatePolicy.VersionBumpLevel.Y,
+      AppUpdatePolicy.classifyVersionBump("0.9.1.0", "0.10.0.0"),
+    )
+    assertEquals(
+      AppUpdatePolicy.VersionBumpLevel.X,
+      AppUpdatePolicy.classifyVersionBump("0.10.0.0", "1.0.0.0"),
+    )
+    assertEquals(
+      AppUpdatePolicy.VersionBumpLevel.NONE,
+      AppUpdatePolicy.classifyVersionBump("0.9.0.1", "0.9.0.1"),
+    )
+    assertEquals(
+      AppUpdatePolicy.VersionBumpLevel.NONE,
+      AppUpdatePolicy.classifyVersionBump("0.9.0.2", "0.9.0.1"),
+    )
+    assertNull(AppUpdatePolicy.classifyVersionBump("dev", "0.9.0.1"))
+
+    val aRelease =
+      RemoteApkRelease(
+        versionName = "0.9.0.1",
+        versionCode = 16,
+        sha256 = sampleSha,
+        sizeBytes = 100L,
+        downloadUrl = "https://hub.example.com/install/android/bokybot.apk",
+        hubOrigin = "https://hub.example.com",
+      )
+    assertTrue(AppUpdatePolicy.isUpdateAvailable(15, aRelease))
+    assertFalse(AppUpdatePolicy.shouldNotifyInApp("0.9.0.0", 15, aRelease))
+    assertFalse(AppUpdatePolicy.shouldNotifyInApp("0.9.0", 15, aRelease))
+
+    val zRelease = aRelease.copy(versionName = "0.9.1.0", versionCode = 17)
+    assertTrue(AppUpdatePolicy.shouldNotifyInApp("0.9.0.1", 15, zRelease))
+  }
 }

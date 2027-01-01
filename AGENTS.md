@@ -22,8 +22,9 @@ BokyBot uses a **4-part release version format** (`vx.y.z.a`) derived from Git t
 ### Release rules
 
 1. **Batch `z` and `a` updates:** Batch `z`-level and `a`-level updates together before rolling out — never push a flood of tiny `a`-level releases (like 7 in a day).
-2. **Ask when unsure:** If unsure which version level bump (`x`, `y`, `z`, or `a`) applies for a release, always ask the user first before tagging or bumping.
-3. **Backward compatibility & 3-part manifests:**
+2. **No passive in-app reminders for `a`-only updates:** When only `a` increases (`vx.y.z.a` with identical `x`, `y`, and `z`, treating legacy `vx.y.z` as `vx.y.z.0`), the Hub marks `bumpLevel: "a"` and `notifyInApp: false` so passive update reminders, sidebar badges, auto-open prompts, and Android background update notifications stay suppressed. Users can still discover and install `a`-level maintenance updates manually via **Check for updates** (in **Settings > Software updates** or Android **Phone Controls**), or let them roll in automatically with the next `z`/`y`/`x` release. Passive reminders stay active for `z`, `y`, `x`, and `branch`-channel (`main`) updates.
+3. **Ask when unsure:** If unsure which version level bump (`x`, `y`, `z`, or `a`) applies for a release, always ask the user first before tagging or bumping.
+4. **Backward compatibility & 3-part manifests:**
    - Git tags (`vx.y.z.a`) are the canonical release version source of truth. Hub, Node, and release verifiers treat legacy 3-part tags (`vx.y.z`) identically to `vx.y.z.0`.
    - Workspace `package.json` files and `apps/desktop/src-tauri/Cargo.toml` stay at `"0.0.0"` in source because npm and Cargo enforce 3-part SemVer.
    - `apps/android/app/build.gradle.kts` accepts 4-part `versionName` strings directly (always pair with a monotonically increasing integer `versionCode`).

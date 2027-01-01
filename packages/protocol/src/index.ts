@@ -39,6 +39,7 @@ export * from "./signing.ts";
 export * from "./tools.ts";
 export * from "./ui-preferences.ts";
 export * from "./vault.ts";
+export * from "./version.ts";
 export * from "./x-embeds.ts";
 
 export const name = "@bokybot/protocol";

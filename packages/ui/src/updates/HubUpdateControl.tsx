@@ -1,5 +1,8 @@
 import type { ConnectionState, HubClient } from "@bokybot/client";
-import type { HubUpdateStatus } from "@bokybot/protocol";
+import {
+  type HubUpdateStatus,
+  shouldNotifyInAppForUpdate,
+} from "@bokybot/protocol";
 import {
   useCallback,
   useEffect,
@@ -90,6 +93,31 @@ export function isUpdateDismissed(
   const target = updateTargetLabel(status);
   if (!target || !status.dismissedVersion) return false;
   return status.dismissedVersion === target;
+}
+
+/**
+ * True when an available update should surface passive in-app reminders
+ * (sidebar button, badge, auto-open dialog). False for `a`-only maintenance
+ * updates, which remain discoverable and installable via Settings -> Updates.
+ */
+export function shouldShowUpdateReminder(
+  status: HubUpdateStatus | undefined,
+): boolean {
+  return shouldNotifyInAppForUpdate(status);
+}
+
+/**
+ * True when an update is available to install manually, but passive in-app
+ * reminders are suppressed (an `a`-level maintenance update).
+ */
+export function isOptionalMaintenanceUpdate(
+  status: HubUpdateStatus | undefined,
+): boolean {
+  return Boolean(
+    status &&
+      status.state === "available" &&
+      !shouldNotifyInAppForUpdate(status),
+  );
 }
 
 function defaultReload(): void {
@@ -474,15 +502,17 @@ export function HubUpdateButton({
 
   const target = updateTargetLabel(status);
   const dismissed = isUpdateDismissed(status);
+  const showReminder = shouldShowUpdateReminder(status);
 
-  // Prompt the owner once per newly discovered update unless they dismissed it.
+  // Prompt the owner once per newly discovered update unless they dismissed it
+  // or passive reminders are suppressed (e.g. `a`-level maintenance updates).
   useEffect(() => {
-    if (status?.state !== "available" || !target) return;
+    if (!showReminder || !target) return;
     if (dismissed || hiddenTarget === target) return;
     if (autoOpenedForRef.current === target) return;
     autoOpenedForRef.current = target;
     setOpen(true);
-  }, [status, target, dismissed, hiddenTarget]);
+  }, [showReminder, target, dismissed, hiddenTarget]);
 
   useEffect(() => {
     if (!open || reauthPending) return;
@@ -515,7 +545,9 @@ export function HubUpdateButton({
     !reloading &&
     !displayProgress.complete &&
     !displayProgress.reconnecting &&
-    (status.state === "idle" || status.state === "checking")
+    (status.state === "idle" ||
+      status.state === "checking" ||
+      (status.state === "available" && !showReminder))
   ) {
     return null;
   }
@@ -749,6 +781,7 @@ export function HubUpdatesPanel({
   } = useHubUpdate(client, true, auth, onReload);
 
   const target = updateTargetLabel(status);
+  const optionalUpdate = isOptionalMaintenanceUpdate(status);
   const activeUpdate =
     reloading ||
     displayProgress.reconnecting ||
@@ -769,7 +802,9 @@ export function HubUpdatesPanel({
         : status?.state === "updated"
           ? "Updated"
           : status?.state === "available"
-            ? "Update available"
+            ? optionalUpdate
+              ? "Optional update"
+              : "Update available"
             : status?.state === "failed"
               ? "Attention needed"
               : checking || status?.state === "checking"
@@ -797,7 +832,8 @@ export function HubUpdatesPanel({
                 ? "border border-warning/40 bg-warning/15 text-fg"
                 : inProgress && displayProgress.complete
                   ? "border border-ok/40 bg-ok/15 text-fg"
-                  : status?.state === "available" || inProgress
+                  : (status?.state === "available" && !optionalUpdate) ||
+                      inProgress
                     ? "bg-accent/15 text-accent"
                     : "bg-surface-2 text-muted"
           }`}
@@ -823,8 +859,25 @@ export function HubUpdatesPanel({
       </dl>
 
       {status?.state === "available" && target ? (
-        <div className="rounded-card border border-accent/30 bg-accent/10 p-3 text-sm">
-          <p className="font-medium text-fg">New version ready: {target}</p>
+        <div
+          className={
+            optionalUpdate
+              ? "rounded-card border border-border bg-bg p-3 text-sm"
+              : "rounded-card border border-accent/30 bg-accent/10 p-3 text-sm"
+          }
+        >
+          <p className="font-medium text-fg">
+            {optionalUpdate
+              ? `Optional maintenance update: ${target}`
+              : `New version ready: ${target}`}
+          </p>
+          {optionalUpdate ? (
+            <p className="mt-1 text-xs text-muted">
+              Small maintenance update — no need to install right away. It will
+              be included automatically in the next regular update, or you can
+              install it now.
+            </p>
+          ) : null}
           {status.releaseNotes ? (
             <p className="mt-1 text-xs text-muted">{status.releaseNotes}</p>
           ) : null}

@@ -756,4 +756,134 @@ describe("HubUpdatesService", () => {
     expect(legacyFallback.progress?.phase).toBe("restart");
     expect(legacyFallback.progress?.percent).toBe(88);
   });
+
+  test("suppresses passive in-app reminders for a-only release bumps while still allowing manual check & apply", async () => {
+    let remoteTag = "v0.9.0.1";
+    const makeReleaseFetch = (): HubUpdatesOptions["fetch"] => async () =>
+      new Response(
+        JSON.stringify({
+          tag_name: remoteTag,
+          body: "Tiny copy fix",
+          html_url: `https://github.com/BokyApps/BokyBot/releases/tag/${remoteTag}`,
+          published_at: "2027-01-01T00:00:00Z",
+        }),
+        { status: 200 },
+      );
+
+    // 4-part a-only bump: 0.9.0.0 -> 0.9.0.1
+    const fA = setup({
+      currentVersion: "v0.9.0.0",
+      fetch: makeReleaseFetch(),
+    });
+    fA.setHostJson({
+      mode: "docker-compose",
+      channel: "release",
+      canApply: true,
+      updaterReady: true,
+    });
+    const aStatus = await fA.svc.check();
+    expect(aStatus.state).toBe("available");
+    expect(aStatus.latestVersion).toBe("v0.9.0.1");
+    expect(aStatus.bumpLevel).toBe("a");
+    expect(aStatus.notifyInApp).toBe(false);
+
+    // Manual apply STILL works for the a-only update
+    const applied = await fA.svc.apply(fA.owner);
+    expect(applied.state).toBe("applying");
+    const req = JSON.parse(
+      readFileSync(join(fA.updatesDir, "request.json"), "utf8"),
+    ) as { targetVersion: string };
+    expect(req.targetVersion).toBe("v0.9.0.1");
+
+    // Legacy 3-part to 4-part a-only bump: 0.8.2 -> 0.8.2.1
+    remoteTag = "v0.8.2.1";
+    const fLegacyA = setup({
+      currentVersion: "v0.8.2",
+      fetch: makeReleaseFetch(),
+    });
+    const legacyAStatus = await fLegacyA.svc.check();
+    expect(legacyAStatus.state).toBe("available");
+    expect(legacyAStatus.bumpLevel).toBe("a");
+    expect(legacyAStatus.notifyInApp).toBe(false);
+
+    // z-level bump: 0.9.0.1 -> 0.9.1.0 notifies normally
+    remoteTag = "v0.9.1.0";
+    const fZ = setup({
+      currentVersion: "v0.9.0.1",
+      fetch: makeReleaseFetch(),
+    });
+    const zStatus = await fZ.svc.check();
+    expect(zStatus.state).toBe("available");
+    expect(zStatus.bumpLevel).toBe("z");
+    expect(zStatus.notifyInApp).toBe(true);
+
+    // y-level bump: 0.9.0.0 -> 0.10.0.0 notifies normally
+    remoteTag = "v0.10.0.0";
+    const fY = setup({
+      currentVersion: "v0.9.0.0",
+      fetch: makeReleaseFetch(),
+    });
+    const yStatus = await fY.svc.check();
+    expect(yStatus.state).toBe("available");
+    expect(yStatus.bumpLevel).toBe("y");
+    expect(yStatus.notifyInApp).toBe(true);
+
+    // Signed release URL: a-only suppresses reminder, z-bump notifies normally
+    const kp = await generateSigningKeyPair();
+    const pub = await exportPublicKey(kp.publicKey);
+    const signedA = await signRelease(
+      kp.privateKey,
+      sampleManifest("0.9.0.2"),
+      pub,
+    );
+    const fSignedA = setup({
+      currentVersion: "0.9.0.1",
+      releaseUrl: "https://releases.bokybot.example/stable",
+      releaseKey: pub,
+      fetch: async () => new Response(JSON.stringify(signedA), { status: 200 }),
+    });
+    const signedAStatus = await fSignedA.svc.check();
+    expect(signedAStatus.state).toBe("available");
+    expect(signedAStatus.bumpLevel).toBe("a");
+    expect(signedAStatus.notifyInApp).toBe(false);
+
+    const signedZ = await signRelease(
+      kp.privateKey,
+      sampleManifest("0.9.1.0"),
+      pub,
+    );
+    const fSignedZ = setup({
+      currentVersion: "0.9.0.1",
+      releaseUrl: "https://releases.bokybot.example/stable",
+      releaseKey: pub,
+      fetch: async () => new Response(JSON.stringify(signedZ), { status: 200 }),
+    });
+    const signedZStatus = await fSignedZ.svc.check();
+    expect(signedZStatus.state).toBe("available");
+    expect(signedZStatus.bumpLevel).toBe("z");
+    expect(signedZStatus.notifyInApp).toBe(true);
+
+    // Branch channel commit tracking keeps notifyInApp = true with bumpLevel = null
+    const fBranch = setup({
+      currentVersion: "dev-1111111",
+      currentCommit: "1111111",
+      env: { BOKY_UPDATE_CHANNEL: "branch", BOKY_UPDATE_BRANCH: "main" },
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            sha: "abcdef1234567890abcdef1234567890abcdef12",
+            html_url: "https://github.com/BokyApps/BokyBot/commit/abcdef1",
+            commit: {
+              message: "feat: branch commit",
+              committer: { date: "2027-01-01T00:00:00Z" },
+            },
+          }),
+          { status: 200 },
+        ),
+    });
+    const branchStatus = await fBranch.svc.check();
+    expect(branchStatus.state).toBe("available");
+    expect(branchStatus.bumpLevel).toBeNull();
+    expect(branchStatus.notifyInApp).toBe(true);
+  });
 });

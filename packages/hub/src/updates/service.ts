@@ -3,6 +3,7 @@ import { lstat, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type ClientToHub,
+  classifyVersionBump,
   ErrorCode,
   type HubUpdateChannel,
   type HubUpdateMode,
@@ -531,10 +532,17 @@ export function createHubUpdates(options: HubUpdatesOptions) {
       maxProgressPercent = Math.max(maxProgressPercent, progress.percent);
       maxProgressPhase = progress.phase;
     }
+    const channel = resolvedChannel();
+    const bumpLevel =
+      channel === "release"
+        ? classifyVersionBump(currentVersion, latestVersion)
+        : null;
+    const notifyInApp =
+      state === "available" && !(channel === "release" && bumpLevel === "a");
     return HubUpdateStatus.parse({
       state,
       mode,
-      channel: resolvedChannel(),
+      channel,
       canApply: Boolean(
         host?.canApply && host?.updaterReady && mode !== "unsupported",
       ),
@@ -551,6 +559,8 @@ export function createHubUpdates(options: HubUpdatesOptions) {
       progressMessage: hostProgress,
       progress,
       requestId: activeRequestId,
+      bumpLevel,
+      notifyInApp,
     });
   }
 

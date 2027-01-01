@@ -76,10 +76,19 @@ BokyBot versions releases with a 4-part Git tag (`vx.y.z.a`):
 - **`a`** — Single tiny update that does not affect usability (such as copy or spelling tweaks).
 
 `z` and `a` updates are batched before rolling out rather than cutting many tiny `a`-level
-releases in a day. Hub, node, and release verifiers accept both 4-part `vx.y.z.a` tags and
-legacy 3-part `vx.y.z` tags (compared as `x.y.z.0`). For 3-part-only desktop manifests
-(Tauri 2), the release pipeline maps `x.y.z.0` to `x.y.z` and `x.y.z.a` (`a > 0`) to
-`x.y.z+a` while keeping 4-part Windows MSI `ProductVersion` values.
+releases in a day. Because `a`-only updates (`x`, `y`, and `z` unchanged, treating legacy
+`vx.y.z` as `vx.y.z.0`) are tiny maintenance changes, passive in-app update reminders — sidebar
+buttons, badges, auto-open prompts, and Android background update notifications — are
+suppressed (`bumpLevel: "a"`, `notifyInApp: false`) so users are not nagged for trivial
+changes. They roll in automatically with the next `z`, `y`, or `x` release, and users can
+still find and install them on demand by clicking **Check for updates** in **Settings >
+Software updates** (or Android **Phone Controls**). Regular `z`, `y`, and `x` releases (as well
+as `branch`-channel `main` tracking installs) continue to show passive reminders normally.
+
+Hub, node, and release verifiers accept both 4-part `vx.y.z.a` tags and legacy 3-part
+`vx.y.z` tags (compared as `x.y.z.0`). For 3-part-only desktop manifests (Tauri 2), the
+release pipeline maps `x.y.z.0` to `x.y.z` and `x.y.z.a` (`a > 0`) to `x.y.z+a` while keeping
+4-part Windows MSI `ProductVersion` values.
 
 ## Related
 
