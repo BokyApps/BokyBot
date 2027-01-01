@@ -14,7 +14,11 @@
  * brain, one heading per account (Sarel 2026-11-15).
  */
 import type { HubClient } from "@bokybot/client";
-import type { SubscriptionId, SubscriptionUsage } from "@bokybot/protocol";
+import type {
+  ApiBrainUsage,
+  SubscriptionId,
+  SubscriptionUsage,
+} from "@bokybot/protocol";
 import {
   type CSSProperties,
   type Ref,
@@ -24,7 +28,16 @@ import {
   useRef,
   useState,
 } from "react";
-import { BrainMarkGlyph, subscriptionMark } from "./brain-logos.tsx";
+import {
+  ApiBrainMark,
+  ApiUsageGrid,
+  apiButtonSummary,
+} from "./ApiBrainUsageGrid.tsx";
+import {
+  type BrainMark,
+  BrainMarkGlyph,
+  subscriptionMark,
+} from "./brain-logos.tsx";
 
 export const SUBSCRIPTION_LABEL: Record<SubscriptionId, string> = {
   "claude-code": "Claude Code",
@@ -201,16 +214,18 @@ export function brainTitle(
 
 export function UsageBars({
   subscriptions,
+  apiBrains = [],
   now,
   onRefresh,
   busy = false,
 }: {
   subscriptions: readonly SubscriptionUsage[];
+  apiBrains?: readonly ApiBrainUsage[];
   now: number;
   onRefresh?: () => void;
   busy?: boolean;
 }) {
-  if (!subscriptions.length) return null;
+  if (!subscriptions.length && !apiBrains.length) return null;
   return (
     <section aria-label="Subscription usage" className="flex flex-col gap-3">
       <div className="flex items-center justify-between">
@@ -282,6 +297,10 @@ export function UsageBars({
           );
         });
       })}
+      <ApiUsageGrid
+        apiBrains={apiBrains}
+        hasSubscriptions={subscriptions.length > 0}
+      />
     </section>
   );
 }
@@ -349,6 +368,10 @@ export function popoverPlace(
  * where the panel opens below it (a phone's Settings) and right where it opens beside it (the
  * sidebar). The limit on show changes every `USAGE_CYCLE_MS`.
  */
+export type UsageButtonItem =
+  | { kind?: "subscription"; name: string; left: number }
+  | { kind: "api"; name: string; value: string; mark: BrainMark };
+
 export function UsageButton({
   ref,
   current,
@@ -358,7 +381,7 @@ export function UsageButton({
   onClick,
 }: {
   ref?: Ref<HTMLButtonElement>;
-  current: { name: string; left: number };
+  current: UsageButtonItem;
   open: boolean;
   opensTo: "below" | "side" | "above";
   controls: string;
@@ -375,15 +398,25 @@ export function UsageButton({
       onClick={onClick}
       className={`sidebar-usage-btn flex min-h-11 md:min-h-9 w-full items-center gap-2 rounded-card border px-3 py-2 md:px-2.5 md:py-1.5 text-sm md:text-xs shadow-sm transition-colors hover:border-accent hover:bg-surface-2 active:translate-y-px active:shadow-none ${open ? "border-accent bg-surface-2" : "border-border bg-surface"}`}
     >
-      <span className={`flex shrink-0 items-center ${hpLevel(current.left)}`}>
-        <Heart left={current.left} />
-      </span>
+      {current.kind === "api" ? (
+        <ApiBrainMark mark={current.mark} />
+      ) : (
+        <span className={`flex shrink-0 items-center ${hpLevel(current.left)}`}>
+          <Heart left={current.left} />
+        </span>
+      )}
       <span className="min-w-0 truncate" title={current.name}>
         {current.name}
       </span>
-      <span className="ml-auto shrink-0 text-xs text-muted tabular-nums">
-        {/* The sidebar is narrow: the name gets the room, "left" goes. */}
-        {current.left}%{opensTo === "side" ? "" : " left"}
+      <span className="ms-auto shrink-0 text-xs text-muted tabular-nums">
+        {current.kind === "api" ? (
+          <bdi dir="ltr">{current.value}</bdi>
+        ) : (
+          <>
+            {/* The sidebar is narrow: the name gets the room, "left" goes. */}
+            {current.left}%{opensTo === "side" ? "" : " left"}
+          </>
+        )}
       </span>
       <svg
         aria-hidden="true"
@@ -415,17 +448,20 @@ export function UsageButton({
 
 export function SubscriptionUsagePanel({
   client,
+  isOwner = true,
   clock = Date.now,
   variant = "popover",
   cycleMs = USAGE_CYCLE_MS,
 }: {
   client: Pick<HubClient, "request">;
+  isOwner?: boolean;
   clock?: () => number;
   variant?: "popover" | "inline";
   /** How long each limit shows on the closed button; tests shorten it. */
   cycleMs?: number;
 }) {
   const [subs, setSubs] = useState<readonly SubscriptionUsage[]>([]);
+  const [apiBrains, setApiBrains] = useState<readonly ApiBrainUsage[]>([]);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(clock);
   const [open, setOpen] = useState(false);
@@ -435,33 +471,60 @@ export function SubscriptionUsagePanel({
   const [shown, setShown] = useState(0);
   const button = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
+  const loadSeq = useRef(0);
   const panelId = useId();
   const load = useCallback(
     async (refresh: boolean) => {
+      const seq = ++loadSeq.current;
       setBusy(true);
-      try {
-        const out = await client.request(
-          "usage.subscriptions",
-          refresh ? { refresh } : {},
-        );
-        setSubs(out.subscriptions);
-      } catch {
-        // Not the owner, or an older Hub: nothing to show.
-        setSubs([]);
-      } finally {
+      const params = refresh ? { refresh } : {};
+      const subsTask = isOwner
+        ? client
+            .request("usage.subscriptions", params)
+            .then((out) => {
+              if (loadSeq.current !== seq) return;
+              setSubs(
+                Array.isArray(out?.subscriptions) ? out.subscriptions : [],
+              );
+              setNow(clock());
+            })
+            .catch(() => {
+              if (loadSeq.current !== seq) return;
+              setSubs([]);
+            })
+        : Promise.resolve().then(() => {
+            if (loadSeq.current !== seq) return;
+            setSubs([]);
+          });
+      const apiTask = client
+        .request("usage.apiBrains", params)
+        .then((out) => {
+          if (loadSeq.current !== seq) return;
+          setApiBrains(Array.isArray(out?.apiBrains) ? out.apiBrains : []);
+        })
+        .catch(() => {
+          if (loadSeq.current !== seq) return;
+          setApiBrains([]);
+        });
+      await Promise.all([subsTask, apiTask]);
+      if (loadSeq.current === seq) {
         setBusy(false);
         setNow(clock());
       }
     },
-    [client, clock],
+    [client, clock, isOwner],
   );
   useEffect(() => {
     void load(false);
     const timer = setInterval(() => void load(false), USAGE_POLL_MS);
     return () => clearInterval(timer);
   }, [load]);
-  // The closed button steps through every limit, one every `cycleMs`.
-  const count = usageEntries(subs).length;
+  // The closed button steps through every subscription limit, or API brains when API-only.
+  const subEntries = usageEntries(subs);
+  const buttonEntries: UsageButtonItem[] = subEntries.length
+    ? subEntries
+    : apiBrains.map(apiButtonSummary);
+  const count = buttonEntries.length;
   useEffect(() => {
     if (count < 2) return;
     const timer = setInterval(() => setShown((i) => (i + 1) % count), cycleMs);
@@ -505,8 +568,9 @@ export function SubscriptionUsagePanel({
   }, [open]);
   // Sarel 2026-11-08: "instead of just showing whatever usage is lowest (which might not
   // always matter) cycle through the different usages. About 1.5 seconds per usage."
-  const entries = usageEntries(subs);
-  const current = entries.length ? entries[shown % entries.length] : undefined;
+  const current = buttonEntries.length
+    ? buttonEntries[shown % buttonEntries.length]
+    : undefined;
   if (!current) return null;
   const toggle = () => {
     if (!open && variant === "popover" && button.current) {
@@ -537,12 +601,13 @@ export function SubscriptionUsagePanel({
           style={variant === "popover" ? place : undefined}
           className={
             variant === "popover"
-              ? "z-50 w-max max-w-[calc(100vw-1rem)] overflow-y-auto rounded-card border border-border bg-surface p-3 shadow-lg"
+              ? "z-50 w-max min-w-[278px] max-w-[calc(100vw-1rem)] overflow-y-auto rounded-card border border-border bg-surface p-3 shadow-lg"
               : "mt-2 rounded-card border border-border bg-surface p-3"
           }
         >
           <UsageBars
             subscriptions={subs}
+            apiBrains={apiBrains}
             now={now}
             busy={busy}
             onRefresh={() => void load(true)}

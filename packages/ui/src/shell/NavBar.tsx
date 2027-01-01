@@ -77,8 +77,10 @@ export function BarFooter({
           : "sidebar-footer flex flex-col gap-2 md:gap-1.5"
       }
     >
-      {/* OB-28/OB-U5, moved to the bar's foot (OB-44): the owner's usage; the bars pop out. */}
-      {isOwner && !rail ? <SubscriptionUsagePanel client={client} /> : null}
+      {/* OB-28/OB-U5, moved to the bar's foot (OB-44): subscription + API brain usage popout. */}
+      {!rail ? (
+        <SubscriptionUsagePanel client={client} isOwner={isOwner} />
+      ) : null}
       {isOwner ? (
         <HubUpdateButton
           client={client}

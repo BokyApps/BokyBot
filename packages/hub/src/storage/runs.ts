@@ -1,8 +1,10 @@
 import type { Database } from "bun:sqlite";
 import {
+  type ApiBrainUsageWindow,
   type BotId,
   type ConversationId,
   type ErrorInfo,
+  type ProviderId,
   type RoutineId,
   Run,
   type RunId,
@@ -74,6 +76,91 @@ interface ConversationUsageRow {
   cost_usd: number;
   has_cost_usd: number | null;
   has_unpriced: number | null;
+}
+
+export interface ApiBrainUsageWindowCutoffs {
+  daySince: number;
+  weekSince: number;
+  monthSince: number;
+  yearSince: number;
+}
+
+export interface ApiBrainUsageSummary {
+  day: ApiBrainUsageWindow;
+  week: ApiBrainUsageWindow;
+  month: ApiBrainUsageWindow;
+  year: ApiBrainUsageWindow;
+}
+
+interface ApiBrainUsageSqlRow {
+  provider_id: string;
+  day_runs: number;
+  day_input: number;
+  day_cached: number;
+  day_output: number;
+  day_cost: number;
+  day_has_cost: number;
+  day_has_unpriced: number;
+  week_runs: number;
+  week_input: number;
+  week_cached: number;
+  week_output: number;
+  week_cost: number;
+  week_has_cost: number;
+  week_has_unpriced: number;
+  month_runs: number;
+  month_input: number;
+  month_cached: number;
+  month_output: number;
+  month_cost: number;
+  month_has_cost: number;
+  month_has_unpriced: number;
+  year_runs: number;
+  year_input: number;
+  year_cached: number;
+  year_output: number;
+  year_cost: number;
+  year_has_cost: number;
+  year_has_unpriced: number;
+}
+
+function buildApiBrainWindow(
+  runCount: number,
+  inputTokens: number,
+  cachedInputTokens: number,
+  outputTokens: number,
+  costSum: number,
+  hasCost: number,
+  hasUnpriced: number,
+): ApiBrainUsageWindow {
+  const input = Math.max(0, Math.trunc(inputTokens));
+  const cached = Math.min(input, Math.max(0, Math.trunc(cachedInputTokens)));
+  const output = Math.max(0, Math.trunc(outputTokens));
+  let cacheHitPct: number | null = null;
+  if (input > 0) {
+    if (cached >= input) {
+      cacheHitPct = 100;
+    } else if (cached > 0) {
+      const rounded = Math.round((cached / input) * 1000) / 10;
+      cacheHitPct = Math.min(99.9, Math.max(0.1, rounded));
+    } else {
+      cacheHitPct = 0;
+    }
+  }
+  const costUsd =
+    hasCost === 1
+      ? Math.round(Math.max(0, costSum) * 1_000_000) / 1_000_000
+      : null;
+  return {
+    runCount: Math.max(0, Math.trunc(runCount)),
+    inputTokens: input,
+    cachedInputTokens: cached,
+    outputTokens: output,
+    totalTokens: input + output,
+    costUsd,
+    hasUnpriced: hasUnpriced === 1,
+    cacheHitPct,
+  };
 }
 
 export type NewRun = Omit<Input<typeof Run>, "id" | "userId"> & { id: RunId };
@@ -231,6 +318,101 @@ export function runsRepo(db: Database) {
      WHERE user_id = ?
        AND conversation_id = ?
        AND usage IS NOT NULL`,
+  );
+
+  const qApiBrainUsage = db.query<
+    ApiBrainUsageSqlRow,
+    [string, number, number, number, number]
+  >(
+    `WITH api_runs AS (
+       SELECT
+         r.user_id AS run_user_id,
+         CASE
+           WHEN r.brain IS NOT NULL AND json_extract(r.brain, '$.kind') = 'api'
+             THEN COALESCE(
+               json_extract(r.brain, '$.providerId'),
+               json_extract(r.model, '$.providerId')
+             )
+           WHEN r.brain IS NULL
+             THEN json_extract(r.model, '$.providerId')
+           ELSE NULL
+         END AS provider_id,
+         r.started_at,
+         CASE
+           WHEN json_type(r.usage, '$.inputTokens') IN ('integer', 'real')
+             AND CAST(json_extract(r.usage, '$.inputTokens') AS INTEGER) > 0
+           THEN CAST(json_extract(r.usage, '$.inputTokens') AS INTEGER)
+           ELSE 0
+         END AS input_tokens,
+         CASE
+           WHEN json_type(r.usage, '$.outputTokens') IN ('integer', 'real')
+             AND CAST(json_extract(r.usage, '$.outputTokens') AS INTEGER) > 0
+           THEN CAST(json_extract(r.usage, '$.outputTokens') AS INTEGER)
+           ELSE 0
+         END AS output_tokens,
+         CASE
+           WHEN json_type(r.usage, '$.cachedInputTokens') IN ('integer', 'real')
+             AND CAST(json_extract(r.usage, '$.cachedInputTokens') AS INTEGER) > 0
+           THEN CAST(json_extract(r.usage, '$.cachedInputTokens') AS INTEGER)
+           ELSE 0
+         END AS raw_cached_tokens,
+         CASE
+           WHEN json_type(r.usage, '$.costUsd') IN ('integer', 'real')
+             AND CAST(json_extract(r.usage, '$.costUsd') AS REAL) >= 0
+           THEN CAST(json_extract(r.usage, '$.costUsd') AS REAL)
+           ELSE NULL
+         END AS cost_usd
+       FROM runs r
+       WHERE r.usage IS NOT NULL
+         AND r.started_at >= ?2
+     ),
+     normalized AS (
+       SELECT
+         a.provider_id,
+         a.started_at,
+         a.input_tokens,
+         a.output_tokens,
+         MIN(a.raw_cached_tokens, a.input_tokens) AS cached_input_tokens,
+         a.cost_usd
+       FROM api_runs a
+       LEFT JOIN providers p ON p.id = a.provider_id
+       WHERE a.provider_id IS NOT NULL
+         AND a.provider_id != ''
+         AND ((a.input_tokens + a.output_tokens) > 0 OR a.cost_usd IS NOT NULL)
+         AND (p.user_id = ?1 OR a.run_user_id = ?1)
+     )
+     SELECT
+       provider_id,
+       COALESCE(SUM(CASE WHEN started_at >= ?5 THEN 1 ELSE 0 END), 0) AS day_runs,
+       COALESCE(SUM(CASE WHEN started_at >= ?5 THEN input_tokens ELSE 0 END), 0) AS day_input,
+       COALESCE(SUM(CASE WHEN started_at >= ?5 THEN cached_input_tokens ELSE 0 END), 0) AS day_cached,
+       COALESCE(SUM(CASE WHEN started_at >= ?5 THEN output_tokens ELSE 0 END), 0) AS day_output,
+       COALESCE(SUM(CASE WHEN started_at >= ?5 AND cost_usd IS NOT NULL THEN cost_usd ELSE 0 END), 0) AS day_cost,
+       COALESCE(MAX(CASE WHEN started_at >= ?5 AND cost_usd IS NOT NULL THEN 1 ELSE 0 END), 0) AS day_has_cost,
+       COALESCE(MAX(CASE WHEN started_at >= ?5 AND (input_tokens + output_tokens) > 0 AND cost_usd IS NULL THEN 1 ELSE 0 END), 0) AS day_has_unpriced,
+       COALESCE(SUM(CASE WHEN started_at >= ?4 THEN 1 ELSE 0 END), 0) AS week_runs,
+       COALESCE(SUM(CASE WHEN started_at >= ?4 THEN input_tokens ELSE 0 END), 0) AS week_input,
+       COALESCE(SUM(CASE WHEN started_at >= ?4 THEN cached_input_tokens ELSE 0 END), 0) AS week_cached,
+       COALESCE(SUM(CASE WHEN started_at >= ?4 THEN output_tokens ELSE 0 END), 0) AS week_output,
+       COALESCE(SUM(CASE WHEN started_at >= ?4 AND cost_usd IS NOT NULL THEN cost_usd ELSE 0 END), 0) AS week_cost,
+       COALESCE(MAX(CASE WHEN started_at >= ?4 AND cost_usd IS NOT NULL THEN 1 ELSE 0 END), 0) AS week_has_cost,
+       COALESCE(MAX(CASE WHEN started_at >= ?4 AND (input_tokens + output_tokens) > 0 AND cost_usd IS NULL THEN 1 ELSE 0 END), 0) AS week_has_unpriced,
+       COALESCE(SUM(CASE WHEN started_at >= ?3 THEN 1 ELSE 0 END), 0) AS month_runs,
+       COALESCE(SUM(CASE WHEN started_at >= ?3 THEN input_tokens ELSE 0 END), 0) AS month_input,
+       COALESCE(SUM(CASE WHEN started_at >= ?3 THEN cached_input_tokens ELSE 0 END), 0) AS month_cached,
+       COALESCE(SUM(CASE WHEN started_at >= ?3 THEN output_tokens ELSE 0 END), 0) AS month_output,
+       COALESCE(SUM(CASE WHEN started_at >= ?3 AND cost_usd IS NOT NULL THEN cost_usd ELSE 0 END), 0) AS month_cost,
+       COALESCE(MAX(CASE WHEN started_at >= ?3 AND cost_usd IS NOT NULL THEN 1 ELSE 0 END), 0) AS month_has_cost,
+       COALESCE(MAX(CASE WHEN started_at >= ?3 AND (input_tokens + output_tokens) > 0 AND cost_usd IS NULL THEN 1 ELSE 0 END), 0) AS month_has_unpriced,
+       COUNT(*) AS year_runs,
+       COALESCE(SUM(input_tokens), 0) AS year_input,
+       COALESCE(SUM(cached_input_tokens), 0) AS year_cached,
+       COALESCE(SUM(output_tokens), 0) AS year_output,
+       COALESCE(SUM(CASE WHEN cost_usd IS NOT NULL THEN cost_usd ELSE 0 END), 0) AS year_cost,
+       COALESCE(MAX(CASE WHEN cost_usd IS NOT NULL THEN 1 ELSE 0 END), 0) AS year_has_cost,
+       COALESCE(MAX(CASE WHEN (input_tokens + output_tokens) > 0 AND cost_usd IS NULL THEN 1 ELSE 0 END), 0) AS year_has_unpriced
+     FROM normalized
+     GROUP BY provider_id`,
   );
 
   const runArgs = (r: Run): Bind[] => [
@@ -481,6 +663,61 @@ export function runsRepo(db: Database) {
         hasCostUsd: row?.has_cost_usd === 1,
         hasUnpriced: row?.has_unpriced === 1,
       };
+    },
+
+    summarizeApiBrainUsage(
+      userId: UserId,
+      windows: ApiBrainUsageWindowCutoffs,
+    ): Map<ProviderId, ApiBrainUsageSummary> {
+      const rows = qApiBrainUsage.all(
+        userId,
+        windows.yearSince,
+        windows.monthSince,
+        windows.weekSince,
+        windows.daySince,
+      );
+      const out = new Map<ProviderId, ApiBrainUsageSummary>();
+      for (const row of rows) {
+        out.set(row.provider_id as ProviderId, {
+          day: buildApiBrainWindow(
+            row.day_runs,
+            row.day_input,
+            row.day_cached,
+            row.day_output,
+            row.day_cost,
+            row.day_has_cost,
+            row.day_has_unpriced,
+          ),
+          week: buildApiBrainWindow(
+            row.week_runs,
+            row.week_input,
+            row.week_cached,
+            row.week_output,
+            row.week_cost,
+            row.week_has_cost,
+            row.week_has_unpriced,
+          ),
+          month: buildApiBrainWindow(
+            row.month_runs,
+            row.month_input,
+            row.month_cached,
+            row.month_output,
+            row.month_cost,
+            row.month_has_cost,
+            row.month_has_unpriced,
+          ),
+          year: buildApiBrainWindow(
+            row.year_runs,
+            row.year_input,
+            row.year_cached,
+            row.year_output,
+            row.year_cost,
+            row.year_has_cost,
+            row.year_has_unpriced,
+          ),
+        });
+      }
+      return out;
     },
   };
 }

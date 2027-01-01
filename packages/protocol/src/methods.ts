@@ -272,6 +272,7 @@ import {
 import { ROUTINE_MAX_PER_USER, Routine, RoutineFields } from "./routines.ts";
 import { notification, request } from "./rpc.ts";
 import {
+  ApiBrainUsage,
   BrainView,
   HarnessView,
   ManagedRuntimeId,
@@ -1503,6 +1504,18 @@ export const ClientToHub = {
       subscriptions: z
         .array(SubscriptionUsage)
         .max(SubscriptionId.options.length),
+    }),
+  ),
+  /**
+   * Rolling 24h / 7d / 30d / 365d cost, token, and weighted cache-hit totals for the
+   * signed-in user's own and shared API brains. Brain owners see combined totals across
+   * everyone using brains they pay for; recipients see strictly their own runs.
+   */
+  "usage.apiBrains": request(
+    z.object({ refresh: z.boolean().optional() }).strict(),
+    z.object({
+      apiBrains: z.array(ApiBrainUsage).max(128),
+      checkedAt: Timestamp,
     }),
   ),
   "runtime.scan": request(

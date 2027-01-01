@@ -177,7 +177,7 @@ export function sessionConnections() {
 
 export function isSessionActivity(method: string, params: unknown): boolean {
   if (method === "client.subscribe") return false;
-  if (method === "usage.subscriptions")
+  if (method === "usage.subscriptions" || method === "usage.apiBrains")
     return (params as { refresh?: unknown } | null)?.refresh === true;
   return true;
 }

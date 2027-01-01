@@ -1,6 +1,6 @@
 ---
 title: "Subscriptions and usage"
-summary: "Which sign-ins exist, why every harness runs on its own sign-in, what usage bars show, and how bots inspect their own token and USD cost usage"
+summary: "Which sign-ins exist, why every harness runs on its own sign-in, what subscription bars and API brain usage grids show, and how bots inspect their own usage"
 updated: "2027-01-01"
 sources: []
 ---
@@ -49,13 +49,15 @@ terms-of-service breach (Antigravity's terms in particular can get an account ba
 account is its own brain: pick the account you want on the bot's Brain select. Several
 accounts of one harness never share work automatically.
 
-## Usage bars
+## Usage bars and API brain usage
 
-The sidebar has a **Usage** button with a heart. It opens a popout grouped by brain: each
-signed-in account is its own heading, titled as its card in Settings > Brains is (for example
-"Claude Code – you@example.com"), with one thin bar per limit window underneath and when that
-window resets. A subscription that is off shows nothing, and a provider that exposes no usage
-shows no bars.
+The sidebar has a **Usage** button (with a pixel heart when subscription limits are active, or
+an API brain mark when only API brains are configured). It opens a popout grouped by brain:
+
+- **Subscription harnesses (health bars, owner-only):** each signed-in account is its own
+  heading, titled as its card in Settings > Brains is (for example "Claude Code – you@example.com"),
+  with one thin bar per limit window underneath and when that window resets. A subscription that
+  is off shows nothing, and a provider that exposes no usage shows no bars.
 
 What is read today:
 
@@ -73,6 +75,20 @@ What is read today:
 
 Usage is cached for five minutes, and the refresh button is throttled. A bar that looks stuck
 usually means the subscription is off, signed out or rate-limited; check Settings > Brains.
+
+- **API brains (compact 3×4 usage grid, no health bar):** every signed-in user (owner or member)
+  sees their own enabled pay-as-you-go API brains (OpenRouter, NanoGPT, Vercel AI Gateway,
+  Anthropic API, OpenAI API, Google Gemini API, xAI API, OpenCode Zen, Ollama, and custom
+  OpenAI-compatible providers) plus active shared API brains (`from <Owner>`), aggregated
+  locally from SQLite via `usage.apiBrains` with zero external API calls. Each API brain displays
+  **Cost** (USD, with `+` when some runs in the window are unpriced and `—` when none are priced),
+  **Tokens** (input + output), and weighted **Cache** hit rate across **Day** (24h), **Week**
+  (7d), **Month** (30d), and **Year** (365d) under one shared column header, while brains with
+  no runs in the past year collapse to a single `No usage` line. Subscription OAuth providers
+  (ChatGPT, Grok, OpenCode Go) stay excluded from the API grid. For shared API brains, the brain
+  owner (payer) sees combined spend, tokens, and weighted cache hit across everyone using that
+  brain, while recipients see strictly their own runs (never other members' runs or private base
+  URLs). Clicking **Refresh** updates both subscription quotas and local API brain usage.
 
 ## Costs
 

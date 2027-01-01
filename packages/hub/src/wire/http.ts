@@ -201,7 +201,7 @@ export function wireHandler(deps: WireHandlerDeps): WireHandler {
       runtimes.login,
       runtimes.harnesses.invalidate,
     ),
-    usageHandler(runtimes.subscriptions, storage),
+    usageHandler(runtimes.subscriptions, storage, now),
     runtimeAccountHandler({
       storage,
       dataDir: config.dataDir,
