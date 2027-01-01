@@ -199,10 +199,16 @@ function setup(
   };
 }
 
-test("compareSemver orders strict semver releases and ignores non-semver labels", () => {
+test("compareSemver orders 3-part and 4-part releases and ignores non-release labels", () => {
   expect(compareSemver("1.2.0", "1.2.0")).toBe(0);
   expect(compareSemver("v1.3.0", "1.2.9")).toBeGreaterThan(0);
   expect(compareSemver("1.1.9", "v1.2.0")).toBeLessThan(0);
+  expect(compareSemver("v0.8.2", "v0.8.2.0")).toBe(0);
+  expect(compareSemver("v0.8.2.1", "v0.8.2")).toBeGreaterThan(0);
+  expect(compareSemver("v0.9.0.1", "v0.9.0.2")).toBeLessThan(0);
+  expect(compareSemver("v0.9.0.10", "v0.9.0.2")).toBeGreaterThan(0);
+  expect(compareSemver("v0.9.0.9", "v0.9.1.0")).toBeLessThan(0);
+  expect(compareSemver("v0.9.0.1.2", "v0.9.0.1")).toBeNull();
   expect(compareSemver("dev", "1.2.0")).toBeNull();
   expect(compareSemver("edge-abc1234", "1.2.0")).toBeNull();
 });

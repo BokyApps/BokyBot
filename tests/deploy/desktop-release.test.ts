@@ -118,6 +118,29 @@ describe("desktop release workflow contract", () => {
     ).toBe(false);
   });
 
+  test("supports 4-part vx.y.z.a tags for GHCR major.minor tags and Tauri release config", () => {
+    const imageSteps = workflow.jobs.image?.steps ?? [];
+    const imageBuildStep = imageSteps.find((s) =>
+      s.run?.includes("docker buildx build"),
+    );
+    expect(imageBuildStep?.run).toContain(
+      'if [[ "$plain" =~ ^([0-9]+\\.[0-9]+)\\.[0-9]+(\\.[0-9]+)?$ ]]; then',
+    );
+    const bashRematch = ["$", "{BASH_REMATCH[1]}"].join("");
+    expect(imageBuildStep?.run).toContain(
+      `tags+=(--tag "$image:${bashRematch}")`,
+    );
+
+    const desktopSteps = workflow.jobs.desktop?.steps ?? [];
+    const tauriStep = desktopSteps.find((s) =>
+      s.run?.includes("@tauri-apps/cli@2 build"),
+    );
+    expect(tauriStep?.run).toContain("bun scripts/release.ts tauri-config");
+    expect(tauriStep?.run).toContain(
+      "--out apps/desktop/src-tauri/tauri.release.conf.json",
+    );
+  });
+
   test("keeps every GitHub Action pinned to a 40-hex commit SHA (SEC-02)", () => {
     const usesMatches = [...RELEASE_YML.matchAll(/^\s*-?\s*uses:\s*(\S+)/gm)];
     expect(usesMatches.length).toBeGreaterThanOrEqual(10);

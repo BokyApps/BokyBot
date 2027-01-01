@@ -10,6 +10,25 @@ This file sets repository-wide conventions for humans and coding agents working 
   - `bun test` (or targeted test suites for the changed packages plus `bun test packages/hub/src/memory/wiki/platform.test.ts` whenever built-in docs change)
   - `bun test tests/security` when modifying approvals, auth, wiki, vault, sandbox, or update/deploy code
 
+## Release Versioning & Batching Policy (`vx.y.z.a`)
+
+BokyBot uses a **4-part release version format** (`vx.y.z.a`) derived from Git tags:
+
+- **`x`** — Complete app redesign (currently `0`).
+- **`y`** — New feature added or an existing feature considerably improved/overhauled (e.g., going live with multi-user, or the API-brain harness overhaul).
+- **`z`** — Minor updates and bug fixes.
+- **`a`** — Single tiny update that does not affect usability (e.g., changing a word, spelling fix).
+
+### Release rules
+
+1. **Batch `z` and `a` updates:** Batch `z`-level and `a`-level updates together before rolling out — never push a flood of tiny `a`-level releases (like 7 in a day).
+2. **Ask when unsure:** If unsure which version level bump (`x`, `y`, `z`, or `a`) applies for a release, always ask the user first before tagging or bumping.
+3. **Backward compatibility & 3-part manifests:**
+   - Git tags (`vx.y.z.a`) are the canonical release version source of truth. Hub, Node, and release verifiers treat legacy 3-part tags (`vx.y.z`) identically to `vx.y.z.0`.
+   - Workspace `package.json` files and `apps/desktop/src-tauri/Cargo.toml` stay at `"0.0.0"` in source because npm and Cargo enforce 3-part SemVer.
+   - `apps/android/app/build.gradle.kts` accepts 4-part `versionName` strings directly (always pair with a monotonically increasing integer `versionCode`).
+   - `.github/workflows/release.yml` maps 4-part tags for Tauri 2 desktop builds via `scripts/release.ts tauri-config` (`x.y.z.0` → `x.y.z`; `x.y.z.a` with `a > 0` → `x.y.z+a`, plus 4-part Windows WiX `ProductVersion` `x.y.z.a`), and updates `deploy/get.sh` `VERSION="vx.y.z.a"` before tagging.
+
 ## Mandatory Documentation Sync Rule (Prevent Doc Drift)
 
 Every bot on a BokyBot Hub answers questions about how BokyBot works by reading the shipped,

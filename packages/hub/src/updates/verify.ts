@@ -4,7 +4,10 @@ export const RELEASE_FORMAT = "bokybot-release/1";
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
-const VERSION_RE = /^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+const VERSION_RE =
+  /^v?\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const VERSION_PARTS_RE =
+  /^v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/;
 const KEY_RE = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const SIG_RE = /^[A-Za-z0-9_-]{85}[AQgw]$/;
 const REPO_RE =
@@ -92,13 +95,16 @@ function repositoryOf(ref: string): string | null {
 }
 
 function precedence(v: string) {
-  const m =
-    VERSION_RE.test(v) &&
-    /^v?(\d+)\.(\d+)\.(\d+)(?:([-+])([0-9A-Za-z.-]+))?$/.exec(v);
+  const m = VERSION_RE.test(v) && VERSION_PARTS_RE.exec(v);
   if (!m) return null;
   return {
-    core: [BigInt(m[1] ?? 0), BigInt(m[2] ?? 0), BigInt(m[3] ?? 0)] as const,
-    pre: m[4] === "-" && m[5] !== undefined ? m[5].split(".") : [],
+    core: [
+      BigInt(m[1] ?? 0),
+      BigInt(m[2] ?? 0),
+      BigInt(m[3] ?? 0),
+      BigInt(m[4] ?? 0),
+    ] as const,
+    pre: m[5] !== undefined ? m[5].split(".") : [],
   };
 }
 
@@ -106,7 +112,7 @@ export function compareVersions(a: string, b: string): number | null {
   const pa = precedence(a);
   const pb = precedence(b);
   if (!pa || !pb) return null;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     const d = (pa.core[i] as bigint) - (pb.core[i] as bigint);
     if (d !== 0n) return d < 0n ? -1 : 1;
   }

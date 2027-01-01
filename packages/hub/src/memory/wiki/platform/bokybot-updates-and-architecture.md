@@ -1,7 +1,7 @@
 ---
 title: "Hub updates and deployment architecture"
 summary: "How BokyBot builds slim Hub images, runs pre-flight migration checks, snapshots rollbacks, streams live update progress, and ships decoupled node binaries"
-updated: "2026-12-31"
+updated: "2027-01-01"
 sources: []
 ---
 # Hub updates and deployment architecture
@@ -51,8 +51,9 @@ Device-node binaries (`linux`, `windows`, and `darwin` for `x64` and `arm64`) ar
 baked into the Hub container image:
 
 - **GitHub Releases + rolling edge:** CI builds and publishes node binaries independently to
-  GitHub Releases under tagged releases (`vX.Y.Z`) and a rolling `node-edge` release for
-  `main`, accompanied by a release manifest listing SHA-256 checksums for every target.
+  GitHub Releases under tagged releases (`vx.y.z.a`, with legacy `vX.Y.Z` compatibility) and
+  a rolling `node-edge` release for `main`, accompanied by a release manifest listing SHA-256
+  checksums for every target.
 - **SHA-256 verification & Hub proxy cache:** The Linux (`/install/node.sh`) and Windows
   (`/install/node.ps1`) installers and node self-updates verify every downloaded binary
   against its expected SHA-256 digest. Devices can fetch binaries directly from GitHub
@@ -64,6 +65,21 @@ baked into the Hub container image:
   Pending updates survive Hub restarts, auto-apply on reconnect once the node completes its
   handshake, clear automatically if the node connects on the target version or newer, and
   enforce a retry cap + cooldown so a failing node never enters an infinite update loop.
+
+## Release versioning (`vx.y.z.a`)
+
+BokyBot versions releases with a 4-part Git tag (`vx.y.z.a`):
+
+- **`x`** — Complete app redesign (currently `0`).
+- **`y`** — New feature added or an existing feature considerably improved/overhauled.
+- **`z`** — Minor updates and bug fixes.
+- **`a`** — Single tiny update that does not affect usability (such as copy or spelling tweaks).
+
+`z` and `a` updates are batched before rolling out rather than cutting many tiny `a`-level
+releases in a day. Hub, node, and release verifiers accept both 4-part `vx.y.z.a` tags and
+legacy 3-part `vx.y.z` tags (compared as `x.y.z.0`). For 3-part-only desktop manifests
+(Tauri 2), the release pipeline maps `x.y.z.0` to `x.y.z` and `x.y.z.a` (`a > 0`) to
+`x.y.z+a` while keeping 4-part Windows MSI `ProductVersion` values.
 
 ## Related
 

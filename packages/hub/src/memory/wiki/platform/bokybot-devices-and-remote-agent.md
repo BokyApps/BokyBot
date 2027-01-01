@@ -1,7 +1,7 @@
 ---
 title: "Devices and the remote agent"
 summary: "How devices join, Windows System Tray & battery-safe installs, Linux/macOS nodes, Computer Use batching, and decoupled SHA-256 node releases"
-updated: "2026-12-31"
+updated: "2027-01-01"
 sources: []
 ---
 # Devices and the remote agent
@@ -209,8 +209,9 @@ battery-safe PowerShell installer (`/install/node.ps1`):
   (macOS) on `x64` and `arm64`. Linux devices install via `/install/node.sh` as a per-user
   systemd service (`bokybot-node`).
 - **Decoupled GitHub Releases + SHA-256 verification:** Node binaries are published
-  independently from the Hub image via GitHub Releases (versioned `vX.Y.Z` tags and rolling
-  `node-edge` builds on `main`) with a SHA-256 release manifest. Installers and node
+  independently from the Hub image via GitHub Releases (versioned `vx.y.z.a` tags, with
+  legacy `vX.Y.Z` compatibility, and rolling `node-edge` builds on `main`) with a SHA-256
+  release manifest. Installers and node
   self-updates verify every binary's SHA-256 checksum, downloading either directly from
   GitHub Releases or through the Hub's on-demand `/data/node-cache` proxy (see
   [[bokybot-updates-and-architecture]]).

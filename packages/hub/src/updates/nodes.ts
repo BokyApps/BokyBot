@@ -45,7 +45,7 @@ const REQUEST_TIMEOUT_MS = 20_000;
 const LEGACY_QUEUE_FILE = "node-queue.json";
 const MAX_LEGACY_QUEUE_BYTES = 256 * 1024;
 const PROGRESS_STEP = 10;
-const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)$/;
+const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$/;
 
 const ACTIVE: ReadonlySet<DeviceUpdateStage> = new Set([
   "pushing",
@@ -90,18 +90,29 @@ interface UpdateState {
 }
 
 /**
- * Compares two strict `v?MAJOR.MINOR.PATCH` semver labels.
- * Returns positive if `a > b`, negative if `a < b`, 0 if equal, or null if either is not semver.
+ * Compares two strict release labels (`v?x.y.z.a` or legacy 3-part `v?x.y.z`, treated as
+ * `x.y.z.0`). Returns positive if `a > b`, negative if `a < b`, 0 if equal, or null if
+ * either is not a release version.
  */
 export function compareSemver(a: string, b: string): number | null {
   const ma = SEMVER_RE.exec(a.trim());
   const mb = SEMVER_RE.exec(b.trim());
   if (!ma || !mb) return null;
-  const aParts = [Number(ma[1]), Number(ma[2]), Number(ma[3])];
-  const bParts = [Number(mb[1]), Number(mb[2]), Number(mb[3])];
-  for (let i = 0; i < 3; i += 1) {
-    const diff = (aParts[i] ?? 0) - (bParts[i] ?? 0);
-    if (diff !== 0) return diff;
+  const aParts = [
+    BigInt(ma[1] ?? 0),
+    BigInt(ma[2] ?? 0),
+    BigInt(ma[3] ?? 0),
+    BigInt(ma[4] ?? 0),
+  ];
+  const bParts = [
+    BigInt(mb[1] ?? 0),
+    BigInt(mb[2] ?? 0),
+    BigInt(mb[3] ?? 0),
+    BigInt(mb[4] ?? 0),
+  ];
+  for (let i = 0; i < 4; i += 1) {
+    const diff = (aParts[i] ?? 0n) - (bParts[i] ?? 0n);
+    if (diff !== 0n) return diff < 0n ? -1 : 1;
   }
   return 0;
 }

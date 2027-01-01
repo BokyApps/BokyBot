@@ -111,8 +111,66 @@ export type ReleaseCheck =
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
-/** A calm version: `v1.2.3`, optionally with a pre-release or build suffix. No spaces or slashes. */
-const VERSION_RE = /^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+/**
+ * A calm release version: `vx.y.z.a` (or legacy 3-part `vx.y.z`), optionally with a
+ * pre-release (`-…`) and/or build metadata (`+…`) suffix. No spaces or slashes.
+ */
+const VERSION_RE =
+  /^v?\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const VERSION_PARTS_RE =
+  /^v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/;
+
+export interface TauriReleaseConfig {
+  version: string;
+  bundle: {
+    createUpdaterArtifacts: false;
+    windows?: {
+      wix: {
+        version: string;
+      };
+    };
+  };
+}
+
+/**
+ * Maps a BokyBot release version (`vx.y.z.a` or legacy `vx.y.z`) to the Tauri 2 config
+ * overlay. Tauri's top-level `version` enforces strict 3-part SemVer (`x.y.z`), so a
+ * non-zero 4th component `a` is carried as numeric build metadata (`x.y.z+a`) while
+ * `a === 0` maps to `x.y.z`. Non-prerelease 4-part releases also pass `x.y.z.a` to
+ * Windows WiX (`bundle.windows.wix.version`).
+ */
+export function buildTauriReleaseConfig(version: string): TauriReleaseConfig {
+  const m = VERSION_PARTS_RE.exec(version.trim());
+  if (!m) {
+    throw new Error("release: version must look like v1.2.3 or v1.2.3.4");
+  }
+  const base = `${m[1]}.${m[2]}.${m[3]}`;
+  const tiny = m[4];
+  const pre = m[5] !== undefined ? `-${m[5]}` : "";
+  const build = m[6];
+
+  let tauriVersion = `${base}${pre}`;
+  if (tiny !== undefined && tiny !== "0") {
+    tauriVersion += build ? `+${tiny}.${build}` : `+${tiny}`;
+  } else if (build) {
+    tauriVersion += `+${build}`;
+  }
+
+  const config: TauriReleaseConfig = {
+    version: tauriVersion,
+    bundle: {
+      createUpdaterArtifacts: false,
+    },
+  };
+  if (tiny !== undefined && m[5] === undefined && build === undefined) {
+    config.bundle.windows = {
+      wix: {
+        version: `${base}.${tiny}`,
+      },
+    };
+  }
+  return config;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -228,7 +286,7 @@ export async function buildManifest(
   options: BuildManifestOptions,
 ): Promise<ReleaseManifest> {
   if (!VERSION_RE.test(options.version)) {
-    throw new Error("release: version must look like v1.2.3");
+    throw new Error("release: version must look like v1.2.3 or v1.2.3.4");
   }
   const artifacts: ReleaseArtifact[] = [];
   for (const target of RELEASE_TARGETS) {
@@ -713,8 +771,23 @@ async function main(argv: string[]): Promise<number> {
       process.stdout.write(`release: ${result.manifest.version} verifies\n`);
       return 0;
     }
+    case "tauri-config": {
+      const version = flag(rest, "--version");
+      const out = flag(rest, "--out");
+      if (!version || !out) {
+        fail("release: tauri-config needs --version and --out");
+      }
+      const config = buildTauriReleaseConfig(version);
+      await writeFile(out, `${JSON.stringify(config, null, 2)}\n`);
+      process.stdout.write(
+        `release: wrote ${out} (tauri version ${config.version})\n`,
+      );
+      return 0;
+    }
     default:
-      fail("release: expected one of: keygen, manifest, sign, verify");
+      fail(
+        "release: expected one of: keygen, manifest, sign, verify, tauri-config",
+      );
   }
 }
 

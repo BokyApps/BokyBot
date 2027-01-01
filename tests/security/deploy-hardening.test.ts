@@ -351,6 +351,37 @@ describe("an older signed release cannot be replayed to downgrade the Hub", () =
     expect(compareVersions("v1.2.3", "1.2.3")).toBe(0);
     expect(compareVersions("v1.2.3+build.7", "v1.2.3")).toBe(0);
   });
+
+  test("4-part vx.y.z.a versions order cleanly and stay compatible with legacy 3-part tags", () => {
+    const ordered = [
+      "v0.8.2",
+      "v0.8.2.1",
+      "v0.9.0.0",
+      "v0.9.0.1-rc.1",
+      "v0.9.0.1",
+      "v0.9.0.2",
+      "v0.9.0.10",
+      "v0.9.1.0",
+      "v0.10.0.0",
+      "v1.0.0.0",
+    ];
+    for (let i = 0; i + 1 < ordered.length; i++) {
+      const a = ordered[i] as string;
+      const b = ordered[i + 1] as string;
+      expect({ a, b, order: compareVersions(a, b) }).toEqual({
+        a,
+        b,
+        order: -1,
+      });
+      expect(compareVersions(b, a)).toBe(1);
+    }
+    expect(compareVersions("v0.8.2", "v0.8.2.0")).toBe(0);
+    expect(compareVersions("v0.9.1", "0.9.1.0")).toBe(0);
+    expect(compareVersions("v0.9.0.1+build.4", "v0.9.0.1")).toBe(0);
+    expect(compareVersions("v0.9.0.1-rc.1+build.4", "v0.9.0.1-rc.1")).toBe(0);
+    expect(compareVersions("v0.9.0.1.2", "v0.9.0.1")).toBeNull();
+    expect(compareVersions("v0.9", "v0.9.0.0")).toBeNull();
+  });
 });
 
 // ── The installer, run for real against stub tools ────────────────────────────────

@@ -27,6 +27,7 @@ import {
   sanitizeHttpsUrl,
   sanitizeUpdateText,
 } from "./service.ts";
+import { compareVersions, isValidSemVer } from "./verify.ts";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -180,6 +181,69 @@ describe("HubUpdatesService", () => {
     tag = "v0.0.9";
     const older = await f.svc.check();
     expect(older.state).toBe("idle");
+  });
+
+  test("supports 4-part vx.y.z.a releases and backward-compatible 3-part comparisons", async () => {
+    expect(isValidSemVer("v0.9.0.1")).toBe(true);
+    expect(isValidSemVer("0.9.0.1")).toBe(true);
+    expect(isValidSemVer("v0.8.2")).toBe(true);
+    expect(isValidSemVer("v0.9.0.1.2")).toBe(false);
+    expect(compareVersions("v0.8.2", "v0.8.2.0")).toBe(0);
+    expect(compareVersions("v0.8.2", "v0.8.2.1")).toBe(-1);
+    expect(compareVersions("v0.9.0.1", "v0.9.0.2")).toBe(-1);
+    expect(compareVersions("v0.9.0.2", "v0.9.1.0")).toBe(-1);
+    expect(compareVersions("v0.9.0.10", "v0.9.0.2")).toBe(1);
+
+    let tag = "v0.8.2.0";
+    const f = setup({
+      currentVersion: "v0.8.2",
+      env: { BOKY_UPDATE_CHANNEL: "release" },
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            tag_name: tag,
+            body: "Four-part release",
+            html_url: `https://github.com/BokyApps/BokyBot/releases/tag/${tag}`,
+            published_at: "2027-01-01T00:00:00Z",
+          }),
+          { status: 200 },
+        ),
+    });
+
+    const sameAsThreePart = await f.svc.check();
+    expect(sameAsThreePart.state).toBe("idle");
+
+    tag = "v0.8.2.1";
+    const tinyNewer = await f.svc.check();
+    expect(tinyNewer.state).toBe("available");
+    expect(tinyNewer.latestVersion).toBe("v0.8.2.1");
+
+    const f4 = setup({
+      currentVersion: "v0.9.0.1",
+      env: { BOKY_UPDATE_CHANNEL: "release" },
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            tag_name: tag,
+            body: "Four-part update",
+            html_url: `https://github.com/BokyApps/BokyBot/releases/tag/${tag}`,
+            published_at: "2027-01-01T00:00:00Z",
+          }),
+          { status: 200 },
+        ),
+    });
+
+    tag = "v0.9.0.2";
+    expect((await f4.svc.check()).state).toBe("available");
+
+    tag = "v0.9.1.0";
+    expect((await f4.svc.check()).state).toBe("available");
+
+    tag = "v0.9.0.1";
+    expect((await f4.svc.check()).state).toBe("idle");
+
+    tag = "v0.9.0";
+    expect((await f4.svc.check()).state).toBe("idle");
   });
 
   test("compares git commit SHAs in branch mode and single-flights concurrent checks", async () => {

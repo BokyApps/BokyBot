@@ -174,7 +174,7 @@ export const ALLOWED_GITHUB_DOWNLOAD_HOSTS: readonly string[] = [
 const GITHUB_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const RELEASE_TAG_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const ASSET_NAME_RE = /^[A-Za-z0-9._-]{1,128}$/;
-const STABLE_SEMVER_RE = /^v(\d+\.\d+\.\d+)$/;
+const STABLE_SEMVER_RE = /^v(\d+\.\d+\.\d+(?:\.\d+)?)$/;
 const EDGE_VERSION_RE = /^edge-[0-9a-f]{7,40}$/i;
 
 export const NodeReleaseTarget = z.object({
@@ -288,7 +288,7 @@ export function isAllowedGitHubNodeUrl(
 
 /**
  * Maps a BokyBot node version label to its canonical GitHub Releases tag:
- * - `v1.2.3` -> `v1.2.3`
+ * - `v1.2.3.4` or legacy `v1.2.3` -> `v1.2.3.4` / `v1.2.3`
  * - `edge-<sha>` -> `node-edge`
  * Returns null for local/dev/test versions that should download from the Hub directly.
  */
