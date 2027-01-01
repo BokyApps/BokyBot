@@ -1,5 +1,11 @@
 import type { Database } from "bun:sqlite";
-import type { BotId, ConversationId, RunId, UserId } from "@bokybot/protocol";
+import {
+  type BotId,
+  type ConversationId,
+  type RunId,
+  sanitizeUpstreamModelId,
+  type UserId,
+} from "@bokybot/protocol";
 import { StorageError } from "./errors.ts";
 import type { Bind } from "./util.ts";
 
@@ -50,6 +56,10 @@ export interface FinishRunTelemetry {
   errorCategory?: string | null | undefined;
   durationMs: number;
   finishedAt: number;
+  brainId?: string | null | undefined;
+  requestedModel?: string | null | undefined;
+  resolvedModel?: string | null | undefined;
+  modelMismatch?: boolean | undefined;
 }
 
 export interface TelemetrySummaryOptions {
@@ -141,6 +151,7 @@ const SECRET_CATEGORY_PREFIX_RE =
   /^(?:sk-|gh[pousr]_|glpat-|aiza|xox[a-z]-|vlt_|akia|asia|bearer|eyj)/i;
 const SAFE_TRIGGER_RE = /^[a-zA-Z0-9_.-]{1,32}$/;
 const SAFE_STATUS_RE = /^[a-zA-Z0-9_.-]{1,32}$/;
+const SAFE_BRAIN_ID_RE = /^[a-zA-Z0-9_.:-]{1,160}$/;
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
 const MAX_P95_SAMPLES_PER_TOOL = 2000;
@@ -304,7 +315,11 @@ export function telemetryRepo(db: Database) {
      SET status = ?,
          error_category = ?,
          duration_ms = ?,
-         finished_at = ?
+         finished_at = ?,
+         brain_id = COALESCE(?, brain_id),
+         requested_model = COALESCE(?, requested_model),
+         resolved_model = COALESCE(?, resolved_model),
+         model_mismatch = CASE WHEN ? = 1 THEN 1 ELSE COALESCE(model_mismatch, 0) END
      WHERE run_id = ? AND user_id = ?`,
   );
 
@@ -569,11 +584,23 @@ export function telemetryRepo(db: Database) {
         status === "succeeded"
           ? null
           : sanitizeErrorCategory(input.errorCategory);
+      const rawBrainId =
+        typeof input.brainId === "string" ? input.brainId.trim() : "";
+      const brainId = SAFE_BRAIN_ID_RE.test(rawBrainId) ? rawBrainId : null;
+      const requestedModel =
+        sanitizeUpstreamModelId(input.requestedModel) ?? null;
+      const resolvedModel =
+        sanitizeUpstreamModelId(input.resolvedModel) ?? null;
+      const modelMismatch = input.modelMismatch === true ? 1 : 0;
       qUpdateRunFinish.run(
         status,
         errorCategory,
         sanitizeNonNegInt(input.durationMs),
         sanitizeNonNegInt(input.finishedAt),
+        brainId,
+        requestedModel,
+        resolvedModel,
+        modelMismatch,
         input.runId,
         input.userId,
       );

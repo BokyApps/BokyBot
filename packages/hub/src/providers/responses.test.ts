@@ -643,4 +643,60 @@ describe("ResponsesProvider: what the body is (D-01)", () => {
       costUsd: 0.0021,
     });
   });
+
+  test("captures upstream resolved model from response.created, response.completed, and JSON payloads", async () => {
+    const sseFetch = fake({
+      frames: sse([
+        {
+          type: "response.created",
+          response: { id: "resp_1", model: "gpt-5.4-2026-03-01" },
+        },
+        { type: "response.output_text.delta", delta: "ok" },
+        {
+          type: "response.completed",
+          response: {
+            id: "resp_1",
+            model: "gpt-5.4-2026-03-01",
+            usage: { input_tokens: 10, output_tokens: 2 },
+          },
+        },
+      ]),
+    });
+    const sseEvents = await collect(provider(sseFetch.fetch).stream(hello));
+    expect(sseEvents).toContainEqual({
+      type: "usage",
+      inputTokens: 10,
+      outputTokens: 2,
+      resolvedModel: "gpt-5.4-2026-03-01",
+    });
+    expect(sseEvents.at(-1)).toEqual({
+      type: "done",
+      reason: "stop",
+      resolvedModel: "gpt-5.4-2026-03-01",
+    });
+
+    const jsonFetch = fake({
+      contentType: "application/json",
+      frames: [
+        JSON.stringify({
+          object: "response",
+          status: "completed",
+          model: "grok-4-0709",
+          output: [
+            {
+              type: "message",
+              content: [{ type: "output_text", text: "done" }],
+            },
+          ],
+          usage: { input_tokens: 4, output_tokens: 1 },
+        }),
+      ],
+    });
+    const jsonEvents = await collect(provider(jsonFetch.fetch).stream(hello));
+    expect(jsonEvents.at(-1)).toEqual({
+      type: "done",
+      reason: "stop",
+      resolvedModel: "grok-4-0709",
+    });
+  });
 });

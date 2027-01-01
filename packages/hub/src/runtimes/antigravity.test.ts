@@ -7258,4 +7258,170 @@ describe("antigravityRuntime bounded retry & recovery", () => {
 
     await session.close();
   });
+
+  test("emits real executed model from transcript.jsonl and warns when saved reasoning level is no longer offered", async () => {
+    const dataDir = await tempDir();
+    const cwd = await tempDir();
+    const home = accountDirs(dataDir, "antigravity", "default").home;
+    const sessionId = "sess_agy_model_transparency";
+    const logsDir = join(
+      home,
+      "antigravity-acp",
+      "brain",
+      sessionId,
+      ".system_generated",
+      "logs",
+    );
+    await mkdir(logsDir, { recursive: true });
+    const transcriptPath = join(logsDir, "transcript.jsonl");
+    await writeFile(
+      transcriptPath,
+      `${JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        status: "DONE",
+      })}\n`,
+    );
+
+    const { spawn } = makeFakeSpawn({
+      onFrame(frame, send) {
+        if (frame.method === "initialize") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: { protocolVersion: 1, agentCapabilities: {} },
+          });
+        } else if (frame.method === "authenticate") {
+          send({ jsonrpc: "2.0", id: frame.id, result: {} });
+        } else if (frame.method === "session/new") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              sessionId,
+              configOptions: [
+                {
+                  id: "model",
+                  category: "model",
+                  currentValue: "gemini-4-neon",
+                  options: [{ value: "gemini-4-neon", name: "Gemini Neon" }],
+                },
+                {
+                  id: "thought_level",
+                  category: "thought_level",
+                  currentValue: "medium",
+                  options: [
+                    { value: "low", name: "Low" },
+                    { value: "medium", name: "Medium" },
+                  ],
+                },
+              ],
+            },
+          });
+        } else if (frame.method === "session/set_config_option") {
+          send({
+            jsonrpc: "2.0",
+            id: frame.id,
+            result: {
+              configOptions: [
+                {
+                  id: "model",
+                  category: "model",
+                  currentValue: "gemini-4-neon",
+                  options: [{ value: "gemini-4-neon", name: "Gemini Neon" }],
+                },
+                {
+                  id: "thought_level",
+                  category: "thought_level",
+                  currentValue: "medium",
+                  options: [
+                    { value: "low", name: "Low" },
+                    { value: "medium", name: "Medium" },
+                  ],
+                },
+              ],
+            },
+          });
+        } else if (frame.method === "session/prompt") {
+          void (async () => {
+            // Simulate silent upstream redirect: requested gemini-4-neon, transcript records gemini-helium.
+            await writeFile(
+              transcriptPath,
+              `${[
+                JSON.stringify({
+                  step_index: 0,
+                  type: "USER_INPUT",
+                  status: "DONE",
+                }),
+                JSON.stringify({
+                  step_index: 1,
+                  type: "PLANNER_RESPONSE",
+                  status: "DONE",
+                  model: "gemini-helium",
+                  input_tokens: 100,
+                  output_tokens: 20,
+                }),
+              ].join("\n")}\n`,
+            );
+            send({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "Hello" },
+                },
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              id: frame.id,
+              result: { stopReason: "end_turn" },
+            });
+          })();
+        }
+      },
+    });
+
+    const rt = antigravityRuntime({
+      dataDir,
+      env: { PATH: "/usr/bin" },
+      detect: async () => ({
+        status: "managed" as const,
+        path: "/usr/bin/agy",
+        version: "1.5.27",
+      }),
+      enabled: () => true,
+      ownerOnly: () => true,
+      logger: silentLogger,
+      spawn,
+    });
+
+    const session = await rt.openSession(
+      makeSpec(cwd, { model: "gemini-4-neon", reasoning: "high" }),
+    );
+    const events: RuntimeEvent[] = [];
+    for await (const ev of session.turn(
+      { text: "hello" },
+      new AbortController().signal,
+    )) {
+      events.push(ev);
+    }
+
+    expect(events).toContainEqual({
+      type: "warning",
+      message:
+        'Antigravity no longer offers reasoning level "high" for gemini-4-neon (available: low, medium); using "medium" instead.',
+    });
+    expect(events).toContainEqual({
+      type: "model_info",
+      effectiveReasoning: "medium",
+    });
+    expect(events).toContainEqual({
+      type: "model_info",
+      resolvedModel: "gemini-helium",
+    });
+    await session.close();
+  });
 });

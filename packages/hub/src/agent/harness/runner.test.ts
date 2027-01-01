@@ -2485,4 +2485,142 @@ describe("harness/runner: executeRuntime", () => {
       );
     }
   });
+
+  test("stamps harness brain, resolvedModel, updated effort, and mismatch warnings onto the Run record", async () => {
+    const fakeSession: RuntimeSession = {
+      resumeId: "sess-transparency",
+      async *turn(): AsyncIterable<RuntimeEvent> {
+        yield {
+          type: "warning",
+          message:
+            'Antigravity no longer offers reasoning level "xhigh" for gemini-4-neon; using "high" instead.',
+        };
+        yield { type: "model_info", effectiveReasoning: "high" };
+        yield { type: "model_info", resolvedModel: "gemini-helium" };
+        yield { type: "text", text: "Hi there!" };
+        yield { type: "done" };
+      },
+      async setModel() {},
+      async close() {},
+    };
+    const env = setupRuntimeEnv({
+      adapter: makeFakeAdapter(async () => fakeSession),
+    });
+    const customBrain = {
+      kind: "harness" as const,
+      runtimeId: "claude" as const,
+      accountId: "default",
+      model: "gemini-4-neon",
+      reasoning: "xhigh",
+    };
+
+    const ended = await executeRuntime(
+      env.deps,
+      env.alice.user.id,
+      env.bot,
+      customBrain,
+      env.alice.run,
+      new AbortController().signal,
+      () => false,
+      {
+        unattended: false,
+        state: env.state,
+        specs: [],
+        call: async () => hubAuthored("ok"),
+        devices: [],
+        roster: [],
+        devicePrompt: { list: "", reach: "" },
+        allowedDevices: "all",
+      },
+    );
+
+    expect(ended.status).toBe("succeeded");
+    expect(ended.brain).toEqual({
+      kind: "harness",
+      runtimeId: "claude",
+      accountId: "default",
+      model: "gemini-4-neon",
+      reasoning: "high",
+    });
+    expect(ended.reasoningEffort).toBe("high");
+    expect(ended.resolvedModel).toBe("gemini-helium");
+    expect(ended.modelMismatch).toBe(true);
+
+    const steps = env.storage.traceSteps.listForRun(
+      env.alice.user.id,
+      env.alice.run.id,
+    );
+    const warnings = steps
+      .filter((s) => s.kind === "note" && s.level === "warn")
+      .map((s) => (s.kind === "note" ? s.text : ""));
+    expect(
+      warnings.some((w) =>
+        w.includes('no longer offers reasoning level "xhigh"'),
+      ),
+    ).toBe(true);
+    expect(
+      warnings.some(
+        (w) =>
+          w.includes("Upstream model mismatch") &&
+          w.includes("gemini-4-neon") &&
+          w.includes("gemini-helium"),
+      ),
+    ).toBe(true);
+  });
+
+  test("treats benign effort-suffixed upstream model (gemini-4-neon-high) as matching without false alarm", async () => {
+    const fakeSession: RuntimeSession = {
+      resumeId: "sess-benign",
+      async *turn(): AsyncIterable<RuntimeEvent> {
+        yield { type: "model_info", resolvedModel: "gemini-4-neon-high" };
+        yield { type: "text", text: "All good." };
+        yield { type: "done" };
+      },
+      async setModel() {},
+      async close() {},
+    };
+    const env = setupRuntimeEnv({
+      adapter: makeFakeAdapter(async () => fakeSession),
+    });
+    const customBrain = {
+      kind: "harness" as const,
+      runtimeId: "claude" as const,
+      accountId: "default",
+      model: "gemini-4-neon",
+      reasoning: "high",
+    };
+
+    const ended = await executeRuntime(
+      env.deps,
+      env.alice.user.id,
+      env.bot,
+      customBrain,
+      env.alice.run,
+      new AbortController().signal,
+      () => false,
+      {
+        unattended: false,
+        state: env.state,
+        specs: [],
+        call: async () => hubAuthored("ok"),
+        devices: [],
+        roster: [],
+        devicePrompt: { list: "", reach: "" },
+        allowedDevices: "all",
+      },
+    );
+
+    expect(ended.status).toBe("succeeded");
+    expect(ended.resolvedModel).toBe("gemini-4-neon-high");
+    expect(ended.modelMismatch).toBeUndefined();
+    const steps = env.storage.traceSteps.listForRun(
+      env.alice.user.id,
+      env.alice.run.id,
+    );
+    expect(
+      steps.some(
+        (s) => s.kind === "note" && s.text.includes("Upstream model mismatch"),
+      ),
+    ).toBe(false);
+  });
 });

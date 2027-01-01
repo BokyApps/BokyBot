@@ -24,7 +24,13 @@ export type {
   BrainLabelLookup,
   BrainSourceProvider,
 } from "./brain-label.ts";
-export { brainLabel, providerSource } from "./brain-label.ts";
+export {
+  brainLabel,
+  formatModelWithEffort,
+  providerSource,
+  type RunModelInfo,
+  runModelInfo,
+} from "./brain-label.ts";
 export {
   ChatDesktopControl,
   type ChatDesktopControlProps,

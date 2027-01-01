@@ -340,3 +340,65 @@ describe("OB-24: a decided approval shows on its call in the trace", () => {
     expect(html).not.toContain("Approved.");
   });
 });
+
+describe("TracePanel upstream model transparency", () => {
+  test("renders answering brain, resolved model, alias origin, and mismatch banner in header", () => {
+    const provider = {
+      id: f.provider.id,
+      name: "OpenRouter",
+    };
+    const aliasRun: Run = {
+      ...f.run,
+      brain: {
+        kind: "api",
+        providerId: f.provider.id,
+        model: "openrouter/auto",
+      },
+      model: { providerId: f.provider.id, model: "openrouter/auto" },
+      resolvedModel: "anthropic/claude-sonnet-5-6",
+      reasoningEffort: "high",
+    };
+    const aliasMarkup = renderToStaticMarkup(
+      <TracePanel
+        trace={{ runId: aliasRun.id, run: aliasRun, steps: [] }}
+        devices={devices}
+        providers={[provider]}
+        onClose={() => {}}
+      />,
+    );
+    expect(aliasMarkup).toContain('data-testid="trace-model-meta"');
+    expect(aliasMarkup).toContain(
+      "anthropic/claude-sonnet-5-6:high (via openrouter/auto) · OpenRouter API",
+    );
+    expect(aliasMarkup).not.toContain('data-testid="trace-model-mismatch"');
+
+    const mismatchRun: Run = {
+      ...f.run,
+      brain: {
+        kind: "harness",
+        runtimeId: "antigravity",
+        accountId: "default",
+        model: "gemini-4-neon",
+        reasoning: "high",
+      },
+      reasoningEffort: "high",
+      resolvedModel: "gemini-helium",
+      modelMismatch: true,
+    };
+    const mismatchMarkup = renderToStaticMarkup(
+      <TracePanel
+        trace={{ runId: mismatchRun.id, run: mismatchRun, steps: [] }}
+        devices={devices}
+        onClose={() => {}}
+      />,
+    );
+    expect(mismatchMarkup).toContain('data-testid="trace-model-meta"');
+    expect(mismatchMarkup).toContain(
+      "Antigravity · gemini-helium:high · Antigravity sub",
+    );
+    expect(mismatchMarkup).toContain('data-testid="trace-model-mismatch"');
+    expect(mismatchMarkup).toContain(
+      "Requested gemini-4-neon · Answered gemini-helium",
+    );
+  });
+});

@@ -654,6 +654,16 @@ export function createRunFinisher(deps: {
       });
       if (!ended) throw new Error("run vanished");
       try {
+        const answeringBrainId = ended.brain
+          ? ended.brain.kind === "api"
+            ? ended.brain.providerId
+              ? `api:${ended.brain.providerId}`
+              : undefined
+            : `harness:${ended.brain.runtimeId}:${ended.brain.accountId}`
+          : ended.model
+            ? `api:${ended.model.providerId}`
+            : undefined;
+        const requestedModel = ended.brain?.model ?? ended.model?.model;
         storage.telemetry?.recordRunFinish({
           runId,
           userId,
@@ -664,6 +674,12 @@ export function createRunFinisher(deps: {
               : (ended.error?.code ?? ended.status),
           durationMs: Math.max(0, finishedAt - ended.startedAt),
           finishedAt,
+          ...(answeringBrainId ? { brainId: answeringBrainId } : {}),
+          ...(requestedModel ? { requestedModel } : {}),
+          ...(ended.resolvedModel
+            ? { resolvedModel: ended.resolvedModel }
+            : {}),
+          ...(ended.modelMismatch === true ? { modelMismatch: true } : {}),
         });
       } catch {
         // Best-effort run telemetry.

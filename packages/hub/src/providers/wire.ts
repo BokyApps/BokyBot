@@ -1,5 +1,6 @@
 // Shared internal wire, HTTP, stream-guard, pinned-egress, and turn helpers.
 import { randomUUID } from "node:crypto";
+import { sanitizeUpstreamModelId } from "@bokybot/protocol";
 import { isLoopbackHost } from "../config.ts";
 import {
   type EgressPolicy,
@@ -576,12 +577,18 @@ export class TurnBase {
   readonly calls = new Map<number, PendingToolCall>();
   emitted = 0;
   failed = false;
+  resolvedModel: string | undefined;
   #flushed = false;
 
   constructor(
     readonly limits: { maxToolCalls: number; maxToolArgsLength: number },
     readonly newCallId: () => string,
   ) {}
+
+  recordResolvedModel(raw: unknown): void {
+    const clean = sanitizeUpstreamModelId(raw);
+    if (clean) this.resolvedModel = clean;
+  }
 
   *fail(message: string, code: LlmErrorCode): Generator<LlmEvent> {
     if (this.failed) return;
@@ -694,10 +701,21 @@ export class TurnBase {
       );
     yield* this.flushCalls({ truncated: reason === "length" });
     if (this.failed) return;
-    if (usage) yield { type: "usage", ...usage };
+    if (usage) {
+      yield {
+        type: "usage",
+        ...usage,
+        ...(this.resolvedModel !== undefined
+          ? { resolvedModel: this.resolvedModel }
+          : {}),
+      };
+    }
     yield {
       type: "done",
       reason: reason === "stop" && this.emitted > 0 ? "tool_calls" : reason,
+      ...(this.resolvedModel !== undefined
+        ? { resolvedModel: this.resolvedModel }
+        : {}),
     };
   }
 }

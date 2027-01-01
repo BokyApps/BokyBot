@@ -13,7 +13,7 @@
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { Usage } from "@bokybot/protocol";
+import { sanitizeUpstreamModelId, type Usage } from "@bokybot/protocol";
 import {
   antigravityManagedPath,
   antigravityProfileRoot,
@@ -34,6 +34,8 @@ export interface AntigravityTranscriptSnapshot {
   readonly maxStepIndex: number;
   readonly turns: number;
   readonly usage: TranscriptUsageDelta;
+  /** Latest executed upstream model ID recorded on a completed `PLANNER_RESPONSE` turn. */
+  readonly model?: string | undefined;
 }
 
 export interface ReadTranscriptUsageOptions {
@@ -80,6 +82,7 @@ export function parseAntigravityTranscriptUsage(
   let cachedInputTokens = 0;
   let cacheWriteInputTokens = 0;
   let reasoningTokens = 0;
+  let model: string | undefined;
   const seenSteps = new Set<number>();
 
   for (const line of raw.split("\n")) {
@@ -124,6 +127,9 @@ export function parseAntigravityTranscriptUsage(
       }
     }
 
+    const entryModel = sanitizeUpstreamModelId(entry.model);
+    if (entryModel) model = entryModel;
+
     const uncached = nonNegInt(entry.input_tokens);
     const cacheRead = nonNegInt(entry.cache_read_tokens);
     const cacheWrite = nonNegInt(entry.cache_write_tokens);
@@ -150,6 +156,7 @@ export function parseAntigravityTranscriptUsage(
       ...(cacheWriteInputTokens > 0 ? { cacheWriteInputTokens } : {}),
       ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
     },
+    ...(model !== undefined ? { model } : {}),
   };
 }
 

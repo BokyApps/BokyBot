@@ -58,6 +58,7 @@ import { v154BotSharedDevices } from "./v154_bot_shared_devices.ts";
 import { v155MultiUserRooms } from "./v155_multi_user_rooms.ts";
 import { v156BotSubtaskGuardrails } from "./v156_bot_subtask_guardrails.ts";
 import { v157SandboxHostDevice } from "./v157_sandbox_host_device.ts";
+import { v158UpstreamModelTransparency } from "./v158_upstream_model_transparency.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -121,6 +122,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v155MultiUserRooms,
   v156BotSubtaskGuardrails,
   v157SandboxHostDevice,
+  v158UpstreamModelTransparency,
 ];
 
 export const MIGRATIONS: readonly Migration[] = [

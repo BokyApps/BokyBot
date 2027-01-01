@@ -23,7 +23,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import type { BotId } from "@bokybot/protocol";
+import { type BotId, sanitizeUpstreamModelId } from "@bokybot/protocol";
 import { z } from "zod";
 import { trimValidJpeg } from "../attachments/jpeg.ts";
 import { hubChildEnv } from "../child-env.ts";
@@ -57,6 +57,7 @@ import {
   createAcpHandlers,
   drainAcpTurn,
   extractAcpModels,
+  extractAcpReportedModel,
   flattenChoices,
 } from "./acp-core.ts";
 import {
@@ -2144,11 +2145,36 @@ export function antigravityRuntime(
       throw err;
     }
 
+    const pendingWarnings: string[] = [];
+    const queueWarning = (msg: string) => {
+      if (!pendingWarnings.includes(msg)) pendingWarnings.push(msg);
+    };
+    let pendingEffortUpdate: { value: string | null } | undefined;
+
     const setReasoning = async (reasoning: string, signal?: AbortSignal) => {
       const opt = acpThoughtOption(configOptions);
-      if (!opt) return;
+      if (!opt) {
+        activeReasoning = undefined;
+        pendingEffortUpdate = { value: null };
+        queueWarning(
+          `Antigravity does not offer a reasoning level setting for ${activeModel ?? "this model"}; using Antigravity's default instead.`,
+        );
+        return;
+      }
       const choices = flattenChoices(opt).map((c) => c.value);
-      if (choices.length && !choices.includes(reasoning)) return;
+      if (choices.length && !choices.includes(reasoning)) {
+        const currentVal =
+          typeof opt.currentValue === "string" &&
+          choices.includes(opt.currentValue)
+            ? opt.currentValue
+            : undefined;
+        activeReasoning = currentVal;
+        pendingEffortUpdate = { value: currentVal ?? null };
+        queueWarning(
+          `Antigravity no longer offers reasoning level "${reasoning}" for ${activeModel ?? "this model"} (available: ${choices.join(", ")}); using ${currentVal ? `"${currentVal}"` : "Antigravity's default"} instead.`,
+        );
+        return;
+      }
       const res = AcpConfigured.parse(
         await rpc.request(
           "session/set_config_option",
@@ -2161,6 +2187,7 @@ export function antigravityRuntime(
         refreshCatalog();
       }
       activeReasoning = reasoning;
+      pendingEffortUpdate = undefined;
     };
 
     const setModel = async (
@@ -2251,7 +2278,24 @@ export function antigravityRuntime(
       async *turn(input, signal) {
         if (turn) throw new Error("a turn is already running");
         const events = createEventQueue<RuntimeEvent>();
+        for (const msg of pendingWarnings.splice(0)) {
+          events.push({ type: "warning", message: msg });
+        }
+        if (pendingEffortUpdate !== undefined) {
+          events.push({
+            type: "model_info",
+            effectiveReasoning: pendingEffortUpdate.value,
+          });
+          pendingEffortUpdate = undefined;
+        }
         let transcriptWatermark = -1;
+        let lastReportedModel: string | undefined;
+        const reportModel = (raw: unknown) => {
+          const clean = sanitizeUpstreamModelId(raw);
+          if (!clean || clean === lastReportedModel) return;
+          lastReportedModel = clean;
+          events.push({ type: "model_info", resolvedModel: clean });
+        };
         const transcriptEmitted = {
           inputTokens: 0,
           outputTokens: 0,
@@ -2279,6 +2323,9 @@ export function antigravityRuntime(
               if (!snap) continue;
               if (snap.maxStepIndex > transcriptWatermark) {
                 transcriptWatermark = snap.maxStepIndex;
+              }
+              if (snap.model) {
+                reportModel(snap.model);
               }
               if (snap.usage.inputTokens > 0 || snap.usage.outputTokens > 0) {
                 transcriptEmitted.inputTokens += snap.usage.inputTokens;
@@ -2532,6 +2579,10 @@ export function antigravityRuntime(
                 });
               }
               await flushTranscriptUsage();
+              if (!lastReportedModel) {
+                const acpModel = extractAcpReportedModel(done.data);
+                if (acpModel) reportModel(acpModel);
+              }
               if (done.data.usage) {
                 const remInput = Math.max(
                   0,

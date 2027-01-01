@@ -37,6 +37,9 @@ interface RunRow {
   trigger_message_id: string | null;
   status: string;
   model: string | null;
+  brain: string | null;
+  resolved_model: string | null;
+  model_mismatch: number | null;
   trigger_kind: string;
   parent_run_id: string | null;
   routine_id: string | null;
@@ -78,6 +81,9 @@ export type RunPatch = Patch<
   Run,
   | "status"
   | "model"
+  | "brain"
+  | "resolvedModel"
+  | "modelMismatch"
   | "usage"
   | "reasoningEffort"
   | "error"
@@ -89,6 +95,9 @@ export type RunPatch = Patch<
 const MUTABLE = [
   "status",
   "model",
+  "brain",
+  "resolvedModel",
+  "modelMismatch",
   "usage",
   "reasoningEffort",
   "error",
@@ -111,6 +120,9 @@ export function runsRepo(db: Database) {
       triggerMessageId: r.trigger_message_id,
       status: r.status,
       model: j("model", r.model),
+      brain: j("brain", r.brain),
+      resolvedModel: r.resolved_model,
+      modelMismatch: r.model_mismatch === 1 ? true : undefined,
       trigger: r.trigger_kind,
       parentRunId: r.parent_run_id,
       routineId: r.routine_id,
@@ -127,16 +139,16 @@ export function runsRepo(db: Database) {
   );
 
   const qGet = db.query<RunRow, [string, string]>(
-    `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model, trigger_kind, parent_run_id, routine_id, origin_device_id, tainted, taint_sources, usage, reasoning_effort, error, waiting, started_at, finished_at FROM runs WHERE id = ? AND user_id = ?`,
+    `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model, brain, resolved_model, model_mismatch, trigger_kind, parent_run_id, routine_id, origin_device_id, tainted, taint_sources, usage, reasoning_effort, error, waiting, started_at, finished_at FROM runs WHERE id = ? AND user_id = ?`,
   );
   const qInsert = db.query<void, Bind[]>(
     `INSERT INTO runs
        (id, user_id, conversation_id, bot_id, trigger_message_id, trigger_kind, parent_run_id, routine_id, origin_device_id, started_at,
-        status, model, usage, reasoning_effort, error, finished_at, tainted, taint_sources, waiting)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        status, model, brain, resolved_model, model_mismatch, usage, reasoning_effort, error, finished_at, tainted, taint_sources, waiting)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const qList = db.query<RunRow, Bind[]>(
-    `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model, trigger_kind, parent_run_id, routine_id, origin_device_id, tainted, taint_sources, usage, reasoning_effort, error, waiting, started_at, finished_at FROM runs
+    `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model, brain, resolved_model, model_mismatch, trigger_kind, parent_run_id, routine_id, origin_device_id, tainted, taint_sources, usage, reasoning_effort, error, waiting, started_at, finished_at FROM runs
      WHERE user_id = ?
        AND (? IS NULL OR conversation_id = ?)
        AND (? IS NULL OR routine_id = ?)
@@ -144,17 +156,17 @@ export function runsRepo(db: Database) {
      ORDER BY started_at DESC, rowid DESC LIMIT ?`,
   );
   const qUpdate = db.query<void, Bind[]>(
-    `UPDATE runs SET status = ?, model = ?, usage = ?, reasoning_effort = ?, error = ?,
+    `UPDATE runs SET status = ?, model = ?, brain = ?, resolved_model = ?, model_mismatch = ?, usage = ?, reasoning_effort = ?, error = ?,
        finished_at = ?, tainted = ?, taint_sources = ?, waiting = ?
      WHERE id = ? AND user_id = ?`,
   );
   const qListUnfinished = db.query<RunRow, [number]>(
-    `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model, trigger_kind, parent_run_id, routine_id, origin_device_id, tainted, taint_sources, usage, reasoning_effort, error, waiting, started_at, finished_at FROM runs
+    `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model, brain, resolved_model, model_mismatch, trigger_kind, parent_run_id, routine_id, origin_device_id, tainted, taint_sources, usage, reasoning_effort, error, waiting, started_at, finished_at FROM runs
      WHERE status IN ('queued', 'running', 'awaiting_approval')
      ORDER BY started_at ASC, rowid ASC LIMIT ?`,
   );
   const qListAllUnfinished = db.query<RunRow, []>(
-    `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model, trigger_kind, parent_run_id, routine_id, origin_device_id, tainted, taint_sources, usage, reasoning_effort, error, waiting, started_at, finished_at FROM runs
+    `SELECT id, user_id, conversation_id, bot_id, trigger_message_id, status, model, brain, resolved_model, model_mismatch, trigger_kind, parent_run_id, routine_id, origin_device_id, tainted, taint_sources, usage, reasoning_effort, error, waiting, started_at, finished_at FROM runs
      WHERE status IN ('queued', 'running', 'awaiting_approval')
      ORDER BY started_at ASC, rowid ASC`,
   );
@@ -224,6 +236,9 @@ export function runsRepo(db: Database) {
   const runArgs = (r: Run): Bind[] => [
     r.status,
     jsonOrNull(r.model),
+    jsonOrNull(r.brain),
+    r.resolvedModel ?? null,
+    bit(r.modelMismatch === true),
     jsonOrNull(r.usage),
     r.reasoningEffort ?? null,
     jsonOrNull(r.error),

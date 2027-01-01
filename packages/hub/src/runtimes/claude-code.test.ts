@@ -951,4 +951,56 @@ describe("a bot on the host", () => {
     ).toBe(365);
     await s2.close();
   });
+
+  test("emits concrete resolvedModel from assistant messages and result.modelUsage so aliases resolve cleanly", async () => {
+    // 1. Concrete model from assistant.message.model (when requested alias was `opus`).
+    const fromAssistant = harness([
+      [
+        msg({
+          type: "assistant",
+          parent_tool_use_id: null,
+          message: {
+            model: "claude-opus-5-6-20260401",
+            content: [{ type: "text", text: "Hello" }],
+          },
+        }),
+        result(),
+      ],
+    ]);
+    const s1 = await fromAssistant.adapter.openSession(
+      fromAssistant.spec({ model: "opus" }),
+    );
+    const e1 = await collect(s1.turn({ text: "hi" }, run()));
+    expect(e1).toContainEqual({
+      type: "model_info",
+      resolvedModel: "claude-opus-5-6-20260401",
+    });
+    await s1.close();
+
+    // 2. Concrete model fallback from result.modelUsage (picks highest-output concrete key).
+    const fromUsage = harness([
+      [
+        msg({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          result: "ok",
+          usage: { input_tokens: 10, output_tokens: 20 },
+          modelUsage: {
+            "claude-haiku-5-5": { inputTokens: 5, outputTokens: 2 },
+            "claude-sonnet-5-6-20260415": { inputTokens: 10, outputTokens: 20 },
+          },
+        }),
+      ],
+    ]);
+    const s2 = await fromUsage.adapter.openSession(
+      fromUsage.spec({ model: "default" }),
+    );
+    const e2 = await collect(s2.turn({ text: "hi" }, run()));
+    expect(e2).toContainEqual({
+      type: "model_info",
+      resolvedModel: "claude-sonnet-5-6-20260415",
+    });
+    await s2.close();
+  });
 });

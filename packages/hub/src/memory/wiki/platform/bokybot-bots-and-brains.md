@@ -1,7 +1,7 @@
 ---
 title: "Bots and brains"
 summary: "Bots, multi-user accounts, shareable API brains with spend caps, Vercel AI Gateway, peer bot sharing, live model discovery/pricing, and Backup Brain failover"
-updated: "2026-12-31"
+updated: "2027-01-01"
 sources: []
 ---
 # Bots and brains
@@ -249,6 +249,34 @@ long multi-step reliability, low token cost, and high prompt-cache hit rates:
   backup retry; 4 recoveries max) with a sanitized, fenced continuation summary. Failover
   never relaxes sandbox, devices, tools, approvals, or sticky taint, and never uses
   Antigravity (see [[bokybot-tasks]]).
+
+## Upstream model transparency and silent-swap detection
+
+BokyBot reads back the **actual upstream answering model** across every harness and API
+provider so you always know which concrete model produced each reply — even behind routers,
+aliases, snapshots, or Backup Brain failover:
+
+- **Harnesses:** Antigravity extracts the real executed model recorded in each completed
+  `PLANNER_RESPONSE` turn of its session `transcript.jsonl` (not only the requested alias),
+  and emits a visible trace warning while updating recorded effort whenever Antigravity no
+  longer offers a bot's saved reasoning level. Claude Code captures the concrete resolved model
+  from assistant message/stream metadata and `result.modelUsage` (resolving aliases such as
+  `default`, `opus`, and `sonnet`). Codex, Command Code, Grok, OpenCode, and generic ACP
+  harnesses capture upstream model updates, reroutes, and prompt-result metadata wherever
+  reported.
+- **API providers:** OpenAI-compatible gateways (OpenRouter, NanoGPT, Vercel AI Gateway,
+  OpenAI, Gemini, Ollama), native Anthropic Messages, and OpenAI Responses capture the
+  response `model` field from both SSE chunks and non-streaming JSON payloads (revealing the
+  actual model behind `openrouter/auto` and dated model snapshots) and log the resolved model
+  on shared-brain spend entries and `run_telemetry`.
+- **Run persistence and mismatch alerts:** Every API and harness run records its answering
+  brain, requested model, effective reasoning effort, upstream resolved model, and a
+  `modelMismatch` flag. Benign resolution (such as `default`/`openrouter/auto`, short family
+  aliases like `opus`, provider prefixes, dated snapshots, or Antigravity effort suffixes) is
+  separated from genuine unexpected substitutions or silent downgrades (for example requesting
+  one flagship model and receiving a different or smaller model). Genuine mismatches emit a
+  prominent trace warning and surface amber mismatch indicators in **Show trace**, inline on
+  the reply, and in the chat header (see [[bokybot-chat]]).
 
 ## Native audio input and Whisper fallback
 

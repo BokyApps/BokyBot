@@ -269,6 +269,7 @@ export function createBrainSpend(options: BrainSpendOptions) {
       }
 
       let reported: CallTokens | undefined;
+      let resolvedModel: string | undefined;
       let written = 0;
       let refusedUpstream = false;
       let billed = false;
@@ -284,7 +285,13 @@ export function createBrainSpend(options: BrainSpendOptions) {
                 inputTokens: promptTokens(request),
                 outputTokens: Math.ceil(written / CHARS_PER_TOKEN),
               });
-        if (tokens) record(access, request.model, tokens, pricing);
+        const billedModel = resolvedModel ?? request.model;
+        const effectivePricing =
+          pricing ??
+          (resolvedModel
+            ? options.pricingOf(provider, resolvedModel)
+            : undefined);
+        if (tokens) record(access, billedModel, tokens, effectivePricing);
         if (reservedUsd > 0) {
           adjustReserved(access.share.brainId, use.userId, -reservedUsd);
           reservedUsd = 0;
@@ -292,7 +299,12 @@ export function createBrainSpend(options: BrainSpendOptions) {
       };
       try {
         for await (const event of base.stream(request)) {
-          if (event.type === "usage") reported = event;
+          if (event.type === "usage") {
+            reported = event;
+            if (event.resolvedModel) resolvedModel = event.resolvedModel;
+          } else if (event.type === "done" && event.resolvedModel) {
+            resolvedModel = event.resolvedModel;
+          }
           written += outputChars(event);
           if (event.type === "error" && written === 0) refusedUpstream = true;
           // Readers stop at the last event and check the cap next, so bill before it.

@@ -395,6 +395,7 @@ class Turn extends TurnBase {
       return yield* this.fail("a chunk is not an object", "bad_response");
     if (payload.error !== undefined)
       return yield* this.emitProviderCodeError(errorCodeOf(payload));
+    this.recordResolvedModel(payload.model);
     this.#takeUsage(payload.usage);
     const choice = firstChoice(payload.choices);
     if (!choice) return;
@@ -407,6 +408,7 @@ class Turn extends TurnBase {
       return yield* this.fail("the response is not an object", "bad_response");
     if (payload.error !== undefined)
       return yield* this.emitProviderCodeError(errorCodeOf(payload));
+    this.recordResolvedModel(payload.model);
     this.#takeUsage(payload.usage);
     const choice = firstChoice(payload.choices);
     if (!choice)

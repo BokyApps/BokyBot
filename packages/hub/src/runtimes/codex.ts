@@ -14,7 +14,11 @@ import {
 } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join, sep } from "node:path";
-import type { BotId, HarnessView } from "@bokybot/protocol";
+import {
+  type BotId,
+  type HarnessView,
+  sanitizeUpstreamModelId,
+} from "@bokybot/protocol";
 import { z } from "zod";
 import { sanitizeUploadName } from "../attachments/store.ts";
 import { hubChildEnv } from "../child-env.ts";
@@ -275,13 +279,24 @@ const Account = z.object({
     .nullable(),
 });
 const ThreadResult = z.object({
-  thread: z.object({ id: z.string().max(256) }),
+  thread: z.object({
+    id: z.string().max(256),
+    model: z.string().max(256).nullish(),
+  }),
+  model: z.string().max(256).nullish(),
+  reasoningEffort: z.string().max(64).nullish(),
   approvalPolicy: z.unknown(),
   approvalsReviewer: z.string().max(64).optional(),
   sandbox: z.object({ type: z.string().max(64) }),
   activePermissionProfile: z.object({ id: z.string().max(256) }).nullish(),
 });
-const TurnResult = z.object({ turn: z.object({ id: z.string().max(256) }) });
+const TurnResult = z.object({
+  model: z.string().max(256).nullish(),
+  turn: z.object({
+    id: z.string().max(256),
+    model: z.string().max(256).nullish(),
+  }),
+});
 const Models = z.object({
   data: z
     .array(
@@ -375,7 +390,17 @@ const TokenUsage = z.object({
 });
 const TurnCompleted = z.object({
   threadId: z.string(),
-  turn: z.object({ status: z.string() }),
+  model: z.string().max(256).nullish(),
+  turn: z.object({
+    status: z.string(),
+    model: z.string().max(256).nullish(),
+  }),
+});
+const ModelRerouted = z.object({
+  threadId: z.string(),
+  fromModel: z.string().max(256).nullish(),
+  toModel: z.string().max(256).nullish(),
+  reason: z.string().max(256).nullish(),
 });
 const CommandApproval = z.object({
   threadId: z.string(),
@@ -740,6 +765,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
         ? options.logger.addSecret(auth.apiKey)
         : undefined;
     let threadId: string | undefined;
+    let sessionResolvedModel: string | undefined;
     let handoff = "";
     let model = spec.model;
     let reasoning = spec.reasoning;
@@ -838,6 +864,9 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
         await rpc.request("thread/start", thread, REQUEST_MS),
       );
       threadId = result.thread.id;
+      sessionResolvedModel = sanitizeUpstreamModelId(
+        result.model ?? result.thread.model,
+      );
     } catch (error) {
       proc.kill();
       release?.();
@@ -854,6 +883,17 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
         onCloseWake = events.wake;
         let finished = false;
         let usageTotal = -1;
+        let turnResolvedModel = sessionResolvedModel;
+        let lastReportedModel: string | undefined;
+        const reportModel = (raw: unknown) => {
+          const clean = sanitizeUpstreamModelId(raw);
+          if (!clean) return;
+          turnResolvedModel = clean;
+          sessionResolvedModel = clean;
+          if (clean === lastReportedModel) return;
+          lastReportedModel = clean;
+          events.push({ type: "model_info", resolvedModel: clean });
+        };
         const streamed = new Map<string, string>();
         let latest: string | undefined;
         let final: string | undefined;
@@ -1010,11 +1050,28 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
                 ...(w.resetsAt ? { resetsAt: w.resetsAt } : {}),
               });
             }
+          } else if (method === "model/rerouted") {
+            const p = ModelRerouted.safeParse(params);
+            if (!p.success || p.data.threadId !== threadId) return;
+            const to = sanitizeUpstreamModelId(p.data.toModel);
+            const from = sanitizeUpstreamModelId(p.data.fromModel);
+            if (to) {
+              reportModel(to);
+              if (from && from !== to) {
+                events.push({
+                  type: "warning",
+                  message: `Codex rerouted this turn from "${from}" to "${to}".`,
+                });
+              }
+            }
           } else if (method === "turn/completed") {
             const p = TurnCompleted.safeParse(params);
             if (!p.success || p.data.threadId !== threadId) return;
             finished = true;
             if (p.data.turn.status === "completed") {
+              reportModel(
+                p.data.model ?? p.data.turn.model ?? turnResolvedModel,
+              );
               const open = [...streamed.values()];
               streamed.clear();
               if (final === undefined && latest === undefined)
@@ -1062,7 +1119,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
         handoff = "";
         try {
           try {
-            turnId = TurnResult.parse(
+            const startedTurn = TurnResult.parse(
               await rpc.request(
                 "turn/start",
                 {
@@ -1077,7 +1134,15 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
                 },
                 REQUEST_MS,
               ),
-            ).turn.id;
+            );
+            turnId = startedTurn.turn.id;
+            const startedModel = sanitizeUpstreamModelId(
+              startedTurn.model ?? startedTurn.turn.model,
+            );
+            if (startedModel) {
+              turnResolvedModel = startedModel;
+              sessionResolvedModel = startedModel;
+            }
           } catch {
             if (!signal.aborted)
               yield { type: "error", message: "codex did not start the turn" };

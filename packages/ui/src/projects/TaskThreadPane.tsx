@@ -1239,6 +1239,11 @@ export function TaskThreadPane({
                         bot={bot}
                         userAvatar={userAvatar}
                         devices={devices}
+                        run={
+                          message.runId && Object.hasOwn(runs, message.runId)
+                            ? runs[message.runId]
+                            : undefined
+                        }
                         stepsByRun={stepsByRun}
                         voiceTts={false}
                         xPosts={undefined}
@@ -1390,6 +1395,7 @@ export function TaskThreadPane({
         <TracePanel
           trace={trace}
           devices={devices}
+          providers={providers}
           approvals={approvals}
           onClose={() => onOpenTrace(undefined)}
           onStop={onStopRun}

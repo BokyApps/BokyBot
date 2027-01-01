@@ -1221,6 +1221,24 @@ export const Run = z.object({
   status: RunStatus,
   model: ModelRef.optional(),
   /**
+   * The brain that actually answered this run (both API and harness runs, including Backup
+   * Brain failover). Mirrors `model` for API runs and records `runtimeId`, `accountId`,
+   * requested `model`, and effective `reasoning` for harness runs.
+   */
+  brain: BotBrain.optional(),
+  /**
+   * Concrete upstream model ID reported by the provider or harness runtime that actually
+   * answered this run (for example, the routed model behind `openrouter/auto`, a dated
+   * snapshot, or the executed model in Antigravity's transcript).
+   */
+  resolvedModel: z.string().min(1).max(LIMITS.name).optional(),
+  /**
+   * True when `resolvedModel` indicates a genuine unexpected upstream substitution compared
+   * to the requested model (not a benign alias, provider prefix, dated snapshot, or effort
+   * suffix).
+   */
+  modelMismatch: z.boolean().optional(),
+  /**
    * What started it. A routine run never gets an `ask` approved (SEC-33); a delegated run
    * asks wherever the run that delegated it would (H-41). BE-01: an `email` run is started
    * by mail to a bot's own address; it is unattended (writes ask in its topic, never run

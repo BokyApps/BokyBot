@@ -550,8 +550,13 @@ describe("H-24 stream: text, thinking, usage and done", () => {
     expect(events).toEqual([
       { type: "text", text: "Hel" },
       { type: "text", text: "lo" },
-      { type: "usage", inputTokens: 12, outputTokens: 3 },
-      { type: "done", reason: "stop" },
+      {
+        type: "usage",
+        inputTokens: 12,
+        outputTokens: 3,
+        resolvedModel: "claude-sonnet-4-5",
+      },
+      { type: "done", reason: "stop", resolvedModel: "claude-sonnet-4-5" },
     ]);
   });
 
@@ -620,7 +625,11 @@ describe("H-24 stream: text, thinking, usage and done", () => {
     expect(text(events, "text")).toBe("ok");
     expect(text(events, "reasoning")).toBe("");
     expectContract(events);
-    expect(events.at(-1)).toEqual({ type: "done", reason: "stop" });
+    expect(events.at(-1)).toEqual({
+      type: "done",
+      reason: "stop",
+      resolvedModel: "claude-sonnet-4-5",
+    });
   });
 
   test("a tool call split across input_json deltas arrives whole, then done: tool_calls", async () => {
@@ -642,7 +651,11 @@ describe("H-24 stream: text, thinking, usage and done", () => {
       name: "get_time",
       args: { timezone: "UTC" },
     });
-    expect(events.at(-1)).toEqual({ type: "done", reason: "tool_calls" });
+    expect(events.at(-1)).toEqual({
+      type: "done",
+      reason: "tool_calls",
+      resolvedModel: "claude-sonnet-4-5",
+    });
     expectContract(events);
   });
 
@@ -668,7 +681,11 @@ describe("H-24 stream: text, thinking, usage and done", () => {
         ]),
       });
       const events = await collect(provider(fetch).stream(ask));
-      expect(events.at(-1)).toEqual({ type: "done", reason: done });
+      expect(events.at(-1)).toEqual({
+        type: "done",
+        reason: done,
+        resolvedModel: "claude-sonnet-4-5",
+      });
     },
   );
 
@@ -684,7 +701,67 @@ describe("H-24 stream: text, thinking, usage and done", () => {
       ]),
     });
     const events = await collect(provider(fetch).stream(ask));
-    expect(events.at(-1)).toEqual({ type: "done", reason: "length" });
+    expect(events.at(-1)).toEqual({
+      type: "done",
+      reason: "length",
+      resolvedModel: "claude-sonnet-4-5",
+    });
+  });
+
+  test("captures dated snapshot model from SSE message_start and JSON responses", async () => {
+    const sseFetch = fakeFetch({
+      parts: sse([
+        {
+          type: "message_start",
+          message: {
+            id: "msg_snap",
+            type: "message",
+            role: "assistant",
+            model: "claude-sonnet-5-6-20260415",
+            content: [],
+            usage: { input_tokens: 20, output_tokens: 0 },
+          },
+        },
+        textStart(),
+        textDelta("Hi"),
+        blockStop(),
+        messageDelta("end_turn", 4),
+        messageStop,
+      ]),
+    });
+    const sseEvents = await collect(provider(sseFetch.fetch).stream(ask));
+    expect(sseEvents.at(-1)).toEqual({
+      type: "done",
+      reason: "stop",
+      resolvedModel: "claude-sonnet-5-6-20260415",
+    });
+
+    const jsonFetch = fakeFetch({
+      contentType: "application/json",
+      parts: [
+        JSON.stringify({
+          id: "msg_json",
+          type: "message",
+          role: "assistant",
+          model: "claude-opus-5-6-20260401",
+          content: [{ type: "text", text: "Hello" }],
+          stop_reason: "end_turn",
+          usage: { input_tokens: 10, output_tokens: 5 },
+        }),
+      ],
+    });
+    const jsonEvents = await collect(provider(jsonFetch.fetch).stream(ask));
+    expect(jsonEvents).toContainEqual({
+      type: "usage",
+      inputTokens: 10,
+      outputTokens: 5,
+      resolvedModel: "claude-opus-5-6-20260401",
+    });
+    expect(jsonEvents.at(-1)).toEqual({
+      type: "done",
+      reason: "stop",
+      resolvedModel: "claude-opus-5-6-20260401",
+    });
   });
 
   test("a refusal stop reason is an error, never a silent stop", async () => {

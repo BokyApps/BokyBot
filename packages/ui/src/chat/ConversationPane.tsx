@@ -55,7 +55,7 @@ import { usePowerUser } from "../shell/power-user-context.tsx";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
 import { attachmentUrl } from "./AttachmentList.tsx";
 import { BotSwitcherMenu } from "./BotSwitcherMenu.tsx";
-import { brainLabel } from "./brain-label.ts";
+import { brainLabel, runModelInfo } from "./brain-label.ts";
 import { ChatDesktopControl } from "./ChatDesktopControl.tsx";
 import type { ChatVoice } from "./ChatVoice.tsx";
 import { Composer } from "./Composer.tsx";
@@ -869,8 +869,15 @@ export function ConversationPane({
     sharedView !== undefined && me !== undefined && sharedView.userId !== me
       ? (sharedView.sharedDevices?.length ?? 0)
       : 0;
+  const headerRun =
+    selected && lastRun && headerFor && lastRun.botId === headerFor.id
+      ? lastRun
+      : undefined;
   const modelMeta =
     brainLabel(selected ? lastRun : undefined, headerFor, { providers }) ?? "";
+  const headerMismatch = headerRun?.modelMismatch
+    ? runModelInfo(headerRun, { providers })?.mismatchLabel
+    : undefined;
   const hasFlowCards = asking > 0 || liveScreenSessions.length > 0;
   const flowCardsNode = (
     <FlowCards
@@ -1175,13 +1182,26 @@ export function ConversationPane({
                 </p>
               ) : null}
               {modelMeta !== "" ? (
-                <p
-                  data-testid="chat-model-meta"
-                  title={modelMeta}
-                  className="truncate text-xs leading-4 text-muted @2xl/chathead:line-clamp-2 @2xl/chathead:whitespace-normal"
-                >
-                  {modelMeta}
-                </p>
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <p
+                    data-testid="chat-model-meta"
+                    title={modelMeta}
+                    className="min-w-0 truncate text-xs leading-4 text-muted @2xl/chathead:line-clamp-2 @2xl/chathead:whitespace-normal"
+                  >
+                    {modelMeta}
+                  </p>
+                  {headerMismatch ? (
+                    <span
+                      role="status"
+                      data-testid="chat-header-model-mismatch"
+                      title={headerMismatch}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-warning/40 bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-warning"
+                    >
+                      <span aria-hidden="true">⚠</span>
+                      <span>Swapped</span>
+                    </span>
+                  ) : null}
+                </div>
               ) : null}
             </div>
             {headerExtras || (headerFor && (widget || bot)) ? (
@@ -1632,6 +1652,13 @@ export function ConversationPane({
                       bot={bot}
                       userAvatar={userAvatar}
                       devices={devices}
+                      run={
+                        message.runId &&
+                        runs &&
+                        Object.hasOwn(runs, message.runId)
+                          ? runs[message.runId]
+                          : undefined
+                      }
                       stepsByRun={stepsByRun}
                       voiceTts={voice?.tts === true}
                       xPosts={xPostEmbeds}
@@ -1793,6 +1820,7 @@ export function ConversationPane({
         <TracePanel
           trace={trace}
           devices={devices}
+          providers={providers}
           approvals={approvals.filter((a) => a.runId === trace.runId)}
           onClose={() => onOpenTrace(undefined)}
           onStop={onStopRun}
