@@ -106,7 +106,7 @@ LABEL org.bokybot.preflight="1"
 # - `command-code@1.100.0`: pinned with `--ignore-scripts`; source maps, `.d.ts` declarations,
 #   and markdown docs are stripped inside the same layer to shave ~70+ MB of dead weight.
 # - `/data` is chowned to `bun:bun` (uid 1000) so fresh named volumes inherit non-root ownership.
-RUN --mount=type=cache,id=boky-npm-cache,target=/root/.npm \
+RUN --mount=type=cache,id=boky-npm-cache,target=/root/.npm,sharing=locked \
     echo "[boky-build] phase: runtime" \
  && apk upgrade --no-cache \
  && apk add --no-cache tini nodejs npm bubblewrap socat bash git curl jq openssh-client libjpeg-turbo-utils \
@@ -115,7 +115,6 @@ RUN --mount=type=cache,id=boky-npm-cache,target=/root/.npm \
       -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' \
       -o -name 'CHANGELOG*' -o -name 'README*' \
     \) -delete \
- && npm cache clean --force \
  && mkdir -p /data && chown bun:bun /data
 
 # Static environment, optional Android APKs, and unchanging container metadata sit ABOVE
