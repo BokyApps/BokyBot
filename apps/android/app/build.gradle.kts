@@ -15,8 +15,8 @@ android {
     applicationId = "dev.bokybot.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 16
-    versionName = "0.8.3.0"
+    versionCode = 17
+    versionName = "0.9.0.0"
   }
 
   buildTypes {
