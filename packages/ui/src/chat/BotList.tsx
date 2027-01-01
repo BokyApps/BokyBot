@@ -62,7 +62,7 @@ function BotAvatarTaskBadge({
     : "";
   const layoutClass = rail
     ? "sidebar-bot-task-badge-rail top-0 left-0 h-[18px] min-w-[18px] px-1 text-[10px] after:-inset-[3px]"
-    : "top-1 left-1 h-[22px] min-w-[22px] px-1 text-[11px] after:-inset-1.5 md:top-0.5 md:left-1 md:h-[20px] md:min-w-[20px] md:px-1 md:text-[10px] md:after:-inset-1";
+    : "top-0.5 left-0.5 h-[18px] min-w-[18px] px-1 text-[10px] after:-inset-2 md:left-1 md:h-[20px] md:min-w-[20px] md:after:-inset-1";
   return (
     <button
       ref={buttonRef}
@@ -90,7 +90,7 @@ function BotAvatarTaskBadge({
         e.stopPropagation();
         onToggle(botId);
       }}
-      className={`sidebar-bot-task-badge absolute z-10 inline-flex cursor-pointer touch-manipulation select-none items-center justify-center rounded-full border-2 border-surface font-semibold leading-none tabular-nums shadow-xs transition-transform duration-150 ease-out after:absolute after:content-[''] hover:scale-105 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent active:scale-95 motion-reduce:transition-none motion-reduce:hover:scale-100 motion-reduce:active:scale-100 ${toneClass} ${openRingClass} ${layoutClass}`}
+      className={`sidebar-bot-task-badge touch-target-compact absolute z-10 inline-flex cursor-pointer touch-manipulation select-none items-center justify-center rounded-full border-2 border-surface font-semibold leading-none tabular-nums shadow-xs transition-transform duration-150 ease-out after:absolute after:content-[''] hover:scale-105 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent active:scale-95 motion-reduce:transition-none motion-reduce:hover:scale-100 motion-reduce:active:scale-100 ${toneClass} ${openRingClass} ${layoutClass}`}
     >
       {formatBotTaskBadgeCount(badge.count)}
     </button>

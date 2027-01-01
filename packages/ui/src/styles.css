@@ -1483,7 +1483,10 @@ dialog::backdrop {
 }
 
 @media (max-width: 767px) {
-  /* Include controls in nested dialogs and panels. Keep prose links inline. */
+  /* Include controls in nested dialogs and panels. Keep prose links inline.
+     `.touch-target-compact` opts out: tiny corner overlays (the avatar task badge) that keep
+     their visible chip small and supply their own invisible, expanded hit area instead.
+     The opt-out stays inside `:where()` so this rule keeps zero specificity. */
   :where(main, [role="dialog"], dialog)
   :where(
     button,
@@ -1492,7 +1495,7 @@ dialog::backdrop {
     [role="radio"],
     [role="switch"],
     a:not(p a, .wiki-prose a, .chat-markdown a)
-  ) {
+  ):where(:not(.touch-target-compact)) {
     min-height: 44px;
     min-width: 44px;
   }

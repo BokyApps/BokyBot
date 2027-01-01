@@ -198,7 +198,7 @@ const metrics = `(() => {
       if (!parent) bad.add('overflow '+path);
     }
     if (innerWidth < 768 && el.matches('button, [role=button], [role=switch], [role=radio], a[href]') &&
-        !el.closest('p a, .wiki-prose a, .chat-markdown a') && (r.height < 43.99 || r.width < 43.99))
+        !el.closest('p a, .wiki-prose a, .chat-markdown a, .touch-target-compact') && (r.height < 43.99 || r.width < 43.99))
       bad.add('small '+path+' '+Math.round(r.width)+'x'+Math.round(r.height));
   }
   const nav = document.querySelector('nav[aria-label=Primary]');
@@ -268,7 +268,9 @@ async function exercise(page: Page, width: number, height: number) {
     );
     await page.setViewportSize({ width, height });
   };
-  await page.locator('main aside [aria-label="Bots"] button:visible').waitFor();
+  await page
+    .locator('main aside [aria-label="Bots"] button.sidebar-bot-row:visible')
+    .waitFor();
   await check("list", "Chats");
   await page.mouse.move(100, Math.min(180, height - 60));
   await page.mouse.wheel(0, 3000);
@@ -287,7 +289,9 @@ async function exercise(page: Page, width: number, height: number) {
     await check("address bar collapsed", "Chats");
   }
   if (height < 500 || width === 412) return;
-  await page.locator('main aside [aria-label="Bots"] button:visible').click();
+  await page
+    .locator('main aside [aria-label="Bots"] button.sidebar-bot-row:visible')
+    .click();
   await page.locator(composer).waitFor();
   await check("conversation");
   await keyboard('textarea[aria-label="Message"]', composer, true);

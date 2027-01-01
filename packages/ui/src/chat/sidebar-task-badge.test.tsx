@@ -546,6 +546,12 @@ describe("Sidebar bot avatar task badge popover UI & accessibility", () => {
     expect(bossBadge.className).toContain("tabular-nums");
     expect(bossBadge.className).toContain("border-surface");
     expect(bossBadge.className).toContain("bg-accent");
+    // Opts out of the mobile 44px touch-target floor: the visible chip stays 18px on phones
+    // and the invisible ::after ring supplies the larger tap area.
+    expect(bossBadge.className).toContain("touch-target-compact");
+    expect(bossBadge.className).toContain("h-[18px] min-w-[18px]");
+    expect(bossBadge.className).toContain("after:-inset-2");
+    expect(bossBadge.className).not.toMatch(/\b(min-)?[hw]-(11|\[44px\])\b/);
     expect(bossBadge.getAttribute("data-attention")).toBeNull();
     expect(bossBadge.getAttribute("aria-expanded")).toBe("false");
     expect(bossBadge.getAttribute("aria-label")).toBe(

@@ -195,6 +195,16 @@ describe("active background tasks popover animation and reduced-motion rules", (
     expect(css).toContain("active-tasks-popover-enter-reduced");
   });
 
+  test("the mobile 44px touch-target floor skips .touch-target-compact so the avatar task badge stays small", () => {
+    // The floor is unlayered, so it beats every Tailwind utility (`h-[18px]`, `min-w-[18px]`,
+    // even `min-h-0`). Only the selector opt-out keeps the yellow chip from ballooning to 44px.
+    const at = css.indexOf("@media (max-width: 767px) {");
+    expect(at).toBeGreaterThan(-1);
+    const floor = css.slice(at, css.indexOf("min-width: 44px;", at));
+    expect(floor).toContain("min-height: 44px;");
+    expect(floor).toContain("):where(:not(.touch-target-compact)) {");
+  });
+
   test(".sidebar-bot-task-badge uses center-origin GPU animation with reduced-motion fallback and compact desktop sizing", () => {
     const at = css.indexOf(".sidebar-bot-task-badge {");
     expect(at).toBeGreaterThan(-1);
