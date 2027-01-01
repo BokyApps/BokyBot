@@ -1200,4 +1200,46 @@ describe("container bwrap /proc fallback, hostAccess, and Hub MCP", () => {
     });
     await session.close();
   });
+
+  test("emits resolvedModel from ACP config options, session updates, and prompt results", async () => {
+    const agent = fakeAcpAgent({
+      turns: [
+        [
+          {
+            update: {
+              sessionUpdate: "config_option_update",
+              configOptions: [
+                {
+                  id: "model",
+                  category: "model",
+                  currentValue: "grok-4-0709",
+                },
+              ],
+            },
+          },
+          {
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Hello from ACP" },
+            },
+          },
+        ],
+      ],
+    });
+    const rt = acpRuntime({
+      id: "acp:test",
+      args: ["acp"],
+      detect: async () => ({ status: "managed", path: "/opt/acp" }),
+      env: { HOME: "/home/u" },
+      gated: false,
+      spawn: agent.spawn,
+    });
+    const session = await rt.openSession(spec().spec);
+    const events = await collect(session.turn({ text: "hi" }, run()));
+    expect(events).toContainEqual({
+      type: "model_info",
+      resolvedModel: "grok-4-0709",
+    });
+    await session.close();
+  });
 });

@@ -8,6 +8,7 @@ import type {
   Bot,
   Device,
   Message,
+  Run,
   TraceStep,
 } from "@bokybot/protocol";
 import { useEffect, useRef } from "react";
@@ -16,6 +17,7 @@ import type { State } from "../bots/pixel-avatar.ts";
 import { Markdown } from "../shared/markdown.tsx";
 import { AttachmentList } from "./AttachmentList.tsx";
 import { touchedDeviceIds } from "./activity.ts";
+import { runModelInfo } from "./brain-label.ts";
 import { SpeakMessage } from "./ChatVoice.tsx";
 import { DesktopLinkList } from "./DesktopLinkList.tsx";
 import {
@@ -46,6 +48,7 @@ export function MessageRow({
   bot,
   userAvatar,
   devices,
+  run,
   stepsByRun,
   voiceTts,
   xPosts,
@@ -68,6 +71,8 @@ export function MessageRow({
   bot: Bot | undefined;
   userAvatar: string | undefined;
   devices: readonly Device[];
+  /** Optional Run record that produced this assistant message (for model mismatch badge). */
+  run?: Run | undefined;
   stepsByRun: Readonly<Record<string, readonly TraceStep[]>>;
   /** The bot can speak this message aloud (ChatVoice's `tts`). */
   voiceTts: boolean;
@@ -90,6 +95,8 @@ export function MessageRow({
   highlighted?: boolean | undefined;
 }) {
   const mine = message.role === "user";
+  const mismatchLabel =
+    !mine && run?.modelMismatch ? runModelInfo(run)?.mismatchLabel : undefined;
   const canReply = Boolean(
     onReply &&
       !message.boundary &&
@@ -700,20 +707,48 @@ export function MessageRow({
                 ))}
               </ul>
             ) : null}
-            {hasTrace || timeText !== "" ? (
+            {hasTrace || mismatchLabel || timeText !== "" ? (
               <div
-                className={`mt-1 flex items-center gap-3 ${
-                  hasTrace ? "justify-between" : "justify-end"
+                className={`mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 ${
+                  hasTrace || mismatchLabel ? "justify-between" : "justify-end"
                 }`}
               >
-                {hasTrace && onOpenTrace ? (
-                  <button
-                    type="button"
-                    onClick={() => onOpenTrace(message.runId)}
-                    className="min-h-11 cursor-pointer text-xs text-accent hover:underline"
-                  >
-                    Show trace
-                  </button>
+                {(hasTrace && onOpenTrace) || mismatchLabel ? (
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    {hasTrace && onOpenTrace ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenTrace(message.runId)}
+                        className="min-h-11 cursor-pointer text-xs text-accent hover:underline"
+                      >
+                        Show trace
+                      </button>
+                    ) : null}
+                    {mismatchLabel ? (
+                      hasTrace && onOpenTrace ? (
+                        <button
+                          type="button"
+                          data-testid="message-model-mismatch"
+                          title={mismatchLabel}
+                          onClick={() => onOpenTrace(message.runId)}
+                          className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-full border border-warning/40 bg-warning/12 px-2 py-0.5 text-start text-[11px] font-medium leading-tight text-warning hover:bg-warning/20 wrap-anywhere"
+                        >
+                          <span aria-hidden="true">⚠</span>
+                          <span>{mismatchLabel}</span>
+                        </button>
+                      ) : (
+                        <span
+                          role="status"
+                          data-testid="message-model-mismatch"
+                          title={mismatchLabel}
+                          className="inline-flex max-w-full items-center gap-1 rounded-full border border-warning/40 bg-warning/12 px-2 py-0.5 text-start text-[11px] font-medium leading-tight text-warning wrap-anywhere"
+                        >
+                          <span aria-hidden="true">⚠</span>
+                          <span>{mismatchLabel}</span>
+                        </span>
+                      )
+                    ) : null}
+                  </div>
                 ) : null}
                 {timeText !== "" ? (
                   <time

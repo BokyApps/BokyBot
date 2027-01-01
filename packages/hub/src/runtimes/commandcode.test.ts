@@ -1130,4 +1130,64 @@ describe("OB-29 Command Code parsing", () => {
     expect(argv[idx + 1]).toBe("off");
     await session.close();
   });
+
+  test("emits resolvedModel reported in Command Code JSONL events and result", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "boky-cc-model-"));
+    dirs.push(dir);
+    const { adapter, spec } = await setup(
+      {},
+      {
+        spawn: () => {
+          const lines = [
+            JSON.stringify({
+              type: "event",
+              event: { type: "run_start", sessionId: "sess_model_1" },
+            }),
+            JSON.stringify({
+              type: "event",
+              event: {
+                type: "text_delta",
+                delta: "Answered.",
+              },
+            }),
+            JSON.stringify({
+              type: "event",
+              event: {
+                type: "model_request_end",
+                model: "deepseek/deepseek-v4.1-flash-20260401",
+                usage: {
+                  inputTokens: 120,
+                  outputTokens: 15,
+                  cacheReadTokens: 0,
+                },
+              },
+            }),
+            JSON.stringify({
+              type: "result",
+              subtype: "success",
+              sessionId: "sess_model_1",
+            }),
+          ].join("\n");
+          return {
+            stdout: new Response(`${lines}\n`)
+              .body as ReadableStream<Uint8Array>,
+            stderr: new Response("").body as ReadableStream<Uint8Array>,
+            exited: Promise.resolve(0),
+            kill: () => {},
+          };
+        },
+      },
+    );
+    const session = await adapter.openSession(
+      spec(undefined, { model: "deepseek/deepseek-v4.1-flash" }),
+    );
+    const events = await collect(
+      session.turn({ text: "hello" }, new AbortController().signal),
+    );
+    expect(events).toContainEqual({
+      type: "model_info",
+      resolvedModel: "deepseek/deepseek-v4.1-flash-20260401",
+    });
+    await session.close();
+  });
 });

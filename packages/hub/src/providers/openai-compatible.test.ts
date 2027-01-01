@@ -1461,4 +1461,66 @@ describe("OpenRouter detection, reasoning disable, maxTokens, cache breakpoints,
       | undefined;
     expect(openaiRouteMsgs?.[0]?.content).toBe("You are a helpful assistant.");
   });
+
+  test("captures upstream resolved model from SSE chunks and JSON payloads (including openrouter/auto)", async () => {
+    const sseRoute = fakeFetch({
+      parts: sse([
+        {
+          model: "anthropic/claude-sonnet-5-6",
+          choices: [{ index: 0, delta: { content: "Routed" } }],
+        },
+        {
+          model: "anthropic/claude-sonnet-5-6",
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          usage: { prompt_tokens: 15, completion_tokens: 4 },
+        },
+      ]),
+    });
+    const sseEvents = await collect(
+      provider(sseRoute.fetch, {
+        baseUrl: "https://openrouter.ai/api/v1",
+      }).stream({
+        model: "openrouter/auto",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    );
+    expect(sseEvents).toContainEqual({
+      type: "usage",
+      inputTokens: 15,
+      outputTokens: 4,
+      resolvedModel: "anthropic/claude-sonnet-5-6",
+    });
+    expect(sseEvents.at(-1)).toEqual({
+      type: "done",
+      reason: "stop",
+      resolvedModel: "anthropic/claude-sonnet-5-6",
+    });
+
+    const jsonRoute = fakeFetch({
+      contentType: "application/json",
+      parts: [
+        JSON.stringify({
+          model: "gpt-5.4-2026-03-01",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "Hi" },
+              finish_reason: "stop",
+            },
+          ],
+        }),
+      ],
+    });
+    const jsonEvents = await collect(
+      provider(jsonRoute.fetch).stream({
+        model: "gpt-5.4",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    );
+    expect(jsonEvents.at(-1)).toEqual({
+      type: "done",
+      reason: "stop",
+      resolvedModel: "gpt-5.4-2026-03-01",
+    });
+  });
 });

@@ -2,11 +2,14 @@
 
 import {
   type Bot,
+  type BotBrain,
+  compareRequestedVsResolvedModel,
   MAX_ATTACHMENTS,
   type ModelRef,
   type ReasoningEffort,
   type Run,
   type RunId,
+  sanitizeUpstreamModelId,
   type ToolSpec,
   type TraceStep,
   type Usage,
@@ -245,17 +248,84 @@ export async function executeApiConversation(
         emit(userId, { type: "run.updated", data: { run: updated } });
     });
   };
+  let hasRecordedTurn = false;
   let recordedEffort: ReasoningEffort | undefined;
   let recordedModel: string | undefined;
-  const recordEffort = (effort: ReasoningEffort | undefined) => {
-    if (effort === recordedEffort) return;
-    recordedEffort = effort;
-    patchRun({ reasoningEffort: effort ?? null });
-  };
-  const recordModel = (model: ModelRef) => {
-    if (model.model === recordedModel) return;
-    recordedModel = model.model;
-    patchRun({ model });
+  let recordedProviderId: ModelRef["providerId"] | undefined;
+  let recordedResolvedModel: string | undefined;
+  let recordedMismatch = false;
+  const warnedMismatches = new Set<string>();
+  const recordTurnModel = (info: {
+    providerId?: ModelRef["providerId"] | undefined;
+    requestedModel: string;
+    resolvedModel?: string | undefined;
+    effort?: ReasoningEffort | undefined;
+  }) => {
+    const cleanResolved = sanitizeUpstreamModelId(info.resolvedModel);
+    const effectiveResolved =
+      cleanResolved ??
+      (info.requestedModel === recordedModel &&
+      info.providerId === recordedProviderId
+        ? recordedResolvedModel
+        : undefined);
+    const cmp = compareRequestedVsResolvedModel({
+      requestedModel: info.requestedModel,
+      resolvedModel: effectiveResolved,
+      requestedReasoning: info.effort,
+    });
+    if (cmp.mismatch && effectiveResolved) {
+      const key = `${info.requestedModel}\0${effectiveResolved}`;
+      if (!warnedMismatches.has(key)) {
+        warnedMismatches.add(key);
+        note(
+          "warn",
+          `Upstream model mismatch: requested "${info.requestedModel}", but the provider answered with "${effectiveResolved}".`,
+        );
+      }
+    }
+    const firstTurn = !hasRecordedTurn;
+    hasRecordedTurn = true;
+    const patch: Parameters<typeof storage.runs.update>[2] = {};
+    let dirty = false;
+    if (firstTurn || info.effort !== recordedEffort) {
+      recordedEffort = info.effort;
+      patch.reasoningEffort = info.effort ?? null;
+      dirty = true;
+    }
+    const modelChanged =
+      firstTurn ||
+      info.requestedModel !== recordedModel ||
+      info.providerId !== recordedProviderId;
+    if (modelChanged || patch.reasoningEffort !== undefined) {
+      recordedModel = info.requestedModel;
+      recordedProviderId = info.providerId;
+      if (info.providerId) {
+        const ref: ModelRef = {
+          providerId: info.providerId,
+          model: info.requestedModel,
+        };
+        const apiBrain: BotBrain = {
+          kind: "api",
+          providerId: info.providerId,
+          model: info.requestedModel,
+          ...(info.effort ? { reasoning: info.effort } : {}),
+        };
+        patch.model = ref;
+        patch.brain = apiBrain;
+        dirty = true;
+      }
+    }
+    if (firstTurn || effectiveResolved !== recordedResolvedModel) {
+      recordedResolvedModel = effectiveResolved;
+      patch.resolvedModel = effectiveResolved ?? null;
+      dirty = true;
+    }
+    if (firstTurn || cmp.mismatch !== recordedMismatch) {
+      recordedMismatch = cmp.mismatch;
+      patch.modelMismatch = cmp.mismatch ? true : null;
+      dirty = true;
+    }
+    if (dirty) patchRun(patch);
   };
 
   const chosen = params.modelOverride ?? options.provider(bot, userId);
@@ -605,6 +675,7 @@ export async function executeApiConversation(
       // OB-92: pin the emitting model per call before parallel subagents can trigger fallback.
       const emittedBy = new WeakMap<LlmToolCall, string>();
       let reportedEffort: ReasoningEffort | undefined;
+      let reportedModel: string | undefined;
       let latestInputTokens: number | undefined;
       const reasoning = createReasoningFlusher({
         putStep,
@@ -678,6 +749,7 @@ export async function executeApiConversation(
               },
             );
             reportedEffort = event.reasoningEffort;
+            if (event.resolvedModel) reportedModel = event.resolvedModel;
             try {
               storage.runs.recordUsage?.(userId, runId, runUsage());
             } catch {
@@ -736,6 +808,7 @@ export async function executeApiConversation(
       if (terminal.reason === "cancelled") {
         return { kind: "stopped" };
       }
+      if (terminal.resolvedModel) reportedModel = terminal.resolvedModel;
       const usedModel = llm.currentModel;
       if (latestInputTokens !== undefined && latestInputTokens > 0) {
         lastAnchor = {
@@ -746,12 +819,12 @@ export async function executeApiConversation(
         };
       }
       if (o.depth === 0) {
-        recordEffort(reportedEffort ?? llm.reasoningEffort);
-        if (usedModel.providerId) {
-          recordModel({ providerId: usedModel.providerId, model: llm.model });
-        } else if (resolved?.providerId) {
-          recordModel({ providerId: resolved.providerId, model: llm.model });
-        }
+        recordTurnModel({
+          providerId: usedModel.providerId ?? resolved?.providerId,
+          requestedModel: llm.model,
+          resolvedModel: reportedModel,
+          effort: reportedEffort ?? llm.reasoningEffort,
+        });
       }
       return {
         kind: "turn",

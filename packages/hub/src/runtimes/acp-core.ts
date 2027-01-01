@@ -1,5 +1,5 @@
 /** Shared ACP protocol schemas, JSON-RPC connection, model extraction, and turn/prompt helpers. */
-import type { Risk } from "@bokybot/protocol";
+import { type Risk, sanitizeUpstreamModelId } from "@bokybot/protocol";
 import { z } from "zod";
 import { sanitizeUploadName } from "../attachments/store.ts";
 import {
@@ -72,6 +72,7 @@ export const AcpInit = z.object({
 
 export const AcpModels = z
   .object({
+    currentModelId: z.string().min(1).max(128).optional(),
     availableModels: z
       .array(
         z.object({
@@ -123,6 +124,9 @@ export const AcpConfigured = z
   .nullable();
 export const AcpPrompted = z.object({
   stopReason: z.string().max(64),
+  model: z.string().max(256).optional(),
+  modelId: z.string().max(256).optional(),
+  _meta: z.record(z.string(), z.unknown()).optional(),
   usage: z
     .object({
       inputTokens: z.number().int().nonnegative(),
@@ -131,6 +135,19 @@ export const AcpPrompted = z.object({
     })
     .optional(),
 });
+
+/** Extracts a sanitized upstream model ID from an ACP response/update payload if present. */
+export function extractAcpReportedModel(payload: unknown): string | undefined {
+  if (!isRecord(payload)) return undefined;
+  const meta = isRecord(payload._meta) ? payload._meta : undefined;
+  return (
+    sanitizeUpstreamModelId(payload.model) ??
+    sanitizeUpstreamModelId(payload.modelId) ??
+    sanitizeUpstreamModelId(payload.currentModelId) ??
+    sanitizeUpstreamModelId(meta?.model) ??
+    sanitizeUpstreamModelId(meta?.modelId)
+  );
+}
 export const AcpToolCall = z.object({
   toolCallId: z.string().min(1).max(256),
   title: z.string().max(1000).nullable().optional(),
@@ -362,6 +379,7 @@ export function createAcpHandlers<T extends AcpTurnState>(ctx: {
   getTurn: () => T | undefined;
   ignorePermission?: (call: AcpToolCall) => boolean;
   onConfigUpdate?: (config: AcpConfigOptions) => void;
+  onModelUpdate?: (model: string) => void;
   onTextChunk?: (turn: T, kind: "text" | "reasoning", text: string) => void;
   onFirstToolCall?: (turn: T) => void;
 }) {
@@ -396,13 +414,20 @@ export function createAcpHandlers<T extends AcpTurnState>(ctx: {
       if (!update.success || update.data.sessionId !== ctx.getSessionId())
         return;
       const u = update.data.update;
-      if (u.sessionUpdate === "config_option_update" && ctx.onConfigUpdate) {
+      if (u.sessionUpdate === "config_option_update") {
         const parsed = AcpConfigOptions.safeParse(
           isRecord(u) ? u.configOptions : undefined,
         );
-        if (parsed.success && parsed.data) ctx.onConfigUpdate(parsed.data);
+        if (parsed.success && parsed.data) {
+          ctx.onConfigUpdate?.(parsed.data);
+          const mOpt = acpModelOption(parsed.data);
+          const reported = sanitizeUpstreamModelId(mOpt?.currentValue);
+          if (reported) ctx.onModelUpdate?.(reported);
+        }
         return;
       }
+      const reportedModel = extractAcpReportedModel(u);
+      if (reportedModel) ctx.onModelUpdate?.(reportedModel);
       const current = ctx.getTurn();
       if (!current) return;
       if (

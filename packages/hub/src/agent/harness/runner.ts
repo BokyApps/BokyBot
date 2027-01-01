@@ -7,14 +7,17 @@
 import {
   type Bot,
   type ConversationId,
+  compareRequestedVsResolvedModel,
   type HarnessBrain,
   hashArgs,
   LIMITS,
   MAX_ATTACHMENTS,
   ManagedRuntimeId,
   newId,
+  ReasoningEffort,
   type Run,
   type RuntimeId,
+  sanitizeUpstreamModelId,
   TASK_CHECKIN_MAX_SECONDS,
   TASK_CHECKIN_MIN_SECONDS,
   type ToolCallId,
@@ -86,6 +89,14 @@ import { HANDOFF_TOOL } from "../specialists.ts";
 import { cleanUntrusted, fenceUntrusted } from "../untrusted.ts";
 import { runtimeSourceOf, runtimeToolName } from "./helpers.ts";
 
+const SAFE_HARNESS_REASONING_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const normalizeHarnessReasoning = (
+  raw: string | undefined,
+): string | undefined => {
+  if (!raw) return undefined;
+  const lowered = raw.trim().toLowerCase();
+  return SAFE_HARNESS_REASONING_RE.test(lowered) ? lowered : undefined;
+};
 const RISKS = ["read", "write", "exec", "destructive"] as const;
 const VALID_RISKS = new Set<string>(RISKS);
 const NATIVE_SWARM_TOOLS = new Set(["swarm", "teamcreate"]);
@@ -956,6 +967,38 @@ export async function executeRuntime(
   let text = "";
   let terminal: Extract<RuntimeEvent, { type: "done" | "error" }> | undefined;
   let broken = false;
+  let effectiveReasoning: string | undefined = normalizeHarnessReasoning(
+    brain.reasoning,
+  );
+  let resolvedModel: string | undefined;
+  let modelMismatch = false;
+  const warnedMismatches = new Set<string>();
+  const syncHarnessRunModel = () => {
+    if (delegation) return;
+    const parsedEffort = effectiveReasoning
+      ? ReasoningEffort.safeParse(effectiveReasoning)
+      : undefined;
+    const answeringBrain: HarnessBrain = {
+      kind: "harness",
+      runtimeId: brain.runtimeId,
+      accountId: brain.accountId,
+      ...(brain.model ? { model: brain.model } : {}),
+      ...(effectiveReasoning ? { reasoning: effectiveReasoning } : {}),
+    };
+    stream.commit((emit) => {
+      const updated = storage.runs.update(userId, runId, {
+        model: null,
+        brain: answeringBrain,
+        reasoningEffort: parsedEffort?.success ? parsedEffort.data : null,
+        resolvedModel: resolvedModel ?? null,
+        modelMismatch: modelMismatch ? true : null,
+      });
+      if (updated) {
+        emit(userId, { type: "run.updated", data: { run: updated } });
+      }
+    });
+  };
+  syncHarnessRunModel();
   const reasoning = createReasoningFlusher({
     putStep: put,
     state,
@@ -1227,6 +1270,45 @@ export async function executeRuntime(
             });
           }
         }
+      } else if (event.type === "warning") {
+        if (event.message.trim()) note("warn", event.message.trim());
+      } else if (event.type === "model_info") {
+        let changed = false;
+        if (event.effectiveReasoning !== undefined) {
+          const nextEffort =
+            event.effectiveReasoning === null
+              ? undefined
+              : normalizeHarnessReasoning(event.effectiveReasoning);
+          if (nextEffort !== effectiveReasoning) {
+            effectiveReasoning = nextEffort;
+            changed = true;
+          }
+        }
+        if (event.resolvedModel !== undefined) {
+          const clean = sanitizeUpstreamModelId(event.resolvedModel);
+          if (clean && clean !== resolvedModel) {
+            resolvedModel = clean;
+            const cmp = compareRequestedVsResolvedModel({
+              requestedModel: brain.model,
+              resolvedModel: clean,
+              requestedReasoning: effectiveReasoning,
+              runtimeId: brain.runtimeId,
+            });
+            modelMismatch = cmp.mismatch;
+            if (cmp.mismatch && brain.model) {
+              const key = `${brain.model}\0${clean}`;
+              if (!warnedMismatches.has(key)) {
+                warnedMismatches.add(key);
+                note(
+                  "warn",
+                  `Upstream model mismatch: requested "${brain.model}", but ${runtimeId} answered with "${clean}".`,
+                );
+              }
+            }
+            changed = true;
+          }
+        }
+        if (changed) syncHarnessRunModel();
       } else if (event.type === "rate_limit") {
         if (event.status === "rejected" && event.resetsAt !== undefined) {
           runtimeOptions.limits?.hit(

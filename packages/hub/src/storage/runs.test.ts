@@ -245,4 +245,62 @@ describe("runs.abortOrphaned", () => {
     expect(summary.hasCostUsd).toBe(true);
     expect(summary.hasUnpriced).toBe(false);
   });
+
+  test("persists and updates answering brain, resolvedModel, and modelMismatch across API and harness runs", () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const harnessRun = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: alice.conversation.id,
+      botId: alice.bot.id,
+      status: "running",
+      trigger: "user",
+      brain: {
+        kind: "harness",
+        runtimeId: "antigravity",
+        accountId: "default",
+        model: "gemini-4-neon",
+        reasoning: "high",
+      },
+      reasoningEffort: "high",
+      startedAt: T0 + 20,
+    });
+    expect(harnessRun.brain).toEqual({
+      kind: "harness",
+      runtimeId: "antigravity",
+      accountId: "default",
+      model: "gemini-4-neon",
+      reasoning: "high",
+    });
+    expect(harnessRun.resolvedModel).toBeUndefined();
+    expect(harnessRun.modelMismatch).toBeUndefined();
+
+    const swapped = storage.runs.update(alice.user.id, harnessRun.id, {
+      resolvedModel: "gemini-helium",
+      modelMismatch: true,
+    });
+    expect(swapped?.resolvedModel).toBe("gemini-helium");
+    expect(swapped?.modelMismatch).toBe(true);
+
+    // Failover to an API backup brain replaces brain/model and clears mismatch cleanly.
+    const failedOver = storage.runs.update(alice.user.id, harnessRun.id, {
+      brain: {
+        kind: "api",
+        providerId: alice.provider.id,
+        model: "openrouter/auto",
+      },
+      model: { providerId: alice.provider.id, model: "openrouter/auto" },
+      resolvedModel: "anthropic/claude-sonnet-5-6",
+      modelMismatch: null,
+      reasoningEffort: null,
+    });
+    expect(failedOver?.brain).toEqual({
+      kind: "api",
+      providerId: alice.provider.id,
+      model: "openrouter/auto",
+    });
+    expect(failedOver?.resolvedModel).toBe("anthropic/claude-sonnet-5-6");
+    expect(failedOver?.modelMismatch).toBeUndefined();
+    expect(storage.runs.get(alice.user.id, harnessRun.id)).toEqual(failedOver);
+  });
 });

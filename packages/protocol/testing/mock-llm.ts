@@ -175,8 +175,10 @@ export type LlmEvent =
       costUsd?: number;
       /** DF-12: the effort the provider says it used, where its response reports one. */
       reasoningEffort?: ReasoningEffort;
+      /** Concrete upstream model ID reported by the provider response, when present. */
+      resolvedModel?: string;
     }
-  | { type: "done"; reason: LlmFinishReason }
+  | { type: "done"; reason: LlmFinishReason; resolvedModel?: string }
   | { type: "error"; message: string; code?: LlmErrorCode };
 
 /**

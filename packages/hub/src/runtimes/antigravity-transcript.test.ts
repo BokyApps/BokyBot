@@ -180,4 +180,40 @@ describe("antigravity-transcript per-turn usage parsing & reconciliation", () =>
       watchdog: { calls: 1, inputTokens: 400, outputTokens: 30 },
     });
   });
+
+  test("extracts the latest executed model ID from completed PLANNER_RESPONSE turns", () => {
+    const lines = [
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-high",
+        input_tokens: 1000,
+        output_tokens: 50,
+      }),
+      JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-helium",
+        input_tokens: 0,
+        output_tokens: 0,
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        status: "IN_PROGRESS",
+        model: "should-ignore-in-progress",
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "sk-secret-must-be-rejected",
+      }),
+    ].join("\n");
+
+    const snap = parseAntigravityTranscriptUsage(lines);
+    expect(snap.model).toBe("gemini-helium");
+  });
 });

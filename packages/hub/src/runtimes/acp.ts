@@ -8,7 +8,11 @@ import { constants } from "node:fs";
 import { access, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, normalize, relative } from "node:path";
-import { LIMITS, type RuntimeId } from "@bokybot/protocol";
+import {
+  LIMITS,
+  type RuntimeId,
+  sanitizeUpstreamModelId,
+} from "@bokybot/protocol";
 import { z } from "zod";
 import {
   ALL_AUDIO_MEDIA_TYPES,
@@ -36,6 +40,7 @@ import {
   createAcpHandlers,
   drainAcpTurn,
   extractAcpModels,
+  extractAcpReportedModel,
 } from "./acp-core.ts";
 import {
   createEventQueue,
@@ -359,12 +364,20 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
       let sessionId = "";
       let models: string[] | undefined;
       let modelConfig: string | undefined;
+      let currentResolvedModel: string | undefined;
       let turn: AcpTurnState | undefined;
+      const noteResolvedModel = (raw: unknown) => {
+        const clean = sanitizeUpstreamModelId(raw);
+        if (!clean || clean === currentResolvedModel) return;
+        currentResolvedModel = clean;
+        turn?.push({ type: "model_info", resolvedModel: clean });
+      };
       const rpc = connectAcp(
         transport,
         createAcpHandlers({
           getSessionId: () => sessionId,
           getTurn: () => turn,
+          onModelUpdate: (m) => noteResolvedModel(m),
           ...(spec.disableNativeTools === true
             ? { ignorePermission: () => true }
             : {}),
@@ -433,6 +446,9 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
           catalog = extracted;
           models = catalog.map((m) => m.id);
         }
+        currentResolvedModel =
+          sanitizeUpstreamModelId(option?.currentValue) ??
+          sanitizeUpstreamModelId(offered?.currentModelId);
       } catch (e) {
         transport.close();
         if (e instanceof AcpRpcError && e.code === ACP_AUTH_REQUIRED) {
@@ -459,6 +475,11 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
           );
           if (applied && applied.currentValue !== model)
             throw new Error("model not applied");
+          if (applied) {
+            currentResolvedModel =
+              sanitizeUpstreamModelId(applied.currentValue) ??
+              currentResolvedModel;
+          }
           return;
         }
         await rpc.request(
@@ -516,6 +537,12 @@ export function acpRuntime(options: AcpRuntimeOptions): RuntimeAdapter {
                   type: "error",
                   message: "the agent failed",
                 });
+              const reported =
+                extractAcpReportedModel(done.data) ?? currentResolvedModel;
+              if (reported) {
+                currentResolvedModel = reported;
+                events.push({ type: "model_info", resolvedModel: reported });
+              }
               if (done.data.usage)
                 events.push({
                   type: "usage",

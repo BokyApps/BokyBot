@@ -11,7 +11,11 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
-import type { BotId, Risk } from "@bokybot/protocol";
+import {
+  type BotId,
+  type Risk,
+  sanitizeUpstreamModelId,
+} from "@bokybot/protocol";
 import { z } from "zod";
 import type { Logger } from "../log.ts";
 import { NO_AUDIO_INPUT } from "../providers/audio.ts";
@@ -303,6 +307,8 @@ const Line = z.object({
   event: z.record(z.string(), z.unknown()).optional(),
   subtype: z.string().max(64).optional(),
   sessionId: z.string().max(128).optional(),
+  model: z.string().max(256).optional(),
+  resolvedModel: z.string().max(256).optional(),
   error: z.unknown().optional(),
 });
 
@@ -534,6 +540,8 @@ export function commandcodeRuntime(
           }
           if (
             event.type !== "usage" &&
+            event.type !== "model_info" &&
+            event.type !== "warning" &&
             event.type !== "error" &&
             event.type !== "done"
           )
@@ -601,7 +609,14 @@ export function commandcodeRuntime(
       let finished: "done" | "error" | undefined;
       let sawRunStart = false;
       let emittedOutput = false;
+      let lastReportedModel: string | undefined;
       let rawError: string | undefined;
+      const takeModel = (raw: unknown): RuntimeEvent | undefined => {
+        const clean = sanitizeUpstreamModelId(raw);
+        if (!clean || clean === lastReportedModel) return undefined;
+        lastReportedModel = clean;
+        return { type: "model_info", resolvedModel: clean };
+      };
       const rememberError = (value: string | undefined) => {
         if (!value) return;
         const bounded = value.slice(0, 4096);
@@ -621,6 +636,8 @@ export function commandcodeRuntime(
             continue;
           }
           if (parsed.type === "result") {
+            const resModel = takeModel(parsed.resolvedModel ?? parsed.model);
+            if (resModel) yield resModel;
             if (parsed.sessionId && SESSION_ID.test(parsed.sessionId))
               resumeId = parsed.sessionId;
             if (parsed.subtype === "success") finished = "done";
@@ -636,6 +653,14 @@ export function commandcodeRuntime(
           const e = parsed.event;
           if (parsed.type !== "event" || !e) continue;
           const type = asString(e.type);
+          const evModel = takeModel(
+            e.resolvedModel ??
+              e.model ??
+              e.modelId ??
+              asRecord(e.response).model ??
+              asRecord(e.usage).model,
+          );
+          if (evModel) yield evModel;
           if (type === "run_start") {
             sawRunStart = true;
             const id = asString(e.sessionId);

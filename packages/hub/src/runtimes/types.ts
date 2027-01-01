@@ -159,6 +159,14 @@ export type RuntimeEvent =
       usedPercent?: number;
       resetsAt?: number;
     }
+  | {
+      type: "model_info";
+      /** Concrete upstream model ID reported by the runtime/transcript, when available. */
+      resolvedModel?: string;
+      /** Effective reasoning effort applied by the runtime (`null` clears a skipped setting). */
+      effectiveReasoning?: string | null;
+    }
+  | { type: "warning"; message: string }
   | { type: "done" }
   | { type: "error"; message: string };
 

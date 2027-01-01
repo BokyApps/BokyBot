@@ -384,10 +384,11 @@ class Turn extends TurnBase {
     if (!isObject(payload))
       return yield* this.fail("a chunk is not an object", "bad_response");
     switch (payload.type) {
-      case "message_start":
-        return this.#takeUsage(
-          isObject(payload.message) ? payload.message.usage : undefined,
-        );
+      case "message_start": {
+        const message = isObject(payload.message) ? payload.message : undefined;
+        this.recordResolvedModel(message?.model ?? payload.model);
+        return this.#takeUsage(message?.usage);
+      }
       case "content_block_start": {
         const idx = nonNegInt(payload.index);
         const block = isObject(payload.content_block)
@@ -462,6 +463,7 @@ class Turn extends TurnBase {
       return yield* this.fail("the response is not an object", "bad_response");
     if (payload.type === "error" || payload.error !== undefined)
       return yield* this.#providerError(payload);
+    this.recordResolvedModel(payload.model);
     this.#takeUsage(payload.usage);
     if (!Array.isArray(payload.content))
       return yield* this.fail("the response has no content", "bad_response");

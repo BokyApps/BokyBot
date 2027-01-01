@@ -1,6 +1,7 @@
 /**
- * OB-57/OB-67: the header's brain line, extracted from `ChatView.tsx` (RF-16). A model's
- * source is named only when the lookup can prove it; unknown is absent, never a guess.
+ * OB-57/OB-67: the header's brain line and run model transparency summaries, extracted from
+ * `ChatView.tsx` (RF-16). A model's source is named only when the lookup can prove it;
+ * unknown is absent, never a guess.
  */
 import type {
   Bot,
@@ -27,6 +28,20 @@ export interface BrainLabelLookup {
   providers?: readonly BrainSourceProvider[] | undefined;
 }
 
+/** Structured answering-model metadata for a run (used by TracePanel, MessageRow, and header). */
+export interface RunModelInfo {
+  readonly brainName?: string | undefined;
+  readonly source?: string | undefined;
+  readonly requestedModel?: string | undefined;
+  readonly resolvedModel?: string | undefined;
+  readonly effort?: string | undefined;
+  readonly mismatch: boolean;
+  /** Compact single-line summary for TracePanel's header. */
+  readonly summary: string;
+  /** Prominent mismatch description when upstream substituted a different model. */
+  readonly mismatchLabel?: string | undefined;
+}
+
 /** OB-67: the subscription names a sign-in provider goes by, short enough for the header. */
 const SUBSCRIPTION_SOURCES: Record<
   NonNullable<ProviderView["subscription"]>,
@@ -46,6 +61,29 @@ export function providerSource(provider: BrainSourceProvider): string {
   return /\bapi\b/i.test(provider.name)
     ? provider.name
     : `${provider.name} API`;
+}
+
+/** Formats `model:effort` without duplicating the suffix when the model ID already ends in it. */
+export function formatModelWithEffort(
+  model: string,
+  effort: string | undefined,
+): string {
+  if (!effort) return model;
+  const lowerModel = model.toLowerCase();
+  const lowerEffort = effort.toLowerCase();
+  if (
+    lowerModel.endsWith(`-${lowerEffort}`) ||
+    lowerModel.endsWith(`:${lowerEffort}`)
+  ) {
+    return model;
+  }
+  return `${model}:${effort}`;
+}
+
+function normalizeRunBrain(brain: BotBrain): BotBrain {
+  if (brain.kind !== "runtime") return brain;
+  const { kind: _kind, ...rest } = brain;
+  return { kind: "harness", ...rest };
 }
 
 /**
@@ -68,18 +106,77 @@ function brainSource(
 }
 
 /**
+ * Builds transparent answering-model metadata for a single Run (API or harness, including
+ * Backup Brain failover and upstream alias/mismatch resolution).
+ */
+export function runModelInfo(
+  run: Run | undefined,
+  lookup: BrainLabelLookup = {},
+): RunModelInfo | undefined {
+  if (!run) return undefined;
+  const answeringBrain = run.brain ? normalizeRunBrain(run.brain) : undefined;
+  const harness =
+    answeringBrain && answeringBrain.kind !== "api"
+      ? answeringBrain
+      : undefined;
+  const requestedModel = answeringBrain?.model ?? run.model?.model;
+  const resolvedModel = run.resolvedModel;
+  const effort =
+    run.reasoningEffort ?? (harness ? harness.reasoning : undefined);
+  const brainName = harness
+    ? (HARNESS_NAMES[harness.runtimeId as HarnessId] ?? harness.runtimeId)
+    : undefined;
+  const source = harness
+    ? HARNESS_SUBSCRIPTIONS[harness.runtimeId as HarnessId]
+    : brainSource(answeringBrain ?? null, run, lookup.providers);
+  const primaryModel = resolvedModel ?? requestedModel ?? brainName;
+  if (!primaryModel) return undefined;
+
+  const mismatch = run.modelMismatch === true;
+  const formattedModel = formatModelWithEffort(primaryModel, effort);
+  const isOnlyEffortSuffix =
+    Boolean(requestedModel && resolvedModel && effort) &&
+    resolvedModel?.toLowerCase() ===
+      `${requestedModel?.toLowerCase()}-${effort?.toLowerCase()}`;
+  const aliasSuffix =
+    !mismatch &&
+    requestedModel &&
+    resolvedModel &&
+    resolvedModel.toLowerCase() !== requestedModel.toLowerCase() &&
+    !isOnlyEffortSuffix
+      ? ` (via ${requestedModel})`
+      : "";
+  const modelPart = `${formattedModel}${aliasSuffix}`;
+  const summaryParts = [
+    brainName && brainName !== primaryModel ? brainName : undefined,
+    modelPart,
+    source,
+  ].filter(Boolean);
+  const mismatchLabel = mismatch
+    ? `Requested ${requestedModel ?? "unknown"} · Answered ${resolvedModel ?? "unknown"}`
+    : undefined;
+
+  return {
+    ...(brainName ? { brainName } : {}),
+    ...(source ? { source } : {}),
+    ...(requestedModel ? { requestedModel } : {}),
+    ...(resolvedModel ? { resolvedModel } : {}),
+    ...(effort ? { effort } : {}),
+    mismatch,
+    summary: summaryParts.join(" · "),
+    ...(mismatchLabel ? { mismatchLabel } : {}),
+  };
+}
+
+/**
  * OB-57 (Sarel 2026-11-13: "replaced with the actual brain details, eg. gpt-6-luna:high"):
  * the header's brain line, `model:effort`, or the model alone when no effort is set.
  *
- * The bot's own brain (OB-89: there is no Hub default to fall back to). A harness without a
- * model is named by the harness (its own default model is the CLI's). For an API brain the
- * newest run's word wins (DF-12): a fallback model or a level the model didn't take is what
- * actually answered, and a run that sent no level ran at the provider's default, so none is
- * claimed. Harness runs don't report a level, so a harness shows the one it was given.
- *
- * OB-67 (Sarel 2026-11-13: "if using a sub, list the sub. If straight API, then the
- * provider."): a ` · source` follows when the lookup can name it; otherwise the line is
- * exactly model:effort, because a guess is worse than saying nothing.
+ * When a run stamps its answering `brain` (all modern API & harness runs, including Backup
+ * Brain failover), the newest run's actual answering brain, upstream resolved model, and
+ * effective reasoning effort win. Legacy pre-transparency runs without `run.brain` preserve
+ * the prior behavior for harness bots while honoring `run.model` / `run.resolvedModel` on
+ * API runs.
  */
 export function brainLabel(
   run: Run | undefined,
@@ -90,6 +187,28 @@ export function brainLabel(
   // Sol, #470: in a group chat the newest run may be another bot's; its model and level
   // are not this bot's.
   if (run && run.botId !== bot.id) run = undefined;
+
+  if (run?.brain) {
+    const answering = normalizeRunBrain(run.brain);
+    if (answering.kind !== "api") {
+      const model =
+        run.resolvedModel ??
+        answering.model ??
+        HARNESS_NAMES[answering.runtimeId as HarnessId] ??
+        answering.runtimeId;
+      const effort = run.reasoningEffort ?? answering.reasoning;
+      const source = HARNESS_SUBSCRIPTIONS[answering.runtimeId as HarnessId];
+      const label = formatModelWithEffort(model, effort);
+      return source ? `${label} · ${source}` : label;
+    }
+    const model = run.resolvedModel ?? run.model?.model ?? answering.model;
+    if (model === undefined) return undefined;
+    const effort = run.reasoningEffort;
+    const source = brainSource(answering, run, lookup.providers);
+    const label = formatModelWithEffort(model, effort);
+    return source ? `${label} · ${source}` : label;
+  }
+
   // A named model preset resolves on the Hub; only a run says which model it became.
   const brain = brainOfBot(bot);
   const harness = brain && brain.kind !== "api" ? brain : undefined;
@@ -97,7 +216,7 @@ export function brainLabel(
     ? (harness.model ??
       HARNESS_NAMES[harness.runtimeId as HarnessId] ??
       harness.runtimeId)
-    : (run?.model?.model ?? brain?.model);
+    : (run?.resolvedModel ?? run?.model?.model ?? brain?.model);
   if (model === undefined) return undefined;
   const effort = harness
     ? harness.reasoning
@@ -105,6 +224,6 @@ export function brainLabel(
       ? run.reasoningEffort
       : brain?.reasoning;
   const source = brainSource(brain, run, lookup.providers);
-  const label = effort ? `${model}:${effort}` : model;
+  const label = formatModelWithEffort(model, effort);
   return source ? `${label} · ${source}` : label;
 }

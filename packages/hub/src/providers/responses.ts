@@ -444,6 +444,14 @@ class ResponseTurn extends TurnBase {
     if (!isObject(payload))
       return yield* this.fail("an event is not an object", "bad_response");
     switch (payload.type) {
+      case "response.created":
+      case "response.in_progress": {
+        const response = isObject(payload.response)
+          ? payload.response
+          : undefined;
+        this.recordResolvedModel(response?.model ?? payload.model);
+        return;
+      }
       case "response.output_text.delta": {
         const text = asStr(payload.delta);
         if (text) yield { type: "text", text };
@@ -488,6 +496,7 @@ class ResponseTurn extends TurnBase {
       case "response.completed":
       case "response.incomplete": {
         const response = isObject(payload.response) ? payload.response : {};
+        this.recordResolvedModel(response.model ?? payload.model);
         const usage = isObject(response.usage) ? response.usage : undefined;
         if (usage) {
           const inputTokens = nonNegInt(usage.input_tokens);

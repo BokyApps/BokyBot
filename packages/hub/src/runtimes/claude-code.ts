@@ -14,7 +14,11 @@ import type {
   SDKUserMessage,
   SpawnOptions,
 } from "@anthropic-ai/claude-agent-sdk";
-import type { BotId, Risk } from "@bokybot/protocol";
+import {
+  type BotId,
+  type Risk,
+  sanitizeUpstreamModelId,
+} from "@bokybot/protocol";
 import { hubChildEnv } from "../child-env.ts";
 import type { Logger } from "../log.ts";
 import { NO_AUDIO_INPUT } from "../providers/audio.ts";
@@ -514,6 +518,38 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
       const messages = q[Symbol.asyncIterator]();
       let resumeId = resumed ? spec.resumeId : undefined;
       let handoff = !resumed && spec.handoff ? spec.handoff : "";
+      let initModel: string | undefined;
+      const pickModelUsage = (raw: unknown): string | undefined => {
+        const map = asRecord(raw);
+        let bestModel: string | undefined;
+        let bestOut = -1;
+        let bestIn = -1;
+        for (const [key, entry] of Object.entries(map)) {
+          const clean = sanitizeUpstreamModelId(key);
+          if (!clean) continue;
+          const rec = asRecord(entry);
+          const out =
+            typeof rec.outputTokens === "number" &&
+            Number.isFinite(rec.outputTokens)
+              ? rec.outputTokens
+              : 0;
+          const inp =
+            typeof rec.inputTokens === "number" &&
+            Number.isFinite(rec.inputTokens)
+              ? rec.inputTokens
+              : 0;
+          if (
+            bestModel === undefined ||
+            out > bestOut ||
+            (out === bestOut && inp > bestIn)
+          ) {
+            bestModel = clean;
+            bestOut = out;
+            bestIn = inp;
+          }
+        }
+        return bestModel;
+      };
       return {
         get resumeId() {
           return resumeId;
@@ -526,6 +562,8 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
             input.images,
           );
           handoff = "";
+          let turnModel: string | undefined;
+          let emittedModel: string | undefined;
           try {
             for (;;) {
               if (signal.aborted) return;
@@ -537,15 +575,45 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
               const m = next.value;
               if ("session_id" in m && typeof m.session_id === "string")
                 resumeId = m.session_id;
-              if (m.type === "stream_event") {
+              if (m.type === "system" && "model" in m) {
+                const candidate = sanitizeUpstreamModelId(
+                  (m as { model?: unknown }).model,
+                );
+                if (candidate) initModel = candidate;
+              } else if (m.type === "stream_event") {
                 if (m.parent_tool_use_id !== null) continue;
                 const event = m.event;
+                if (event.type === "message_start") {
+                  const candidate = sanitizeUpstreamModelId(
+                    asRecord(asRecord(event).message).model,
+                  );
+                  if (candidate) {
+                    turnModel = candidate;
+                    if (candidate !== emittedModel) {
+                      emittedModel = candidate;
+                      yield { type: "model_info", resolvedModel: candidate };
+                    }
+                  }
+                  continue;
+                }
                 if (event.type !== "content_block_delta") continue;
                 if (event.delta.type === "text_delta")
                   yield { type: "text", text: event.delta.text };
                 else if (event.delta.type === "thinking_delta")
                   yield { type: "reasoning", text: event.delta.thinking };
               } else if (m.type === "assistant") {
+                if (m.parent_tool_use_id === null) {
+                  const candidate = sanitizeUpstreamModelId(
+                    asRecord(m.message).model,
+                  );
+                  if (candidate) {
+                    turnModel = candidate;
+                    if (candidate !== emittedModel) {
+                      emittedModel = candidate;
+                      yield { type: "model_info", resolvedModel: candidate };
+                    }
+                  }
+                }
                 for (const b of blocks(m.message.content))
                   if (
                     b.type === "tool_use" &&
@@ -601,6 +669,14 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                   ...(resetsAt === undefined ? {} : { resetsAt }),
                 };
               } else if (m.type === "result") {
+                const resolvedModel =
+                  turnModel ??
+                  pickModelUsage(asRecord(m).modelUsage) ??
+                  initModel;
+                if (resolvedModel && resolvedModel !== emittedModel) {
+                  emittedModel = resolvedModel;
+                  yield { type: "model_info", resolvedModel };
+                }
                 const uncached = m.usage.input_tokens ?? 0;
                 const cacheRead = m.usage.cache_read_input_tokens ?? 0;
                 const cacheWrite = m.usage.cache_creation_input_tokens ?? 0;

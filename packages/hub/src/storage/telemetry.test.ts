@@ -422,4 +422,94 @@ describe("telemetryRepo", () => {
       { category: "rare_failure", count: 1 },
     ]);
   });
+
+  test("records sanitized answering brain, requested/resolved models, and mismatch flag on run_telemetry", () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const runId = newId("run");
+    const baseAt = 1_700_000_000_000;
+    storage.telemetry.recordRunStart({
+      runId,
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: alice.conversation.id,
+      trigger: "user",
+      queueWaitMs: 0,
+      status: "running",
+      startedAt: baseAt,
+    });
+    storage.telemetry.recordRunFinish({
+      runId,
+      userId: alice.user.id,
+      status: "succeeded",
+      durationMs: 1200,
+      finishedAt: baseAt + 1200,
+      brainId: "harness:antigravity:default",
+      requestedModel: "gemini-4-neon",
+      resolvedModel: "gemini-helium",
+      modelMismatch: true,
+    });
+    const row = storage.db
+      .query<
+        {
+          brain_id: string | null;
+          requested_model: string | null;
+          resolved_model: string | null;
+          model_mismatch: number | null;
+        },
+        [string]
+      >(
+        "SELECT brain_id, requested_model, resolved_model, model_mismatch FROM run_telemetry WHERE run_id = ?",
+      )
+      .get(runId);
+    expect(row).toEqual({
+      brain_id: "harness:antigravity:default",
+      requested_model: "gemini-4-neon",
+      resolved_model: "gemini-helium",
+      model_mismatch: 1,
+    });
+
+    // Secret-shaped values are dropped cleanly instead of persisted.
+    const badRunId = newId("run");
+    storage.telemetry.recordRunStart({
+      runId: badRunId,
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: alice.conversation.id,
+      trigger: "user",
+      queueWaitMs: 0,
+      status: "running",
+      startedAt: baseAt + 2000,
+    });
+    storage.telemetry.recordRunFinish({
+      runId: badRunId,
+      userId: alice.user.id,
+      status: "succeeded",
+      durationMs: 100,
+      finishedAt: baseAt + 2100,
+      brainId: "invalid brain with spaces",
+      requestedModel: "sk-secret-key",
+      resolvedModel: "https://evil.example/model",
+      modelMismatch: false,
+    });
+    const badRow = storage.db
+      .query<
+        {
+          brain_id: string | null;
+          requested_model: string | null;
+          resolved_model: string | null;
+          model_mismatch: number | null;
+        },
+        [string]
+      >(
+        "SELECT brain_id, requested_model, resolved_model, model_mismatch FROM run_telemetry WHERE run_id = ?",
+      )
+      .get(badRunId);
+    expect(badRow).toEqual({
+      brain_id: null,
+      requested_model: null,
+      resolved_model: null,
+      model_mismatch: 0,
+    });
+  });
 });

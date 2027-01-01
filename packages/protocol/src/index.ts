@@ -46,5 +46,6 @@ export * from "./x-embeds.ts";
 export const name = "@bokybot/protocol";
 
 export * from "./model-filter.ts";
+export * from "./model-transparency.ts";
 
 export * from "./runtimes.ts";

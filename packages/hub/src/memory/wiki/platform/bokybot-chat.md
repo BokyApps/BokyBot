@@ -1,7 +1,7 @@
 ---
 title: "Chat"
 summary: "Chat threads (main, topical, task, bridge, group), multi-user bot-to-bot rooms, mobile thread indicator, steering, traces, attachments, and X post cards"
-updated: "2026-12-31"
+updated: "2027-01-01"
 sources: []
 ---
 # Chat
@@ -99,8 +99,15 @@ screen you were on.
 - Only the bot's final answer goes into the conversation. It does not narrate "let me check"
   or leave reasoning in the chat.
 - While it works, a thought bubble sits by the avatar. **Show trace** opens the trace: the
+  answering brain, concrete resolved model and reasoning effort (showing `(via <alias>)` when
+  a router or alias such as `openrouter/auto` or `opus` resolved to a specific model, and an
+  amber mismatch banner if upstream unexpectedly substituted a different model), plus the
   reasoning, every tool call with its device, timings, diffs and token use. Decided approvals
   move out of the chat and stay on their step in the trace.
+- If an upstream provider or harness unexpectedly substitutes a different model than the one
+  requested, a crisp amber warning chip (`Requested X · Answered Y`) appears inline next to
+  **Show trace** on that reply (clicking it opens the trace) alongside a compact **Swapped**
+  indicator in the chat header.
 - A tool that needs a person shows an **approval card** with the exact command or path,
   Approve, Deny and (where offered) Always. Approvals expire after a few minutes.
 - A bot that needs a password or key can show a **secure input card**. What you type goes
@@ -180,12 +187,13 @@ The top line is the bot's name — tapping or clicking it opens a quick switcher
 underneath the header listing that bot's **Main chat**, its live **topical chats**, and
 **New chat** (tapping the bot's name a second time while open from a topic jumps straight to
 **Main chat**). Under it is the brain it thinks with, as
-`model:effort · source` (for example `gpt-6-luna:high · ChatGPT sub`): the model the
-newest reply actually came from and the reasoning level it ran at, or the bot's own brain
-before its first reply. The source says who pays for it: a harness names the subscription
-it runs on (`ChatGPT sub` for Codex, `Claude sub` for Claude Code, `SuperGrok sub` for
-Grok), and an API model names the provider you added (`DeepSeek API`), including the
-provider a fallback switched to. A harness that may sit on a subscription or an API key
+`model:effort · source` (for example `gpt-6-luna:high · ChatGPT sub`): the actual answering
+brain, concrete upstream resolved model, and effective reasoning level from the newest reply
+(for both API and harness runs — including when a harness bot fails over to a Backup Brain),
+or the bot's own brain before its first reply. The source says who pays for it: a harness
+names the subscription it runs on (`ChatGPT sub` for Codex, `Claude sub` for Claude Code,
+`SuperGrok sub` for Grok, `Antigravity sub` for Antigravity), and an API model names the provider
+you added (`DeepSeek API`), including the provider a fallback or Backup Brain switched to. A harness that may sit on a subscription or an API key
 (OpenCode, Command Code), or any source the Hub cannot name, shows no source rather than a
 guess. A harness with no model chosen shows the harness (`Codex · ChatGPT sub`), and a bot
 with no brain of its own shows no brain line until one is chosen for it. No level

@@ -27,6 +27,7 @@ import {
 } from "../devices/LiveView.tsx";
 import { approvalOutcome } from "./ApprovalCard.tsx";
 import { AttachmentList } from "./AttachmentList.tsx";
+import { type BrainSourceProvider, runModelInfo } from "./brain-label.ts";
 import { extractToolStepDiffs, UnifiedDiffView } from "./UnifiedDiffView.tsx";
 
 /** A run the panel is showing: its record (may not have arrived yet) and its steps. */
@@ -142,6 +143,7 @@ const REASONING_LINE_LIMIT = 8;
 export function TracePanel({
   trace,
   devices,
+  providers,
   onClose,
   onStop,
   stopping = false,
@@ -152,6 +154,8 @@ export function TracePanel({
 }: {
   trace: TraceView;
   devices: readonly Device[];
+  /** Optional providers list so API brain names appear alongside the answering model. */
+  providers?: readonly BrainSourceProvider[] | undefined;
   onClose: () => void;
   /** The run's approvals: a decided one shows its outcome on its call (OB-24). */
   approvals?: readonly Approval[];
@@ -189,6 +193,7 @@ export function TracePanel({
   const summary = [status, tokens ? `${tokens} tokens` : undefined]
     .filter(Boolean)
     .join(" · ");
+  const modelInfo = runModelInfo(trace.run, { providers });
   // U-30: a live session only earns the panel while the run can still be stopped; an ended
   // run's frames are ordinary trace images (U-23) below.
   const live = isRunActive(trace.run) && hasLiveSession(steps);
@@ -257,6 +262,24 @@ export function TracePanel({
             <p className="text-sm text-muted">
               {summary || "Run details have not arrived yet."}
             </p>
+            {modelInfo ? (
+              <p
+                data-testid="trace-model-meta"
+                className="mt-1 wrap-anywhere text-xs text-muted"
+              >
+                {modelInfo.summary}
+              </p>
+            ) : null}
+            {modelInfo?.mismatch && modelInfo.mismatchLabel ? (
+              <p
+                role="status"
+                data-testid="trace-model-mismatch"
+                className="mt-1.5 inline-flex max-w-full flex-wrap items-center gap-1 rounded-card border border-warning/40 bg-warning/15 px-2 py-1 text-xs font-medium text-warning wrap-anywhere"
+              >
+                <span aria-hidden="true">⚠</span>
+                <span>{modelInfo.mismatchLabel}</span>
+              </p>
+            ) : null}
           </div>
           <button
             ref={closeRef}
