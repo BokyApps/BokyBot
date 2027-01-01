@@ -512,13 +512,14 @@ function parseElicitationRequest(
 /**
  * Streams an SSE answer, dispatching any interleaved server->client JSON-RPC requests
  * (such as `elicitation/create`) before returning the response matching `id`.
- * The per-chunk idle timeout pauses while `onServerRequest` is running so interactive
- * human confirmations are governed by `outerSignal` rather than the short network timeout.
+ * Enforces one shared total budget across chunks, pausing the budget clock while
+ * `onServerRequest` is awaiting human approval so interactive confirmations are governed
+ * by `outerSignal` while keepalive chunks cannot extend the call indefinitely.
  */
 async function readSseAnswer(
   response: Response,
   max: number,
-  idleTimeoutMs: number,
+  totalBudgetMs: number,
   id: number,
   outerSignal?: AbortSignal,
   onServerRequest?: (req: JsonRpcServerRequest) => Promise<void>,
@@ -530,6 +531,7 @@ async function readSseAnswer(
   let events = 0;
   let pending = "";
   let data: string[] = [];
+  let remainingMs = Math.max(1, totalBudgetMs);
 
   const handleEvent = async (event: string): Promise<unknown> => {
     for (const candidate of parseSseMessages(event)) {
@@ -566,7 +568,10 @@ async function readSseAnswer(
   };
 
   const readChunkWithTimeout = async () => {
-    if (outerSignal?.aborted) throw new McpClientError("timeout");
+    if (outerSignal?.aborted || remainingMs <= 0) {
+      throw new McpClientError("timeout");
+    }
+    const started = Date.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onOuterAbort: (() => void) | undefined;
     try {
@@ -574,7 +579,7 @@ async function readSseAnswer(
         (resolve, reject) => {
           timer = setTimeout(() => {
             reject(new McpClientError("timeout"));
-          }, idleTimeoutMs);
+          }, remainingMs);
           if (outerSignal) {
             onOuterAbort = () => reject(new McpClientError("timeout"));
             outerSignal.addEventListener("abort", onOuterAbort, { once: true });
@@ -583,6 +588,7 @@ async function readSseAnswer(
         },
       );
     } finally {
+      remainingMs = Math.max(0, remainingMs - (Date.now() - started));
       if (timer !== undefined) clearTimeout(timer);
       if (outerSignal && onOuterAbort) {
         outerSignal.removeEventListener("abort", onOuterAbort);
@@ -931,6 +937,7 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
       method === "tools/call" && state.callTimeoutMs !== undefined
         ? state.callTimeoutMs
         : timeoutMs;
+    const callStartedAt = Date.now();
     const response = await withLinkedTimeout(
       state.outerSignal,
       (signal) =>
@@ -968,6 +975,11 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
       cancelBody(response);
       return parse(undefined);
     }
+    const remainingBudgetMs = activeTimeoutMs - (Date.now() - callStartedAt);
+    if (remainingBudgetMs <= 0) {
+      cancelBody(response);
+      throw new McpClientError("timeout");
+    }
     const type = (response.headers.get("content-type") ?? "")
       .split(";")[0]
       ?.trim()
@@ -979,7 +991,7 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
       answer = await readSseAnswer(
         response,
         cap,
-        activeTimeoutMs,
+        remainingBudgetMs,
         id as number,
         state.outerSignal,
         method === "tools/call"
@@ -990,7 +1002,7 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
       const text = await withLinkedTimeout(
         state.outerSignal,
         (signal) => readStreamText(response, cap, signal, STREAM_ERRORS),
-        activeTimeoutMs,
+        remainingBudgetMs,
       );
       let parsed: unknown;
       try {
@@ -1009,11 +1021,7 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
         typeof message.error.message === "string" ? message.error.message : "";
       const mapped = errMsg !== "" ? mapMcpAccessErrorReason(errMsg) : null;
       if (mapped !== null) {
-        throw new McpClientError(
-          mapped.kind,
-          mapped.kind === "auth" ? 401 : 403,
-          mapped.message,
-        );
+        throw new McpClientError(mapped.kind, 200, mapped.message);
       }
       throw new McpClientError("server");
     }

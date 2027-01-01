@@ -600,11 +600,13 @@ export function mcpServerRepo(db: Database) {
   };
 }
 
+const normalizeHostName = (host: string) =>
+  host.toLowerCase().replace(/\.+$/, "");
 const effectiveCatalogueId = (
   catalogueId: McpCatalogueId,
   host: string,
 ): McpCatalogueId =>
-  host.toLowerCase() === COLAB_HOST ? "google_colab" : catalogueId;
+  normalizeHostName(host) === COLAB_HOST ? "google_colab" : catalogueId;
 const serverSaysWrites = (tool: McpRemoteTool) =>
   tool.annotations?.readOnlyHint === false ||
   tool.annotations?.destructiveHint === true;
@@ -845,7 +847,7 @@ const COLAB_URL_TOKEN_PARAMS = new Set([
 ]);
 
 const isColabServer = (catalogueId: McpCatalogueId, host: string) =>
-  catalogueId === "google_colab" || host.toLowerCase() === COLAB_HOST;
+  catalogueId === "google_colab" || normalizeHostName(host) === COLAB_HOST;
 
 const isConnectionInfoKey = (key: string) =>
   key.toLowerCase() === "connectioninfo" ||
@@ -1508,9 +1510,12 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
       throw new SignInNeeded();
     const normalized = normalizeMcpUrl(params.address, params.catalogue);
     if ("error" in normalized) throw rpcError(normalized.error);
-    if (params.catalogue === "custom" && params.token === undefined) {
+    if (params.catalogue === "custom") {
       const preset = OAUTH_PRESET_BY_URL.get(normalized.url);
-      if (preset) {
+      if (
+        preset &&
+        (params.token === undefined || preset.id === "google_colab")
+      ) {
         throw rpcError(
           `Use the official ${preset.name} preset in Settings → Connectors to sign in to ${preset.defaultAddress}.`,
         );
@@ -1655,6 +1660,14 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
       throw rpcError("signing in needs a server address");
     const normalized = normalizeMcpUrl(rawAddress, params.catalogue);
     if ("error" in normalized) throw rpcError(normalized.error);
+    if (params.catalogue === "custom") {
+      const preset = OAUTH_PRESET_BY_URL.get(normalized.url);
+      if (preset) {
+        throw rpcError(
+          `Use the official ${preset.name} preset in Settings → Connectors to sign in to ${preset.defaultAddress}.`,
+        );
+      }
+    }
     if (entry.defaultAddress !== undefined) {
       const expected = normalizeMcpUrl(entry.defaultAddress, params.catalogue);
       if ("error" in expected || normalized.url !== expected.url) {
@@ -1971,11 +1984,15 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
     const verifyTool = CATALOGUE_VERIFY_TOOL.get(
       effectiveCatalogueId(catalogueId, host),
     );
-    if (
-      verifyTool === undefined ||
-      !session.tools.some((t) => t.name === verifyTool)
-    ) {
+    if (verifyTool === undefined) {
       return;
+    }
+    if (!session.tools.some((t) => t.name === verifyTool)) {
+      throw new McpClientError(
+        "server",
+        200,
+        "The MCP server did not advertise its expected verification tool. Click Refresh tools to try again.",
+      );
     }
     const check = await session.call(verifyTool, {});
     if (!check.isError) return;
@@ -2651,7 +2668,8 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
               if (
                 current.catalogue_id === "custom" &&
                 current.vault_ref === null &&
-                current.oauth_ref === null
+                current.oauth_ref === null &&
+                (authFail || error.status === 403)
               ) {
                 needsSignIn(
                   ctx.userId,
