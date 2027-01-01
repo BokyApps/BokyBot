@@ -559,8 +559,8 @@ describe("CN-01a: ownership, shared bots and names", () => {
     h.storage.db
       .query(
         `INSERT INTO mcp_connectors
-          (id, user_id, catalogue_id, name, url, host, quota_project, tools, tool_count, status, created_at, updated_at)
-         VALUES (?, ?, 'google_colab', 'Google Colab', 'https://colaboratory.googleapis.com/mcp', 'colaboratory.googleapis.com', 'alice-colab-proj', ?, ?, 'connected', ?, ?)`,
+          (id, user_id, catalogue_id, name, url, host, quota_project, oauth_ref, oauth_authorization_server, tools, tool_count, status, created_at, updated_at)
+         VALUES (?, ?, 'google_colab', 'Google Colab', 'https://colaboratory.googleapis.com/mcp', 'colaboratory.googleapis.com', 'alice-colab-proj', 'vlt_colab_oauth_token', 'https://accounts.google.com', ?, ?, 'connected', ?, ?)`,
       )
       .run(
         serverId,

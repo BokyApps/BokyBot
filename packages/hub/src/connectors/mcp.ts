@@ -134,6 +134,12 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = CATALOGUE.map(
 const CATALOGUE_READS = new Map<string, ReadonlySet<string>>(
   CATALOGUE.map((e) => [e.id, new Set(e.reads)]),
 );
+const OAUTH_PRESET_BY_URL = new Map<string, McpCatalogueEntry>();
+for (const entry of MCP_CATALOGUE) {
+  if (!entry.oauthOnly || entry.defaultAddress === undefined) continue;
+  const normalized = normalizeMcpUrl(entry.defaultAddress, entry.id);
+  if (!("error" in normalized)) OAUTH_PRESET_BY_URL.set(normalized.url, entry);
+}
 
 interface ServerRow {
   id: string;
@@ -854,7 +860,14 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
     ctx: { userId: UserId; bot?: { id: Bot["id"]; userId: UserId } },
     row: ServerRow,
   ): Promise<AuthOutcome> => {
-    if (row.oauth_ref !== null) return oauthToken(ctx.userId, row);
+    if (
+      row.oauth_ref !== null ||
+      row.status === "needs_sign_in" ||
+      row.oauth_authorization_server !== null ||
+      entryFor(row.catalogue_id).oauthOnly === true
+    ) {
+      return oauthToken(ctx.userId, row);
+    }
     if (row.vault_ref === null) return Promise.resolve({});
     const res = resolveVaultSecret(
       options.items,
@@ -907,6 +920,14 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
       throw new SignInNeeded();
     const normalized = normalizeMcpUrl(params.address, params.catalogue);
     if ("error" in normalized) throw rpcError(normalized.error);
+    if (params.catalogue === "custom" && params.token === undefined) {
+      const preset = OAUTH_PRESET_BY_URL.get(normalized.url);
+      if (preset) {
+        throw rpcError(
+          `Use the official ${preset.name} preset in Settings → Connectors to sign in to ${preset.defaultAddress}.`,
+        );
+      }
+    }
     const requestedQuota = parseQuotaProject(params.quotaProject);
     const sameUrl = repo.byUrl(userId, normalized.url);
     if (sameUrl && sameUrl.catalogue_id !== params.catalogue)
@@ -1713,7 +1734,13 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
       risk: "read" | "write";
     }[] = [];
     for (const row of repo.servers(userId)) {
-      if (row.status === "needs_sign_in") continue;
+      if (
+        row.status === "needs_sign_in" ||
+        (entryFor(row.catalogue_id).oauthOnly === true &&
+          row.oauth_ref === null)
+      ) {
+        continue;
+      }
       const { tools, remote } = viewTools(row, override);
       for (const v of tools) {
         const tool = remote.get(v.name);

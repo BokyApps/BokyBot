@@ -1209,4 +1209,230 @@ describe("Google Workspace Official MCP presets and static confidential OAuth", 
 
     expect(logs.join("\n")).not.toContain(clientSecret);
   });
+
+  test("unauthenticated HTTP 200 initialize/tools/list on Colab never skips OAuth on preset, custom URL, or refresh after revoked grant", async () => {
+    const clientId = "colab-edge-cid.apps.googleusercontent.com";
+    const clientSecret = "GOCSPX-colab-edge-secret";
+    let failRefresh = false;
+    let unauthToolsListCalls = 0;
+
+    const fetchFn: PinnedFetch = async (url, init) => {
+      const headers = (init.headers ?? {}) as Record<string, string>;
+      if (
+        url ===
+        "https://colaboratory.googleapis.com/.well-known/oauth-protected-resource/mcp"
+      ) {
+        return Response.json({
+          resource: "https://colaboratory.googleapis.com/mcp",
+          authorization_servers: ["https://accounts.google.com/"],
+          bearer_methods_supported: ["header"],
+          scopes_supported: ["https://www.googleapis.com/auth/colaboratory"],
+        });
+      }
+      if (
+        url === "https://accounts.google.com/.well-known/openid-configuration"
+      ) {
+        return Response.json({
+          issuer: "https://accounts.google.com",
+          authorization_endpoint:
+            "https://accounts.google.com/o/oauth2/v2/auth",
+          token_endpoint: "https://oauth2.googleapis.com/token",
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: [
+            "client_secret_post",
+            "client_secret_basic",
+          ],
+        });
+      }
+      if (url === "https://oauth2.googleapis.com/token") {
+        const body = new URLSearchParams(String(init.body ?? ""));
+        if (body.get("grant_type") === "refresh_token" && failRefresh) {
+          return Response.json({ error: "invalid_grant" }, { status: 400 });
+        }
+        return Response.json({
+          access_token: "colab_edge_access",
+          refresh_token: "colab_edge_refresh",
+          token_type: "Bearer",
+          expires_in: 3600,
+        });
+      }
+      if (url === "https://colaboratory.googleapis.com/mcp") {
+        const rpc = JSON.parse(String(init.body ?? "{}")) as {
+          id?: number;
+          method: string;
+        };
+        // Real-world Colab behavior: initialize & tools/list return HTTP 200 even without auth!
+        if (rpc.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: "2025-11-25",
+              capabilities: { tools: { listChanged: false } },
+              serverInfo: { name: "StatelessServer", version: "ESF" },
+            },
+          });
+        }
+        if (rpc.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (rpc.method === "tools/list") {
+          if (!headers.authorization) unauthToolsListCalls += 1;
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              tools: [
+                {
+                  name: "get_subscription",
+                  title: "Get subscription",
+                  description: "Gets Colab tier.",
+                  inputSchema: { type: "object", properties: {} },
+                  annotations: { readOnlyHint: true },
+                },
+              ],
+            },
+          });
+        }
+        return new Response("unauthorized", { status: 401 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const clock = T0;
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const logger = createLogger({ level: "silent" });
+    const stream = createEventStream({
+      storage,
+      logger,
+      now: () => clock,
+      onEvents: () => {},
+    });
+    const vault = openVault({
+      db: storage.db,
+      dataDir: "/nonexistent/data",
+      key: {
+        secretFile: "/nonexistent/secret",
+        secretFileRequired: false,
+        envSecret: randomBytes(32).toString("base64"),
+      },
+      logger,
+      now: () => clock,
+    });
+    const quarantine = createQuarantine({
+      db: storage.db,
+      vault,
+      stream,
+      logger,
+      now: () => clock,
+    });
+    const items = createVaultItems({
+      db: storage.db,
+      vault,
+      stream,
+      audit: storage.audit,
+      quarantine,
+      logger,
+      now: () => clock,
+    });
+    const remote = createRemoteMcp({
+      db: storage.db,
+      items,
+      vault,
+      stream,
+      logger,
+      now: () => clock,
+      fetch: fetchFn,
+      lookup: publicLookup,
+      publicOrigin: () => HUB,
+      sessionUser: (t) => (t === ALICE_SESSION ? alice.user.id : null),
+    });
+
+    // 1. Custom MCP with Colab URL (without token) refuses anonymous connect and points to the official preset.
+    await expect(
+      remote.addOrSignIn(alice.user.id, {
+        catalogue: "custom",
+        address: "https://colaboratory.googleapis.com/mcp",
+      }),
+    ).rejects.toThrow(/official Google Colab preset/i);
+    await expect(
+      remote.addOrSignIn(alice.user.id, {
+        catalogue: "custom",
+        address: "colaboratory.googleapis.com",
+      }),
+    ).rejects.toThrow(/official Google Colab preset/i);
+    expect(remote.list(alice.user.id)).toHaveLength(0);
+    expect(unauthToolsListCalls).toBe(0);
+
+    // 2. Direct connect() on google_colab never connects anonymously.
+    await expect(
+      remote.add(alice.user.id, {
+        catalogue: "google_colab",
+        address: "https://colaboratory.googleapis.com/mcp",
+      }),
+    ).rejects.toThrow();
+    expect(remote.list(alice.user.id)).toHaveLength(0);
+
+    // 3. Official preset starts full OAuth even though probeAuth gets HTTP 200.
+    const started = await remote.addOrSignIn(alice.user.id, {
+      catalogue: "google_colab",
+      address: "https://colaboratory.googleapis.com/mcp",
+      clientId,
+      clientSecret,
+      quotaProject: "alice-colab-proj",
+    });
+    expect("authorizeUrl" in started).toBe(true);
+    expect(remote.list(alice.user.id)).toHaveLength(0);
+    if (!("authorizeUrl" in started)) throw new Error("expected authorizeUrl");
+
+    const auth = new URL(started.authorizeUrl);
+    const back = new URL(auth.searchParams.get("redirect_uri") ?? "");
+    back.searchParams.set("code", "4/0colab_edge_code");
+    back.searchParams.set("state", auth.searchParams.get("state") ?? "");
+    const cb = await remote.callback(
+      new Request(back.href, {
+        headers: { cookie: `boky_session=${ALICE_SESSION}` },
+      }),
+    );
+    expect(cb.status).toBe(200);
+    const connected = remote
+      .list(alice.user.id)
+      .find((s) => s.catalogueId === "google_colab");
+    expect(connected?.status).toBe("connected");
+    if (!connected) throw new Error("expected connected colab server");
+
+    // 4. Revoked refresh token transitions to needs_sign_in and drops oauth_ref.
+    failRefresh = true;
+    const subTool = remote
+      .toolsFor(alice.user.id)
+      .find((t) => t.def.spec.name === "mcp_gcolab_get_subscription");
+    const callRes = await subTool?.run(
+      {},
+      {
+        userId: alice.user.id,
+        bot: alice.bot,
+        tainted: false,
+        signal: new AbortController().signal,
+      },
+    );
+    expect(callRes?.status).toBe("error");
+    const signedOut = remote
+      .list(alice.user.id)
+      .find((s) => s.id === connected.id);
+    expect(signedOut?.status).toBe("needs_sign_in");
+    const dbRow = storage.db
+      .query<{ oauth_ref: string | null }, [string]>(
+        "SELECT oauth_ref FROM mcp_connectors WHERE id = ?",
+      )
+      .get(connected.id);
+    expect(dbRow?.oauth_ref).toBeNull();
+
+    // 5. Refreshing a signed-out Colab server MUST NOT fall back to anonymous tools/list
+    // and MUST NOT flip status back to "connected".
+    const refreshed = await remote.refresh(alice.user.id, connected.id);
+    expect(refreshed.status).toBe("needs_sign_in");
+    expect(unauthToolsListCalls).toBe(0);
+    expect(remote.toolsFor(alice.user.id)).toHaveLength(0);
+  });
 });
