@@ -16,6 +16,12 @@ import { Reauth } from "../settings/AccountPanel.tsx";
 import type { AuthApi } from "../settings/auth-api.ts";
 import type { ShellAuth } from "../shell/types.ts";
 import {
+  consumeSoftwareUpdatesScroll,
+  fetchHubUpdateStatus,
+  SOFTWARE_UPDATES_SCROLL_EVENT,
+  SOFTWARE_UPDATES_SECTION_ID,
+} from "./HubVersionIndicator.tsx";
+import {
   deriveDisplayProgress,
   UpdateProgressBar,
 } from "./UpdateProgressBar.tsx";
@@ -184,10 +190,7 @@ export function useHubUpdate(
   const refresh = useCallback(async () => {
     if (!isOwner) return;
     try {
-      const next = await callUpdateRpc<HubUpdateStatus>(
-        client,
-        "hub.update.status",
-      );
+      const next = await fetchHubUpdateStatus(client);
       if (next) setStatus(next);
     } catch {
       // Older Hub or transient network error: stay silent.
@@ -767,6 +770,31 @@ export function HubUpdatesPanel({
   onReload?: (() => void) | undefined;
 }) {
   const auth: ShellAuth = api ? { api, totp } : undefined;
+  const sectionRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const scrollIfRequested = () => {
+      if (!consumeSoftwareUpdatesScroll()) return;
+      const el = sectionRef.current;
+      if (!el || typeof el.scrollIntoView !== "function") return;
+      const reduced =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      el.scrollIntoView({
+        block: "nearest",
+        behavior: reduced ? "auto" : "smooth",
+      });
+    };
+    scrollIfRequested();
+    if (typeof window === "undefined") return;
+    window.addEventListener(SOFTWARE_UPDATES_SCROLL_EVENT, scrollIfRequested);
+    return () => {
+      window.removeEventListener(
+        SOFTWARE_UPDATES_SCROLL_EVENT,
+        scrollIfRequested,
+      );
+    };
+  }, []);
   const {
     status,
     displayProgress,
@@ -813,6 +841,8 @@ export function HubUpdatesPanel({
 
   return (
     <section
+      ref={sectionRef}
+      id={SOFTWARE_UPDATES_SECTION_ID}
       aria-label="Software updates"
       className="flex min-w-0 flex-col gap-3 rounded-card border border-border bg-surface p-4"
     >

@@ -125,6 +125,7 @@ export function ChatTab({
   onClosePane,
   mobileNav,
   onOpenSettings,
+  onOpenUpdates,
   onOpenRoutines,
   onOpenTasks,
   onOpenTask,
@@ -157,6 +158,7 @@ export function ChatTab({
   /** Mobile overhaul: the phone's bottom tab bar, shown on the list and the panes. */
   mobileNav?: ReactNode | undefined;
   onOpenSettings: () => void;
+  onOpenUpdates?: (() => void) | undefined;
   onOpenRoutines: () => void;
   onOpenTasks: () => void;
   onOpenTask?: ((taskId: TaskId) => void) | undefined;
@@ -1297,6 +1299,7 @@ export function ChatTab({
             onOpenRoutines={onOpenRoutines}
             onOpenTasks={onOpenTasks}
             onOpenSettings={onOpenSettings}
+            onOpenUpdates={onOpenUpdates}
           />
         )}
         note={CONNECTION_NOTE[connection]}

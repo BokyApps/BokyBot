@@ -64,6 +64,7 @@ import {
 } from "./shell/tabs";
 import { TaskBadgesProvider } from "./shell/task-badges.tsx";
 import type { OpenRequest } from "./shell/types.ts";
+import { requestSoftwareUpdatesScroll } from "./updates/HubVersionIndicator.tsx";
 import { WikiScreen, type WikiSeed } from "./wiki/WikiScreen.tsx";
 
 /**
@@ -454,7 +455,11 @@ function AppInner({
       pane={pane}
       onClosePane={backToChats}
       mobileNav={tab === "settings" ? undefined : mobileNav}
-      onOpenSettings={openSettings}
+      onOpenSettings={() => openSettings()}
+      onOpenUpdates={() => {
+        requestSoftwareUpdatesScroll();
+        openSettings("advanced");
+      }}
       onOpenRoutines={() => show("routines")}
       onOpenTasks={() => show("tasks")}
       onOpenTask={(taskId) => {

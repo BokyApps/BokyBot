@@ -1693,6 +1693,11 @@ dialog::backdrop {
     padding-inline: 0.5rem;
     font-size: 0.8125rem;
   }
+  .sidebar-version-btn {
+    min-height: 1.5rem;
+    padding-inline: 0.5rem;
+    font-size: 0.6875rem;
+  }
 
   /* Chat header */
   .chat-header {
