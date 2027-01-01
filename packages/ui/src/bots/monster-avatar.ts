@@ -4,10 +4,49 @@
  * of BokyBot's Human and Robot avatars.
  */
 import {
+  ARMS_LEFT,
+  BULB,
+  CYCLOPS,
+  CYCLOPS_CROSSED,
+  CYCLOPS_HAPPY,
+  CYCLOPS_LENS,
+  CYCLOPS_MASK,
+  CYCLOPS_PATCH,
+  CYCLOPS_SHADE,
+  CYCLOPS_SHUT,
+  EAR_FIN,
+  EYE_MARKS,
+  type EyeArt,
+  FIERCE,
+  GOOGLY,
+  HOLLOW,
+  HOLLOW_CORE,
+  HORN,
+  type Inks,
+  MONOCLE_CHAIN,
+  MOUTH_ART,
+  mirrored,
+  PAIR_MARKS,
+  SAIL,
+  SCAR,
+  SLEEPY,
+  SPIDER,
+  SPINE_MIDDLE,
+  SPINES_LEFT,
+  SPOTS,
+  type Sprite,
+  STALK,
+  STRIPES,
+  type StampOpts,
+  stamp,
+  TRIPLE,
+  TUFT,
+} from "./monster-art.ts";
+import {
   BL,
   byK,
+  C,
   type Colour,
-  GRID_SIZE,
   type Grid,
   kxy,
   type Look,
@@ -108,7 +147,7 @@ export const MONSTER_MARKS: readonly Opt[] = [
   { k: "blush", n: "Blush" },
 ];
 
-/* ---------- Head & top geometry (design coords 0..31, DY=3) ---------- */
+/* ---------- Head geometry (design coords 0..31, DY=3) ---------- */
 
 // biome-ignore format: pixel masks
 const HEAD_GOBLIN = mk([
@@ -118,48 +157,25 @@ const HEAD_GOBLIN = mk([
 ]);
 // biome-ignore format: pixel masks
 const EARS_GOBLIN = mk([
-  [12, 3, 5], [13, 2, 7], [14, 3, 7], [15, 4, 7], [16, 5, 7], [17, 6, 7],
+  [10, 1, 2], [11, 1, 4], [12, 1, 6], [13, 2, 7], [14, 3, 7], [15, 4, 7], [16, 5, 7], [17, 6, 7],
 ]);
 
 // biome-ignore format: pixel masks
 const HEAD_BRUTE = mk([
-  [5, 9, 15], [6, 8, 15], ...rowsFrom(7, 15, 7, 15),
-  ...rowsFrom(16, 23, 6, 15), [24, 7, 15], [25, 9, 15],
+  [5, 9, 15], [6, 8, 15], ...rowsFrom(7, 14, 7, 15), [15, 6, 15], [16, 6, 15],
+  ...rowsFrom(17, 23, 5, 15), [24, 6, 15], [25, 8, 15],
 ]);
 // biome-ignore format: pixel masks
-const EARS_BRUTE = mk([[14, 5, 7], [15, 5, 7], [16, 5, 7], [17, 6, 7]]);
+const EARS_BRUTE = mk([[11, 5, 7], [12, 4, 7], [13, 4, 7], [14, 4, 7], [15, 5, 7]]);
 
+// A puddle of a head: the bottom edge sags into drips.
 // biome-ignore format: pixel masks
 const HEAD_BLOB = mk([
   [5, 13, 15], [6, 11, 15], [7, 10, 15], [8, 9, 15], [9, 8, 15],
   ...rowsFrom(10, 14, 7, 15),
-  ...rowsFrom(15, 22, 6, 15),
-  [23, 6, 15], [24, 7, 15], [25, 9, 15],
+  ...rowsFrom(15, 21, 6, 15),
+  [22, 6, 15], [23, 5, 15], [24, 5, 15], [25, 5, 10, 12, 15], [26, 6, 8, 13, 15],
 ]);
-
-// biome-ignore format: pixel masks for monster horns/crests/tufts
-const TOP_MASKS = {
-  horns: mk([
-    [1, 6, 7], [2, 5, 8], [3, 6, 9], [4, 7, 10], [5, 8, 11], [6, 9, 11], [7, 9, 10],
-  ]),
-  spikes: mk([
-    [1, 15, 15], [2, 14, 15], [3, 14, 15], [4, 13, 15], [5, 13, 15],
-    [3, 10, 10], [4, 9, 11], [5, 9, 11], [6, 9, 11],
-  ]),
-  tuft: mk([
-    [1, 14, 15], [2, 12, 15], [3, 9, 15], [4, 8, 15], [5, 7, 15],
-    [6, 7, 15], [7, 8, 15], [8, 11, 12, 15, 15],
-  ]),
-  tentacles: mk([
-    [1, 8, 9], [2, 7, 10], [3, 7, 8, 10, 11], [4, 10, 12], [5, 11, 13], [6, 11, 14],
-    [2, 14, 15], [3, 14, 15], [4, 14, 15], [5, 14, 15],
-  ]),
-  fin: mk([
-    [0, 15, 15], [1, 14, 15], [2, 14, 15], [3, 13, 15], [4, 13, 15], [5, 14, 15], [6, 14, 15],
-  ]),
-  finCheeks: mk([[16, 4, 5], [17, 4, 6], [18, 5, 6]]),
-  antBulbs: mk([[1, 9, 10], [2, 9, 10]]),
-};
 
 const PUP = "#180d14";
 const WH = "#fffaf0";
@@ -167,498 +183,291 @@ const TONGUE = "#e2586a";
 const INNER = "#4a121b";
 const TEETH = "#fff6e8";
 
-const NOLOOK = new Set(["closed", "happy", "x"]);
+const materialInks = (mat: Mat): Inks => ({
+  o: mat[0],
+  s: mat[1],
+  D: mat[1],
+  b: mat[2],
+  l: mat[3],
+  L: mat[3],
+  w: "#ffffff",
+});
+
+/* ---------- Horns and crests ---------- */
+
+type HideTop = ((x: number, y: number) => boolean) | undefined;
+
+/** Crest pixels a hat would sit on. Fitted hats flatten everything but the side horns. */
+function hiddenByHat(hatKey: string, topKind: string): HideTop {
+  if (hatKey === "crown") return (x, y) => x >= 8 && x <= 23 && y < 5;
+  if (hatKey === "party") {
+    // The inner tentacles curl outwards, so the cone has to hide a wider patch of them.
+    const left = topKind === "tentacles" ? 8 : 11;
+    return (x, y) => x >= left && x <= 31 - left && y < 7;
+  }
+  return undefined;
+}
+
+function stampPair(B: Grid, left: Sprite, inks: Inks, opts: StampOpts) {
+  const { dx = 0 } = opts;
+  stamp(B, left, inks, opts);
+  stamp(B, mirrored(left), inks, { ...opts, dx: -dx });
+}
+
+/** Crests that grow from behind the head, so its own outline seats them on any shape. */
+function drawTopBehind(
+  B: Grid,
+  kind: string,
+  topc: Mat,
+  sk: Mat,
+  bulb: Mat,
+  fitted: boolean,
+  skip: HideTop,
+) {
+  const inks = materialInks(topc);
+  const opts = { outline: topc[0], skip };
+  if (kind === "antennae") {
+    stampPair(B, STALK, materialInks(sk), { outline: sk[0] });
+    const bulbInks = materialInks(bulb);
+    stamp(B, BULB, bulbInks, { outline: bulb[0] });
+    stamp(B, BULB, bulbInks, { outline: bulb[0], dx: 31 - 2 * BULB.x - 3 });
+  } else if (fitted) {
+    return;
+  } else if (kind === "spikes") {
+    for (const spine of SPINES_LEFT) stampPair(B, spine, inks, opts);
+    stamp(B, SPINE_MIDDLE, inks, opts);
+  } else if (kind === "tentacles") {
+    for (const arm of ARMS_LEFT) stampPair(B, arm, inks, opts);
+  } else if (kind === "fin") {
+    stamp(B, SAIL, inks, opts);
+  }
+}
+
+/** Crests that sit on the head itself. */
+function drawTopFront(
+  B: Grid,
+  kind: string,
+  topc: Mat,
+  headKind: string,
+  fitted: boolean,
+  skip: HideTop,
+) {
+  const inks = materialInks(topc);
+  if (kind === "horns") {
+    // The slime's crown is narrower, so its horns move in to meet it.
+    const nudge = headKind === "blob" ? 1 : 0;
+    stampPair(B, HORN, inks, { outline: topc[0], dx: nudge, dy: nudge });
+  } else if (kind === "tuft" && !fitted) {
+    stamp(B, TUFT, inks, { outline: topc[0], skip });
+  }
+}
 
 /* ---------- Monster Eyes ---------- */
+
+const CLOSED_STATES = new Set(["closed", "happy", "x"]);
+
+function drawEye(
+  B: Grid,
+  { eye, pupil, reach = 1 }: EyeArt,
+  inks: Inks,
+  [lx, ly]: Look,
+) {
+  stamp(B, eye, inks);
+  const inside = (x: number, y: number) => {
+    const ch = eye.rows[y - eye.y]?.[x - eye.x] ?? ".";
+    return ch === "w" || ch === "i";
+  };
+  stamp(B, pupil, inks, {
+    dx: lx * reach,
+    dy: ly,
+    skip: (x, y) => !inside(x, y),
+  });
+}
+
+/** A closed lid, a happy arc or an X, `width` pixels across. */
+function drawEyeMark(
+  B: Grid,
+  mode: string,
+  [x, y, width]: readonly [number, number, number],
+) {
+  for (let i = 0; i < width; i++) {
+    const end = i === 0 || i === width - 1;
+    if (width < 4) {
+      P(B, x + i, y, PUP);
+    } else if (mode === "x") {
+      P(B, x + i, y - 1 + Math.min(i, 3), PUP);
+      P(B, x + i, y + 2 - Math.min(i, 3), PUP);
+    } else {
+      P(B, x + i, y + (end === (mode === "happy") ? 1 : 0), PUP);
+    }
+  }
+}
+
+function drawCyclopsState(B: Grid, mode: string, sk: Mat, inks: Inks) {
+  if (mode === "closed") {
+    stamp(B, CYCLOPS_SHUT, { ...materialInks(sk), o: PUP });
+  } else if (mode === "happy") {
+    stamp(B, CYCLOPS_HAPPY, inks);
+  } else {
+    stamp(B, CYCLOPS_CROSSED, inks);
+  }
+}
 
 function drawMonsterEyes(
   B: Grid,
   eyeKind: string,
-  override: string | undefined,
   s: Parts,
-  look: Look,
-  glow?: boolean,
+  sk: Mat,
+  an: MonsterAnimState,
+  patched: boolean,
 ) {
-  const ec = byK(MONSTER_EYEC, s.meyec);
-  const g = ec.g;
-  const iris = glow ? (g[2] ?? ec.c) : ec.c;
-  const hi = glow ? (g[3] ?? WH) : WH;
-  const stateMode = override ?? eyeKind;
-  const [lx, ly] = NOLOOK.has(stateMode) ? [0, 0] : look;
-
-  const put = (
-    pts: readonly (readonly [number, number])[],
-    c: string | undefined,
-  ) => {
-    for (const [x, y] of pts) P(B, x, y, c);
+  const { c, g } = byK(MONSTER_EYEC, s.meyec);
+  const inks: Inks = {
+    ...materialInks(sk),
+    o: PUP,
+    p: PUP,
+    w: WH,
+    i: an.glow ? g[2] : c,
   };
+  const look: Look = an.look ?? [0, 0];
+  const mode = an.eyes ?? "";
+  // An eye patch hides the left eye, so nothing should peek out around it.
+  const shown = <T>(left: number, all: readonly T[]) =>
+    patched ? all.filter((_, i) => i !== left) : all;
 
   if (eyeKind === "cyclops") {
-    // Giant central cyclops eye (x=12..19, y=12..17).
-    const socket = mk([
-      [12, 13, 15],
-      [13, 12, 15],
-      [14, 12, 15],
-      [15, 12, 15],
-      [16, 12, 15],
-      [17, 13, 15],
-    ]);
-    if (stateMode === "closed") {
-      paint(B, socket, [PUP, "#2b1d28", "#3a2936", "#503b4a"], {
-        mode: "flat",
-      });
-      for (let x = 12; x <= 19; x++) P(B, x, 15, PUP);
-      return;
-    }
-    if (stateMode === "happy") {
-      put(
-        [
-          [12, 16],
-          [13, 15],
-          [14, 14],
-          [15, 14],
-          [16, 14],
-          [17, 14],
-          [18, 15],
-          [19, 16],
-        ],
-        PUP,
-      );
-      return;
-    }
-    if (stateMode === "x") {
-      put(
-        [
-          [13, 13],
-          [14, 14],
-          [15, 15],
-          [16, 15],
-          [17, 14],
-          [18, 13],
-          [13, 17],
-          [14, 16],
-          [17, 16],
-          [18, 17],
-        ],
-        "#e03a3e",
-      );
-      return;
-    }
-    // Crisp white sclera + outline ring
-    for (const k of socket) {
-      const x = k % GRID_SIZE;
-      const y = (k - x) / GRID_SIZE - 3;
-      const edge =
-        !socket.has(kxy(x - 1, y)) ||
-        !socket.has(kxy(x + 1, y)) ||
-        !socket.has(kxy(x, y - 1)) ||
-        !socket.has(kxy(x, y + 1));
-      P(B, x, y, edge ? PUP : WH);
-    }
-    const cx = 15 + lx;
-    const cy = 14 + ly;
-    for (let dy = 0; dy <= 2; dy++) {
-      for (let dx = -1; dx <= 2; dx++) {
-        const px = cx + dx;
-        const py = cy + dy;
-        if (px >= 13 && px <= 18 && py >= 13 && py <= 16) {
-          P(B, px, py, dx === 0 || dx === 1 ? (dy === 1 ? PUP : iris) : iris);
-        }
-      }
-    }
-    P(B, Math.max(13, Math.min(18, cx)), Math.max(13, Math.min(16, cy)), hi);
+    if (CLOSED_STATES.has(mode)) drawCyclopsState(B, mode, sk, inks);
+    else drawEye(B, CYCLOPS, inks, look);
     return;
   }
-
-  const drawPairState = (mode: string) => {
-    const sides = [
-      [11, -1],
-      [19, 1],
-    ] as const;
-    for (const [x0, side] of sides) {
-      const oX = side < 0 ? -1 : 2;
-      if (mode === "closed") {
-        put(
-          [
-            [x0, 16],
-            [x0 + 1, 16],
-            [x0 + oX, 16],
-          ],
-          PUP,
-        );
-      } else if (mode === "happy") {
-        put(
-          [
-            [x0 - 1, 16],
-            [x0, 15],
-            [x0 + 1, 15],
-            [x0 + 2, 16],
-          ],
-          PUP,
-        );
-      } else if (mode === "x") {
-        const b = side < 0 ? -1 : 0;
-        put(
-          [
-            [x0 + b, 14],
-            [x0 + b + 2, 14],
-            [x0 + b + 1, 15],
-            [x0 + b, 16],
-            [x0 + b + 2, 16],
-          ],
-          "#e03a3e",
-        );
-      }
-    }
-  };
-
-  if (stateMode === "closed" || stateMode === "happy" || stateMode === "x") {
-    drawPairState(stateMode);
-    if (eyeKind === "triple") {
-      if (stateMode === "closed")
-        put(
-          [
-            [15, 11],
-            [16, 11],
-          ],
-          PUP,
-        );
-      else if (stateMode === "happy")
-        put(
-          [
-            [14, 11],
-            [15, 10],
-            [16, 10],
-            [17, 11],
-          ],
-          PUP,
-        );
-      else
-        put(
-          [
-            [14, 10],
-            [17, 10],
-            [15, 11],
-            [16, 11],
-            [14, 12],
-            [17, 12],
-          ],
-          "#e03a3e",
-        );
+  if (CLOSED_STATES.has(mode)) {
+    for (const mark of shown(0, EYE_MARKS[eyeKind] ?? PAIR_MARKS)) {
+      drawEyeMark(B, mode, mark);
     }
     return;
   }
-
-  const sides = [
-    [10, -1],
-    [19, 1],
-  ] as const;
-
   if (eyeKind === "glowing") {
-    for (const [x0] of sides) {
-      for (let dy = 0; dy <= 3; dy++) {
-        for (let dx = -1; dx <= 3; dx++) {
-          const px = x0 + dx;
-          const py = 14 + dy;
-          if (dx >= 0 && dx <= 2 && dy >= 0 && dy <= 2) {
-            P(B, px, py, "#140d18");
-          } else {
-            BL(B, px, py, g[2] ?? iris, 0.25);
-          }
+    for (const socket of shown(0, HOLLOW)) {
+      for (let y = socket.y - 1; y <= socket.y + 4; y++) {
+        for (let x = socket.x - 1; x <= socket.x + 4; x++) {
+          const corner =
+            (x < socket.x || x > socket.x + 3) &&
+            (y < socket.y || y > socket.y + 3);
+          if (!corner) BL(B, x, y, g[2] ?? c, an.glow ? 0.5 : 0.3);
         }
       }
-      const px = Math.max(x0, Math.min(x0 + 2, x0 + 1 + lx));
-      const py = Math.max(14, Math.min(16, 15 + ly));
-      P(B, px, py, hi);
-      P(B, px, Math.min(16, py + 1), g[2] ?? iris);
+      stamp(B, socket, inks);
+    }
+    for (const core of shown(0, HOLLOW_CORE)) {
+      stamp(B, core, { w: g[3], i: g[2] }, { dx: look[0], dy: look[1] });
     }
     return;
   }
-
-  if (eyeKind === "fierce") {
-    for (const [x0, side] of sides) {
-      const inner = side < 0 ? 2 : 0;
-      const outer = side < 0 ? 0 : 2;
-      // Angled brow-slanted outline + slit pupil
-      P(B, x0 + outer, 14, PUP);
-      P(B, x0 + 1, 14, PUP);
-      P(B, x0 + inner, 15, PUP);
-      P(B, x0 + outer, 15, iris);
-      P(B, x0 + 1, 15, iris);
-      P(B, x0 + outer, 16, iris);
-      P(B, x0 + 1, 16, iris);
-      P(B, x0 + inner, 16, iris);
-      P(B, x0 + 1, 17, PUP);
-      const sx = Math.max(x0, Math.min(x0 + 2, x0 + 1 + lx));
-      P(B, sx, 15, PUP);
-      P(B, sx, 16, PUP);
-      P(B, x0 + outer, 15, hi);
-    }
-    return;
-  }
-
-  if (eyeKind === "sleepy") {
-    for (const [x0] of sides) {
-      for (let dx = 0; dx <= 2; dx++) {
-        P(B, x0 + dx, 14, PUP);
-        P(B, x0 + dx, 15, PUP);
-        P(B, x0 + dx, 16, WH);
-        P(B, x0 + dx, 17, iris);
-      }
-      const px = Math.max(x0, Math.min(x0 + 2, x0 + 1 + lx));
-      P(B, px, 16, iris);
-      P(B, px, 17, PUP);
-      P(B, x0, 16, hi);
-    }
-    return;
-  }
-
   if (eyeKind === "spider") {
-    // 4 glossy spider eyes: 2 big lower + 2 smaller upper outer
-    for (const [x0, side] of sides) {
-      for (let dy = 0; dy <= 2; dy++) {
-        for (let dx = 0; dx <= 2; dx++) {
-          P(B, x0 + dx, 15 + dy, dy === 0 || dy === 2 ? PUP : iris);
-        }
-      }
-      P(B, x0 + 1, 16, PUP);
-      P(B, x0, 15, hi);
-      const ox = side < 0 ? 8 : 22;
-      P(B, ox, 12, PUP);
-      P(B, ox + 1, 12, PUP);
-      P(B, ox, 13, iris);
-      P(B, ox + 1, 13, hi);
+    for (const bead of shown(0, SPIDER)) {
+      stamp(B, bead, { ...inks, i: an.glow ? g[2] : g[1] });
     }
     return;
   }
+  const art =
+    eyeKind === "fierce"
+      ? FIERCE
+      : eyeKind === "sleepy"
+        ? SLEEPY
+        : eyeKind === "googly"
+          ? GOOGLY
+          : TRIPLE;
+  for (const eye of shown(0, art)) drawEye(B, eye, inks, look);
+}
 
-  if (eyeKind === "googly") {
-    // Left eye huge (x=9..12, y=14..17), right eye smaller (x=19..21, y=15..17)
-    for (let y = 14; y <= 17; y++) {
-      for (let x = 9; x <= 12; x++) {
-        const edge = x === 9 || x === 12 || y === 14 || y === 17;
-        P(B, x, y, edge ? PUP : WH);
-      }
+/** Eyewear cut for one big eye: two-lens frames would slice straight through it. */
+function drawCyclopsWear(B: Grid, kind: string) {
+  const dark = { o: "#0d0b10", b: "#1d1924", l: "#544646", g: "#8f9bc4" };
+  const lens = (shape: keyof typeof CYCLOPS_LENS, inks: Inks) => {
+    CYCLOPS.eye.rows.forEach((row, j) => {
+      [...row].forEach((ch, i) => {
+        if (ch === "w")
+          BL(B, CYCLOPS.eye.x + i, CYCLOPS.eye.y + j, "#9fd8f5", 0.22);
+      });
+    });
+    stamp(B, CYCLOPS_LENS[shape], inks);
+  };
+  switch (kind) {
+    case "round":
+      lens("round", { f: "#4a3226", h: "#8a6450", a: "#4a3226" });
+      break;
+    case "square":
+      lens("square", { f: "#3b2a22", h: "#7d5a47", a: "#3b2a22" });
+      break;
+    case "monocle": {
+      const gold = { f: "#c48a1e", h: "#ffe27a" };
+      lens("round", { ...gold, f: "#f0b93a" });
+      stamp(B, MONOCLE_CHAIN, gold);
+      break;
     }
-    P(B, 11 + Math.min(0, lx), 15, iris);
-    P(B, 11, 15 + Math.max(0, ly), PUP);
-    P(B, 10, 15, hi);
-
-    for (let y = 15; y <= 17; y++) {
-      for (let x = 19; x <= 21; x++) {
-        const edge = x === 19 || x === 21 || y === 15 || y === 17;
-        P(B, x, y, edge ? PUP : WH);
-      }
-    }
-    P(B, 20, 16, PUP);
-    P(B, 20, 15, iris);
-    return;
+    case "shades":
+      stamp(B, CYCLOPS_SHADE, dark);
+      break;
+    case "mask":
+      stamp(
+        B,
+        CYCLOPS_MASK,
+        materialInks(["#0b1024", "#1a2246", "#26315e", "#3d4d8c"]),
+        {
+          skip: (x, y) =>
+            (CYCLOPS.eye.rows[y - CYCLOPS.eye.y]?.[x - CYCLOPS.eye.x] ??
+              ".") !== ".",
+        },
+      );
+      break;
+    case "patch":
+      stamp(B, CYCLOPS_PATCH, { ...dark, b: "#3a3030" });
+      break;
   }
-
-  // Default: "triple" (2 expressive eyes + 3rd forehead eye)
-  for (const [x0] of sides) {
-    for (let y = 15; y <= 17; y++) {
-      for (let x = x0; x <= x0 + 2; x++) {
-        P(B, x, y, y === 15 ? PUP : WH);
-      }
-    }
-    const px = Math.max(x0, Math.min(x0 + 2, x0 + 1 + lx));
-    P(B, px, 16, iris);
-    P(B, px, 17, PUP);
-    P(B, x0, 16, hi);
-  }
-  // Third forehead eye (x=14..17, y=10..12)
-  put(
-    [
-      [15, 10],
-      [16, 10],
-      [14, 11],
-      [17, 11],
-      [15, 12],
-      [16, 12],
-    ],
-    PUP,
-  );
-  P(B, 15, 11, lx < 0 ? PUP : iris);
-  P(B, 16, 11, lx > 0 ? PUP : hi);
 }
 
 /* ---------- Monster Mouths ---------- */
 
 function drawMonsterMouth(B: Grid, kind: string, sk: Mat) {
-  const ln = sk[0] ?? PUP;
-  const put = (
-    pts: readonly (readonly [number, number])[],
-    c: string | undefined,
-  ) => {
-    for (const [x, y] of pts) P(B, x, y, c);
+  const art = MOUTH_ART[kind] ?? MOUTH_ART.fangs;
+  if (!art) return;
+  stamp(B, art, {
+    o: MIX(sk[0] ?? PUP, PUP, 0.35),
+    s: sk[1],
+    m: INNER,
+    T: TEETH,
+    r: TONGUE,
+    R: MIX(TONGUE, INNER, 0.4),
+  });
+}
+
+/* ---------- Markings ---------- */
+
+function drawMarking(B: Grid, kind: string, sk: Mat) {
+  const edge = C(sk[0] ?? PUP).join();
+  // Markings stay on the skin: never on the outline, never outside the head.
+  const skip = (x: number, y: number) => {
+    const under = ok(x, y) ? B[kxy(x, y)] : undefined;
+    return !under || under.join() === edge;
   };
-  switch (kind) {
-    case "talk":
-      put(
-        [
-          [13, 20],
-          [18, 20],
-          [14, 21],
-          [17, 21],
-          [15, 22],
-          [16, 22],
-        ],
-        ln,
-      );
-      put(
-        [
-          [14, 20],
-          [15, 20],
-          [16, 20],
-          [17, 20],
-        ],
-        TEETH,
-      );
-      put(
-        [
-          [15, 21],
-          [16, 21],
-        ],
-        INNER,
-      );
-      break;
-    case "open":
-    case "roar":
-      put(
-        [
-          [13, 19],
-          [14, 19],
-          [15, 19],
-          [16, 19],
-          [17, 19],
-          [18, 19],
-          [12, 20],
-          [19, 20],
-          [12, 21],
-          [19, 21],
-          [12, 22],
-          [19, 22],
-          [13, 23],
-          [14, 23],
-          [15, 23],
-          [16, 23],
-          [17, 23],
-          [18, 23],
-        ],
-        ln,
-      );
-      for (let y = 20; y <= 22; y++) {
-        for (let x = 13; x <= 18; x++) P(B, x, y, INNER);
-      }
-      put(
-        [
-          [13, 20],
-          [15, 20],
-          [18, 20],
-          [14, 22],
-          [17, 22],
-        ],
-        TEETH,
-      );
-      put(
-        [
-          [15, 22],
-          [16, 22],
-        ],
-        TONGUE,
-      );
-      break;
-    case "jagged":
-      put(
-        [
-          [10, 20],
-          [11, 21],
-          [12, 20],
-          [13, 21],
-          [14, 20],
-          [15, 21],
-          [16, 20],
-          [17, 21],
-          [18, 20],
-          [19, 21],
-          [20, 20],
-          [21, 21],
-        ],
-        ln,
-      );
-      put(
-        [
-          [12, 21],
-          [14, 21],
-          [16, 21],
-          [18, 21],
-          [20, 21],
-        ],
-        TEETH,
-      );
-      break;
-    case "stitched":
-      for (let x = 11; x <= 20; x++) P(B, x, 21, ln);
-      for (const x of [12, 15, 16, 19]) {
-        P(B, x, 20, ln);
-        P(B, x, 22, ln);
-      }
-      break;
-    case "derpy":
-      put(
-        [
-          [14, 21],
-          [15, 21],
-          [16, 21],
-          [17, 21],
-        ],
-        ln,
-      );
-      put(
-        [
-          [15, 22],
-          [16, 22],
-        ],
-        TONGUE,
-      );
-      P(B, 16, 23, MIX(TONGUE, ln, 0.35));
-      break;
-    case "underbite":
-      for (let x = 12; x <= 19; x++) P(B, x, 21, ln);
-      put(
-        [
-          [13, 20],
-          [13, 19],
-          [18, 20],
-          [18, 19],
-        ],
-        TEETH,
-      );
-      break;
-    default:
-      // fangs
-      put(
-        [
-          [12, 20],
-          [13, 21],
-          [14, 21],
-          [15, 21],
-          [16, 21],
-          [17, 21],
-          [18, 21],
-          [19, 20],
-        ],
-        ln,
-      );
-      put(
-        [
-          [13, 22],
-          [18, 22],
-        ],
-        TEETH,
-      );
-      break;
+  const pigment = MIX(sk[1] ?? PUP, sk[0] ?? PUP, 0.2);
+  if (kind === "spots") {
+    for (const spot of SPOTS) stamp(B, spot, { s: pigment }, { skip });
+  } else if (kind === "stripes") {
+    for (const stripe of STRIPES) stamp(B, stripe, { s: pigment }, { skip });
+  } else if (kind === "scar") {
+    const tissue = MIX(sk[3] ?? WH, "#ffe2dc", 0.45);
+    stamp(
+      B,
+      SCAR,
+      { l: tissue, o: MIX(sk[0] ?? PUP, "#9c2440", 0.45) },
+      { skip },
+    );
+  } else if (kind === "blush") {
+    for (const x of [8, 9, 10, 21, 22, 23]) {
+      if (!skip(x, 18)) BL(B, x, 18, "#ff7398", 0.72);
+    }
+    for (const x of [9, 22]) BL(B, x, 19, "#ff7398", 0.45);
   }
 }
 
@@ -670,6 +479,58 @@ export interface MonsterAnimState {
   look?: Look | undefined;
   ear?: boolean | undefined;
   glow?: boolean | undefined;
+}
+
+function drawHead(B: Grid, kind: string, sk: Mat, ears: boolean) {
+  const nose = () => {
+    P(B, 15, 18, sk[3]);
+    P(B, 16, 18, sk[1]);
+  };
+  if (kind === "brute") {
+    if (ears) paint(B, EARS_BRUTE, sk);
+    paint(B, HEAD_BRUTE, sk, {
+      px: mirrorPts([
+        [9, 11, "l"],
+        [10, 11, "l"],
+        [11, 11, "l"],
+        [12, 11, "l"],
+        [9, 12, "s"],
+        [10, 12, "s"],
+        [11, 12, "s"],
+        [12, 12, "s"],
+      ]),
+    });
+    nose();
+  } else if (kind === "blob") {
+    paint(B, HEAD_BLOB, sk, {
+      px: [
+        [11, 8, "#ffffff"],
+        [12, 8, "#ffffff"],
+        [10, 9, "#ffffff"],
+        [10, 10, "#ffffff"],
+        [10, 12, "l"],
+        [22, 21, "l"],
+        [23, 20, "l"],
+      ],
+    });
+  } else {
+    if (ears) {
+      const inner = MIX(sk[1] ?? PUP, sk[0] ?? PUP, 0.35);
+      paint(B, EARS_GOBLIN, sk);
+      for (const [x, y] of [
+        [4, 13],
+        [5, 13],
+        [5, 14],
+        [6, 14],
+        [6, 15],
+      ] as const) {
+        P(B, x, y, inner);
+        P(B, 31 - x, y, inner);
+      }
+    }
+    paint(B, HEAD_GOBLIN, sk);
+    nose();
+  }
 }
 
 export function renderMonsterHead(
@@ -693,168 +554,36 @@ export function renderMonsterHead(
   const topc = byK(MONSTER_TOPC, s.mtopc).c;
   const eyeKind = str(s.meyes || "cyclops");
   const mouthKind = an.mouth ?? str(s.mmouth || "fangs");
-  const markKind = str(s.mmark || "none");
-  const look: Look = an.look ?? [0, 0];
+  const wearKey = str(s.eyewear || "none");
+  const hatKey = str(s.hat || "none");
+  const glowC = byK(MONSTER_EYEC, s.meyec).g;
 
-  // 1. Head + ears silhouette
-  if (headKind === "brute") {
-    paint(B, HEAD_BRUTE, sk, {
-      px: mirrorPts([
-        [9, 12, "s"],
-        [10, 12, "s"],
-        [11, 12, "s"],
-        [12, 12, "s"],
-      ]),
-    });
-    paint(B, EARS_BRUTE, sk);
-  } else if (headKind === "blob") {
-    paint(B, HEAD_BLOB, sk, {
-      px: [
-        [10, 9, "#ffffff"],
-        [11, 8, "#ffffff"],
-        [10, 10, sk[3] ?? "#ffffff"],
-        [12, 8, sk[3] ?? "#ffffff"],
-      ],
-    });
-  } else {
-    paint(B, HEAD_GOBLIN, sk);
-    paint(B, EARS_GOBLIN, sk, {
-      px: mirrorPts([
-        [4, 14, "s"],
-        [5, 14, "s"],
-        [5, 15, "s"],
-      ]),
-    });
+  const fitted = hatCut !== undefined;
+  const skip = hiddenByHat(hatKey, topKind);
+  const phones = hatKey === "phones";
+  const finned = topKind === "fin" && !phones;
+  const lit = an.glow || an.ear;
+  const bulb = lit
+    ? [glowC[0] ?? "", glowC[2] ?? "", glowC[3] ?? "", "#ffffff"]
+    : topc;
+
+  // The headphone band runs behind horns and crests instead of slicing through them.
+  if (phones) drawHat(B, "phoneBand", hatc);
+  drawTopBehind(B, topKind, topc, sk, bulb, fitted, skip);
+  if (finned) {
+    stampPair(B, EAR_FIN, materialInks(topc), { outline: topc[0] });
   }
-
-  // 2. Monster markings (spots, stripes, scar, blush)
-  if (markKind === "spots") {
-    const spotC = sk[1] ?? "#224422";
-    for (const [x, y] of [
-      [10, 8],
-      [11, 8],
-      [10, 9],
-      [21, 9],
-      [22, 10],
-      [9, 19],
-      [10, 20],
-      [21, 19],
-      [22, 18],
-    ] as const) {
-      if (ok(x, y) && B[kxy(x, y)] !== undefined) P(B, x, y, spotC);
-    }
-  } else if (markKind === "stripes") {
-    const stripeC = sk[1] ?? "#224422";
-    for (const [x, y] of [
-      [8, 10],
-      [9, 10],
-      [22, 10],
-      [23, 10],
-      [8, 18],
-      [9, 18],
-      [10, 18],
-      [21, 18],
-      [22, 18],
-      [23, 18],
-      [8, 20],
-      [9, 20],
-      [22, 20],
-      [23, 20],
-    ] as const) {
-      if (ok(x, y) && B[kxy(x, y)] !== undefined) P(B, x, y, stripeC);
-    }
-  } else if (markKind === "scar") {
-    const scarC = MIX(sk[0] ?? PUP, "#702030", 0.45);
-    for (const [x, y] of [
-      [19, 8],
-      [20, 9],
-      [21, 10],
-      [22, 11],
-      [20, 8],
-      [19, 9],
-      [21, 9],
-      [22, 10],
-    ] as const) {
-      if (ok(x, y) && B[kxy(x, y)] !== undefined) P(B, x, y, scarC);
-    }
-  } else if (markKind === "blush") {
-    const bc = MIX(sk[2] ?? "#5ec44d", "#ff6688", 0.5);
-    for (const x of [9, 10, 21, 22]) {
-      P(B, x, 18, bc);
-      BL(B, x, 19, "#ff6688", 0.25);
-    }
-  }
-
-  // 3. Monster horns / spikes / antennae / tuft / tentacles / fin (trimmed if fitted hat covers top)
-  const allowCrown = hatCut === undefined;
-  if (allowCrown) {
-    if (topKind === "horns") {
-      paint(B, TOP_MASKS.horns, topc, {
-        mode: "outer",
-        px: mirrorPts([
-          [7, 3, "s"],
-          [8, 5, "s"],
-        ]),
-      });
-    } else if (topKind === "spikes") {
-      paint(B, TOP_MASKS.spikes, topc, { mode: "outer" });
-    } else if (topKind === "antennae") {
-      const stalkC = sk[1] ?? "#3a8a36";
-      for (const [x, y] of [
-        [11, 5],
-        [11, 4],
-        [10, 3],
-        [20, 5],
-        [20, 4],
-        [21, 3],
-      ] as const) {
-        P(B, x, y, stalkC);
-      }
-      const glowC = byK(MONSTER_EYEC, s.meyec).g;
-      paint(
-        B,
-        TOP_MASKS.antBulbs,
-        an.glow || an.ear
-          ? [glowC[0] ?? "", glowC[2] ?? "", glowC[3] ?? "", "#ffffff"]
-          : topc,
-        { mode: "outer" },
-      );
-    } else if (topKind === "tuft") {
-      paint(B, TOP_MASKS.tuft, topc, {
-        mode: "auto",
-        px: mirrorPts([
-          [11, 5, "s"],
-          [13, 6, "s"],
-          [10, 6, "l"],
-        ]),
-      });
-    } else if (topKind === "tentacles") {
-      paint(B, TOP_MASKS.tentacles, topc, {
-        mode: "outer",
-        px: mirrorPts([
-          [8, 2, "l"],
-          [11, 4, "s"],
-        ]),
-      });
-    } else if (topKind === "fin") {
-      paint(B, TOP_MASKS.fin, topc, { mode: "outer" });
-      paint(B, TOP_MASKS.finCheeks, topc, { mode: "outer" });
-    }
-  } else if (topKind === "fin") {
-    paint(B, TOP_MASKS.finCheeks, topc, { mode: "outer" });
-  }
-
-  // 4. Eyes & Mouth
-  drawMonsterEyes(B, eyeKind, an.eyes, s, look, an.glow);
+  // Fins replace the ears, and headphone cups cover them.
+  drawHead(B, headKind, sk, !finned && !phones);
+  drawMarking(B, str(s.mmark || "none"), sk);
+  drawTopFront(B, topKind, topc, headKind, fitted, skip);
+  drawMonsterEyes(B, eyeKind, s, sk, an, wearKey === "patch");
   drawMonsterMouth(B, mouthKind, sk);
 
-  // 5. Eyewear & Hats (reuse BokyBot's exact pixel accessories!)
-  const wearKey = str(s.eyewear || "none");
-  if (wearKey !== "none") drawWear(B, wearKey);
-  const hatKey = str(s.hat || "none");
+  if (eyeKind === "cyclops") drawCyclopsWear(B, wearKey);
+  else if (wearKey !== "none") drawWear(B, wearKey);
   if (hatKey !== "none") {
-    const earGlow = an.ear ? byK(MONSTER_EYEC, s.meyec).g[3] : undefined;
-    drawHat(B, hatKey, hatc, earGlow, "bald");
+    drawHat(B, hatKey, hatc, an.ear ? glowC[3] : undefined, "monster");
   }
 }
 
