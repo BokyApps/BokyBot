@@ -2250,6 +2250,9 @@ test("Google Colab preset pre-fills saved Google Client ID for secret reuse and 
       .getByLabelText("Client ID") as HTMLInputElement;
     expect(clientIdInput.value).toBe("shared.apps.googleusercontent.com");
     expect(colabTile.textContent).toContain("leave blank to reuse saved");
+    expect(colabTile.textContent).not.toContain("roles/mcp.toolUser");
+    const advancedQuota = colabTile.querySelector("details");
+    expect(advancedQuota?.open).toBe(false);
 
     await rtl.act(async () => {
       rtl.fireEvent.change(

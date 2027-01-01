@@ -247,10 +247,10 @@
       "defaultScopes": ["https://www.googleapis.com/auth/colaboratory"],
       "setupUrl": "https://console.cloud.google.com/apis/credentials",
       "setupSteps": [
-        "Open Google Cloud Console → APIs & Services → Credentials and create (or reuse) an OAuth 2.0 Web application client.",
+        "Open Google Cloud Console → APIs & Services → Credentials and create (or reuse) an OAuth 2.0 Web application client in any free Google Cloud project (no billing or credit card required).",
         "Copy BokyBot's Redirect URI below and add it under Authorized redirect URIs on that client.",
-        "Enable the Google Colab API (colaboratory.googleapis.com) in your Google Cloud project and grant your account the MCP Tool User role (roles/mcp.toolUser) or project editor/owner access.",
-        "Paste your Client ID, Client Secret, and optional Google Cloud Quota Project ID below, then click Sign in with Google."
+        "Enable the Google Colab API (colaboratory.googleapis.com) in that project. Colab uses your personal Colab subscription (Free, Pro, or Pro+) and does not require Cloud IAM roles like roles/mcp.toolUser.",
+        "Paste your Client ID and Client Secret below (or leave Client Secret blank to reuse one saved on another Google preset), then click Sign in with Google."
       ],
       "retentionNote": "Colab runtimes and code execution always ask for approval first. Disconnecting purges cached Google Colab tool outputs and vault secrets automatically.",
       "reads": ["get_subscription", "list_runtime_specs", "list_sessions"]

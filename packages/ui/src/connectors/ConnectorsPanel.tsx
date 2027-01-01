@@ -2793,23 +2793,38 @@ function McpServers({
                 />
               </label>
               {supportsQuota ? (
-                <label className={labelClass}>
-                  <span className="text-xs text-muted">
-                    Google Cloud Quota Project ID (optional)
-                  </span>
-                  <input
-                    type="text"
-                    dir="ltr"
-                    value={editQuotaProject}
-                    placeholder="my-gcp-project-id"
-                    autoComplete="off"
-                    autoCorrect="off"
-                    autoCapitalize="off"
-                    spellCheck={false}
-                    onChange={(e) => setEditQuotaProject(e.currentTarget.value)}
-                    className={inputClass}
-                  />
-                </label>
+                <details
+                  open={server.quotaProject !== undefined ? true : undefined}
+                  className="rounded-card border border-border bg-bg/40 p-2.5"
+                >
+                  <summary className="cursor-pointer text-xs text-muted">
+                    Advanced: Google Cloud Quota Project ID (optional)
+                  </summary>
+                  <label className={`${labelClass} mt-2`}>
+                    <span className="text-xs text-muted">
+                      Google Cloud Quota Project ID (optional)
+                    </span>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={editQuotaProject}
+                      placeholder="my-gcp-project-id"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                      onChange={(e) =>
+                        setEditQuotaProject(e.currentTarget.value)
+                      }
+                      className={inputClass}
+                    />
+                    <span className="text-[11px] text-muted">
+                      Usually leave blank — your OAuth Client ID already
+                      identifies your project. Only set this to override the{" "}
+                      <code dir="ltr">x-goog-user-project</code> header.
+                    </span>
+                  </label>
+                </details>
               ) : null}
               <div className="flex flex-wrap gap-2">
                 <button type="submit" disabled={busy} className={primaryClass}>
@@ -3092,29 +3107,35 @@ function McpServers({
                   />
                 </label>
                 {entry.quotaProject === true ? (
-                  <label className={labelClass}>
-                    <span className="text-xs text-muted">
-                      Google Cloud Quota Project ID (optional)
-                    </span>
-                    <input
-                      type="text"
-                      dir="ltr"
-                      value={quotaProject}
-                      placeholder="my-gcp-project-id"
-                      autoComplete="off"
-                      autoCorrect="off"
-                      autoCapitalize="off"
-                      spellCheck={false}
-                      onChange={(event) =>
-                        setQuotaProject(event.currentTarget.value)
-                      }
-                      className={inputClass}
-                    />
-                    <span className="text-[11px] text-muted">
-                      Sent via the <code dir="ltr">x-goog-user-project</code>{" "}
-                      header for Google Cloud quota and billing attribution.
-                    </span>
-                  </label>
+                  <details className="rounded-card border border-border bg-bg/40 p-2.5">
+                    <summary className="cursor-pointer text-xs text-muted">
+                      Advanced: Google Cloud Quota Project ID (optional)
+                    </summary>
+                    <label className={`${labelClass} mt-2`}>
+                      <span className="text-xs text-muted">
+                        Google Cloud Quota Project ID (optional)
+                      </span>
+                      <input
+                        type="text"
+                        dir="ltr"
+                        value={quotaProject}
+                        placeholder="my-gcp-project-id"
+                        autoComplete="off"
+                        autoCorrect="off"
+                        autoCapitalize="off"
+                        spellCheck={false}
+                        onChange={(event) =>
+                          setQuotaProject(event.currentTarget.value)
+                        }
+                        className={inputClass}
+                      />
+                      <span className="text-[11px] text-muted">
+                        Usually leave blank — your OAuth Client ID already
+                        identifies your project. Only set this to override the{" "}
+                        <code dir="ltr">x-goog-user-project</code> header.
+                      </span>
+                    </label>
+                  </details>
                 ) : null}
                 <Note text="Your Client Secret and OAuth tokens are encrypted in your Secret Vault and never shown again." />
               </>

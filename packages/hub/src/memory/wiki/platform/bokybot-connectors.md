@@ -204,13 +204,15 @@ BokyBot includes ready-made presets under **MCP servers** for Google's six offic
 
 **Google Colab** lets your bots check your Colab tier and GPU/TPU availability, manage cloud runtimes and Jupyter sessions, and run Python code headlessly on Google Colab through `https://colaboratory.googleapis.com/mcp`.
 
+Because Google's hosted remote MCP servers do not support Dynamic Client Registration (DCR) or Client ID Metadata Documents (CIMD), self-hosted clients like BokyBot need a Google OAuth 2.0 Web client from any free Google Cloud project (no billing account or credit card required; compute comes from your personal Colab Free, Pro, or Pro+ tier):
+
 1. Open Google Cloud Console → **APIs & Services → Credentials** and create (or reuse) an OAuth 2.0 **Web application** client with BokyBot's **Redirect URI** listed under **Authorized redirect URIs**.
-2. Enable the Google Colab API (`colaboratory.googleapis.com`) in your Google Cloud project and ensure your Google account has the **MCP Tool User** role (`roles/mcp.toolUser`) or project owner/editor access.
-3. Paste your **Client ID** and **Client Secret** (if you already connected another official Google preset with the same Client ID, you can leave Client Secret blank to reuse your saved secret), optionally enter your **Google Cloud Quota Project ID** (sent in the `x-goog-user-project` header for quota and billing attribution), and press **Sign in with Google**.
+2. Enable the Google Colab API (`colaboratory.googleapis.com`) in that Google Cloud project. Colab does **not** require Cloud IAM roles such as `roles/mcp.toolUser`.
+3. Paste your **Client ID** and **Client Secret** (if you already connected another official Google preset with the same Client ID, you can leave Client Secret blank to reuse your saved secret) and press **Sign in with Google**. Leave **Advanced: Google Cloud Quota Project ID** blank unless you explicitly want to override the `x-goog-user-project` header.
 
 Colab runtime creation, runtime/session deletion, and Python code execution (`execute_code`) are locked as writes and **always ask for approval first** — they never run silently on untrusted runs or on shared bots. All Colab tool outputs are marked externally tainted, and disconnecting purges cached Colab tool outputs and vault secrets automatically.
 
-If you prefer bridging a bot to an open Colab tab in your desktop browser, Google also publishes the open-source local `googlecolab/colab-mcp` (Apache-2.0) stdio server (`uvx git+https://github.com/googlecolab/colab-mcp`), which can be configured on a connected desktop device in its local `mcp.json`.
+If you want zero Google Cloud Console setup and prefer bridging a bot to an open Colab tab in your desktop browser, Google publishes the separate open-source local `googlecolab/colab-mcp` (Apache-2.0) stdio server (`uvx git+https://github.com/googlecolab/colab-mcp`), which can be configured on a connected desktop device in its local `mcp.json`.
 
 Your Client Secret and OAuth tokens are encrypted in your [[bokybot-vault]] and never shown again. Google's Workspace AI Tools rules cap derived memory at 30 days; disconnecting any Google connector automatically purges its cached tool outputs and vault secrets.
 

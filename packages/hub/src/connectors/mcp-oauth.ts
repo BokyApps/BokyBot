@@ -121,15 +121,15 @@ const AuthServerMetadata = z.object({
   token_endpoint: z.string().max(MAX_URL),
   registration_endpoint: z.string().max(MAX_URL).optional(),
   scopes_supported: z.array(z.string().max(160)).max(100).optional(),
-  response_types_supported: z.array(z.string().max(32)).max(16).optional(),
-  grant_types_supported: z.array(z.string().max(32)).max(16).optional(),
+  response_types_supported: z.array(z.string().max(64)).max(32).optional(),
+  grant_types_supported: z.array(z.string().max(128)).max(32).optional(),
   code_challenge_methods_supported: z
     .array(z.string().max(32))
     .max(16)
     .optional(),
   token_endpoint_auth_methods_supported: z
-    .array(z.string().max(32))
-    .max(16)
+    .array(z.string().max(64))
+    .max(32)
     .optional(),
 });
 const TokenAnswer = z.object({

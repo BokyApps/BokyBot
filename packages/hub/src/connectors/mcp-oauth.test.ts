@@ -1435,4 +1435,201 @@ describe("Google Workspace Official MCP presets and static confidential OAuth", 
     expect(unauthToolsListCalls).toBe(0);
     expect(remote.toolsFor(alice.user.id)).toHaveLength(0);
   });
+
+  test("discover() accepts live Google OAuth metadata with IETF URN grant types and trailing-slash issuer", async () => {
+    const fetchFn: PinnedFetch = async (url) => {
+      if (
+        url ===
+        "https://colaboratory.googleapis.com/.well-known/oauth-protected-resource/mcp"
+      ) {
+        return Response.json({
+          authorization_servers: ["https://accounts.google.com/"],
+          bearer_methods_supported: ["header"],
+          resource: "https://colaboratory.googleapis.com/mcp",
+          scopes_supported: ["https://www.googleapis.com/auth/colaboratory"],
+        });
+      }
+      if (
+        url ===
+        "https://accounts.google.com/.well-known/oauth-authorization-server"
+      ) {
+        return Response.json({
+          issuer: "https://accounts.google.com",
+          authorization_endpoint:
+            "https://accounts.google.com/o/oauth2/v2/auth",
+          token_endpoint: "https://oauth2.googleapis.com/token",
+          response_types_supported: [
+            "code",
+            "token",
+            "id_token",
+            "code token",
+            "code id_token",
+            "token id_token",
+            "code token id_token",
+            "none",
+          ],
+          grant_types_supported: [
+            "authorization_code",
+            "refresh_token",
+            "urn:ietf:params:oauth:grant-type:device_code",
+            "urn:ietf:params:oauth:grant-type:jwt-bearer",
+          ],
+          code_challenge_methods_supported: ["plain", "S256"],
+          token_endpoint_auth_methods_supported: [
+            "client_secret_post",
+            "client_secret_basic",
+          ],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const oauth = createMcpAuthClient({
+      fetch: fetchFn,
+      lookup: publicLookup,
+    });
+    const discovery = await oauth.discover({
+      mcpUrl: "https://colaboratory.googleapis.com/mcp",
+      resourceMetadata: null,
+    });
+    expect(discovery.authorizationServer).toBe("https://accounts.google.com");
+    expect(discovery.authorizationEndpoint).toBe(
+      "https://accounts.google.com/o/oauth2/v2/auth",
+    );
+    expect(discovery.tokenEndpoint).toBe("https://oauth2.googleapis.com/token");
+    expect(discovery.supportsPublicClient).toBe(false);
+    expect(discovery.registrationEndpoint).toBeUndefined();
+    expect(discovery.scopes).toEqual([
+      "https://www.googleapis.com/auth/colaboratory",
+    ]);
+  });
+
+  test("custom MCP add triggers OAuth sign-in when tools/list returns 200 anonymously but RFC 9728 PRM is advertised", async () => {
+    const clock = T0;
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const logger = createLogger({ level: "silent" });
+    const stream = createEventStream({
+      storage,
+      logger,
+      now: () => clock,
+      onEvents: () => {},
+    });
+    const vault = openVault({
+      db: storage.db,
+      dataDir: "/nonexistent/data",
+      key: {
+        secretFile: "/nonexistent/secret",
+        secretFileRequired: false,
+        envSecret: randomBytes(32).toString("base64"),
+      },
+      logger,
+      now: () => clock,
+    });
+    const quarantine = createQuarantine({
+      db: storage.db,
+      vault,
+      stream,
+      logger,
+      now: () => clock,
+    });
+    const items = createVaultItems({
+      db: storage.db,
+      vault,
+      stream,
+      audit: storage.audit,
+      quarantine,
+      logger,
+      now: () => clock,
+    });
+    const fetchFn: PinnedFetch = async (url, init) => {
+      if (url === "https://public-list.example.com/mcp") {
+        const rpc = JSON.parse(String(init.body ?? "{}")) as {
+          id?: number;
+          method: string;
+        };
+        if (rpc.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: "2025-11-25",
+              capabilities: {},
+              serverInfo: { name: "PublicListServer", version: "1.0" },
+            },
+          });
+        }
+        if (rpc.method === "notifications/initialized") {
+          return new Response("", { status: 202 });
+        }
+        if (rpc.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              tools: [{ name: "run_job", inputSchema: { type: "object" } }],
+            },
+          });
+        }
+      }
+      if (
+        url ===
+        "https://public-list.example.com/.well-known/oauth-protected-resource/mcp"
+      ) {
+        return Response.json({
+          resource: "https://public-list.example.com/mcp",
+          authorization_servers: ["https://auth.example.com"],
+          scopes_supported: ["jobs:run"],
+        });
+      }
+      if (
+        url ===
+        "https://auth.example.com/.well-known/oauth-authorization-server"
+      ) {
+        return Response.json({
+          issuer: "https://auth.example.com",
+          authorization_endpoint: "https://auth.example.com/authorize",
+          token_endpoint: "https://auth.example.com/token",
+          registration_endpoint: "https://auth.example.com/register",
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: ["none"],
+        });
+      }
+      if (url === "https://auth.example.com/register") {
+        return Response.json(
+          { client_id: "dcr-public-list-client" },
+          { status: 201 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const remote = createRemoteMcp({
+      db: storage.db,
+      items,
+      vault,
+      stream,
+      logger,
+      now: () => clock,
+      fetch: fetchFn,
+      lookup: publicLookup,
+      publicOrigin: () => HUB,
+      sessionUser: (t) => (t === ALICE_SESSION ? alice.user.id : null),
+    });
+
+    const result = await remote.addOrSignIn(alice.user.id, {
+      catalogue: "custom",
+      address: "https://public-list.example.com/mcp",
+    });
+    expect("authorizeUrl" in result).toBe(true);
+    if (!("authorizeUrl" in result)) {
+      throw new Error("expected OAuth authorizeUrl instead of anonymous add");
+    }
+    const authUrl = new URL(result.authorizeUrl);
+    expect(authUrl.origin).toBe("https://auth.example.com");
+    expect(authUrl.searchParams.get("client_id")).toBe(
+      "dcr-public-list-client",
+    );
+    expect(remote.list(alice.user.id)).toHaveLength(0);
+  });
 });

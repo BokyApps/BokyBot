@@ -969,6 +969,23 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
           throw new SignInNeeded();
         throw rpcError(failure(error));
       }
+      if (token === undefined && params.catalogue === "custom") {
+        // Servers like Google's hosted MCP endpoints can answer `initialize`
+        // and `tools/list` with HTTP 200 anonymously while requiring OAuth on
+        // `tools/call`. Probe RFC 9728 Protected Resource Metadata so those
+        // servers still trigger OAuth sign-in instead of connecting unauthenticated.
+        let advertisedOAuth = false;
+        try {
+          await oauth.discover({
+            mcpUrl: normalized.url,
+            resourceMetadata: null,
+          });
+          advertisedOAuth = true;
+        } catch {
+          // No RFC 9728 OAuth metadata advertised — anonymous connect is fine.
+        }
+        if (advertisedOAuth) throw new SignInNeeded();
+      }
       const vaultRef =
         token !== undefined
           ? options.items.add(userId, {
