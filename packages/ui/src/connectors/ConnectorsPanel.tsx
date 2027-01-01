@@ -45,8 +45,10 @@ import {
   GitAccountsSection,
 } from "./GitAccountsSection.tsx";
 import {
+  GOOGLE_OAUTH_GUIDE_URLS,
   GoogleOAuthGuideDialog,
   GoogleOAuthSetupCard,
+  googleApiEnableLink,
   RedirectUriCopyBox,
 } from "./GoogleOAuthSection.tsx";
 
@@ -2255,6 +2257,8 @@ function McpServers({
   const [showCustomOauth, setShowCustomOauth] = useState(false);
   const [copiedRedirect, setCopiedRedirect] = useState(false);
   const [googleGuideOpen, setGoogleGuideOpen] = useState(false);
+  const [googleGuideFocus, setGoogleGuideFocus] =
+    useState<McpCatalogueId | null>(null);
   const [editingCredsId, setEditingCredsId] = useState<ConnectorId | null>(
     null,
   );
@@ -3128,14 +3132,60 @@ function McpServers({
                 : add(entry));
             }}
           >
-            {entry.setupSteps !== undefined && entry.setupSteps.length > 0 ? (
-              <div className="flex flex-col gap-1.5 rounded-card border border-border bg-bg/60 p-3 text-xs text-muted">
+            {isGoogle ? (
+              <div className="flex flex-col gap-2 rounded-card border border-border bg-bg/60 p-3 text-xs text-muted">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium text-fg">
                     {entry.id === "google_colab"
                       ? "Google Colab setup"
                       : "Personal Mode setup"}
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGoogleGuideFocus(entry.id);
+                      setGoogleGuideOpen(true);
+                    }}
+                    className="font-medium text-fg underline underline-offset-2 hover:text-accent"
+                  >
+                    Step-by-step setup guide
+                  </button>
+                </div>
+                <p>
+                  {entry.id === "google_colab"
+                    ? "Never created a Google OAuth client before? Open the 5-step click-by-click guide above — it takes ~2 minutes, needs no credit card, and reuses your personal Colab Free, Pro, or Pro+ plan."
+                    : "Save your Google OAuth Client ID and Secret once in the card above, or follow our 5-step click-by-click guide to create them."}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {(() => {
+                    const apiLink = googleApiEnableLink(entry.id);
+                    if (!apiLink) return null;
+                    return (
+                      <a
+                        href={apiLink.enableUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center rounded-card border border-border bg-card px-2.5 py-1 text-[11px] font-medium text-fg hover:bg-surface-2"
+                      >
+                        Enable {apiLink.label} API
+                      </a>
+                    );
+                  })()}
+                  <a
+                    href={GOOGLE_OAUTH_GUIDE_URLS.authClientsCreate}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center rounded-card border border-border bg-card px-2.5 py-1 text-[11px] font-medium text-fg hover:bg-surface-2"
+                  >
+                    Create OAuth Client
+                  </a>
+                </div>
+              </div>
+            ) : entry.setupSteps !== undefined &&
+              entry.setupSteps.length > 0 ? (
+              <div className="flex flex-col gap-1.5 rounded-card border border-border bg-bg/60 p-3 text-xs text-muted">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-fg">Setup</span>
                   {setupHref !== undefined ? (
                     <a
                       href={setupHref}
@@ -3143,7 +3193,7 @@ function McpServers({
                       rel="noreferrer"
                       className="text-xs underline"
                     >
-                      Open Google Cloud Console
+                      Open setup page
                     </a>
                   ) : null}
                 </div>
@@ -3542,7 +3592,10 @@ function McpServers({
             copiedRedirect={copiedRedirect}
             onCopyRedirect={() => void copyRedirectUri()}
             guideOpen={googleGuideOpen}
-            onOpenGuide={() => setGoogleGuideOpen(true)}
+            onOpenGuide={() => {
+              setGoogleGuideFocus(null);
+              setGoogleGuideOpen(true);
+            }}
             busy={busy}
             canSave={client.mcpServerGoogleOAuthSet !== undefined}
             onSave={saveGoogleOAuth}
@@ -3556,10 +3609,14 @@ function McpServers({
           </div>
           <GoogleOAuthGuideDialog
             open={googleGuideOpen}
-            onClose={() => setGoogleGuideOpen(false)}
+            onClose={() => {
+              setGoogleGuideOpen(false);
+              setGoogleGuideFocus(null);
+            }}
             redirectUri={data.redirectUri}
             copiedRedirect={copiedRedirect}
             onCopyRedirect={() => void copyRedirectUri()}
+            focusCatalogueId={googleGuideFocus}
           />
         </div>
       ) : null}

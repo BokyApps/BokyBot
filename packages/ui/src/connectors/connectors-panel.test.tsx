@@ -2665,3 +2665,78 @@ test("Google Colab disconnect confirmation warns about active Colab runtimes con
     rtl.within(card).getByRole("button", { name: "Yes, disconnect" }),
   ).toBeDefined();
 });
+
+test("Google Colab tile opens beginner-proof click-by-click setup guide with direct API Library deep links", async () => {
+  const colabEntry: McpCatalogueEntry = {
+    id: "google_colab",
+    name: "Google Colab",
+    icon: "🟠",
+    badge: "Official Google MCP",
+    blurb: "Run Python code on Google Colab.",
+    defaultAddress: "https://colaboratory.googleapis.com/mcp",
+    addressLabel: "Google Colab MCP endpoint",
+    tokenLabel: "OAuth Client Secret",
+    tokenRequired: false,
+    signIn: true,
+    oauthOnly: true,
+    confidentialClient: true,
+    offlineAccess: true,
+    quotaProject: true,
+    defaultScopes: ["https://www.googleapis.com/auth/colaboratory"],
+  };
+  const q = rtl.render(
+    <ConnectorsSection
+      client={client()}
+      initial={{ connectors: [], catalogue: CATALOGUE }}
+      initialMcp={{
+        servers: [],
+        catalogue: [colabEntry],
+        redirectUri: "https://hub.example.com/oauth/callback",
+      }}
+      initialMcpForm="google_colab"
+    />,
+  );
+
+  const card = q.getByRole("article", { name: "Google Colab" });
+  const enableApiLink = rtl.within(card).getByRole("link", {
+    name: "Enable Google Colab API",
+  });
+  expect(enableApiLink.getAttribute("href")).toBe(
+    "https://console.cloud.google.com/apis/library/colaboratory.googleapis.com",
+  );
+  const createClientLink = rtl.within(card).getByRole("link", {
+    name: "Create OAuth Client",
+  });
+  expect(createClientLink.getAttribute("href")).toBe(
+    "https://console.cloud.google.com/auth/clients/create",
+  );
+
+  await rtl.act(async () => {
+    rtl.fireEvent.click(
+      rtl
+        .within(card)
+        .getByRole("button", { name: "Step-by-step setup guide" }),
+    );
+  });
+
+  const dialog = q.getByRole("dialog");
+  expect(dialog.textContent).toContain("Create a free Google Cloud project");
+  expect(dialog.textContent).toContain("Get started");
+  expect(dialog.textContent).toContain("Web application");
+  expect(dialog.textContent).toContain("+ Add URI");
+  expect(dialog.textContent).toContain(
+    "https://hub.example.com/oauth/callback",
+  );
+  const colabGuideLink = rtl
+    .within(dialog)
+    .getByRole("link", { name: /Google Colab/i });
+  expect(colabGuideLink.getAttribute("href")).toBe(
+    "https://console.cloud.google.com/apis/library/colaboratory.googleapis.com",
+  );
+  const overviewLink = rtl
+    .within(dialog)
+    .getByRole("link", { name: /Google Auth Platform/i });
+  expect(overviewLink.getAttribute("href")).toBe(
+    "https://console.cloud.google.com/auth/overview",
+  );
+});

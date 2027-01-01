@@ -683,15 +683,29 @@ async function readErrorSnippet(
   signal: AbortSignal,
 ): Promise<string | undefined> {
   if (!response.body) return undefined;
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = "";
   try {
-    return await readStreamText(response, MAX_ERROR_SNIPPET, signal, {
-      timeout: () => new Error("timeout"),
-      tooLarge: () => new Error("too_large"),
-      unreachable: () => new Error("unreachable"),
-    });
+    for (;;) {
+      if (signal.aborted) break;
+      const { done, value } = await reader.read();
+      if (done) break;
+      const remaining = MAX_ERROR_SNIPPET - total;
+      if (remaining <= 0) break;
+      const slice =
+        value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      text += decoder.decode(slice, { stream: true });
+      total += slice.byteLength;
+      if (total >= MAX_ERROR_SNIPPET) break;
+    }
+    text += decoder.decode();
+    return text || undefined;
   } catch {
-    cancelBody(response);
-    return undefined;
+    return text || undefined;
+  } finally {
+    void reader.cancel().catch(() => {});
   }
 }
 
@@ -990,7 +1004,19 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
     }
     const message = asAnswer(answer);
     if (message === null) throw new McpClientError("invalid");
-    if (message.error !== undefined) throw new McpClientError("server");
+    if (message.error !== undefined) {
+      const errMsg =
+        typeof message.error.message === "string" ? message.error.message : "";
+      const mapped = errMsg !== "" ? mapMcpAccessErrorReason(errMsg) : null;
+      if (mapped !== null) {
+        throw new McpClientError(
+          mapped.kind,
+          mapped.kind === "auth" ? 401 : 403,
+          mapped.message,
+        );
+      }
+      throw new McpClientError("server");
+    }
     return parse(message.result);
   }
 

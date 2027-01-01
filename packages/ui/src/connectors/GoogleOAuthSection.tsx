@@ -8,32 +8,107 @@
  * - All external links are verified HTTPS Google Cloud / Workspace URLs opened safely with
  *   `target="_blank" rel="noopener noreferrer"`.
  */
-import type { GoogleOAuthClientView } from "@bokybot/protocol";
+import type { GoogleOAuthClientView, McpCatalogueId } from "@bokybot/protocol";
 import { useEffect, useId, useRef, useState } from "react";
 import { visible } from "../shared/text.ts";
 import { useBackDismiss } from "../shell/nav-layer.ts";
 
 export const GOOGLE_OAUTH_GUIDE_URLS = {
   createProject: "https://console.cloud.google.com/projectcreate",
+  authOverview: "https://console.cloud.google.com/auth/overview",
   authAudience: "https://console.cloud.google.com/auth/audience",
   oauthConsentDocs:
     "https://developers.google.com/workspace/guides/configure-oauth-consent",
   authClients: "https://console.cloud.google.com/auth/clients",
+  authClientsCreate: "https://console.cloud.google.com/auth/clients/create",
   apiLibrary: "https://console.cloud.google.com/apis/library",
 } as const;
 
-const GOOGLE_MCP_SERVICES = [
-  "gmailmcp.googleapis.com",
-  "calendarmcp.googleapis.com",
-  "drivemcp.googleapis.com",
-  "docsmcp.googleapis.com",
-  "sheetsmcp.googleapis.com",
-  "slidesmcp.googleapis.com",
-  "chatmcp.googleapis.com",
-  "tasksmcp.googleapis.com",
-  "people.googleapis.com",
-  "colaboratory.googleapis.com",
+export interface GoogleMcpServiceLink {
+  readonly id: McpCatalogueId;
+  readonly label: string;
+  readonly service: string;
+  readonly enableUrl: string;
+}
+
+export const GOOGLE_MCP_SERVICE_LINKS: readonly GoogleMcpServiceLink[] = [
+  {
+    id: "google_colab",
+    label: "Google Colab",
+    service: "colaboratory.googleapis.com",
+    enableUrl:
+      "https://console.cloud.google.com/apis/library/colaboratory.googleapis.com",
+  },
+  {
+    id: "google_gmail",
+    label: "Gmail",
+    service: "gmailmcp.googleapis.com",
+    enableUrl:
+      "https://console.cloud.google.com/apis/library/gmailmcp.googleapis.com",
+  },
+  {
+    id: "google_calendar",
+    label: "Google Calendar",
+    service: "calendarmcp.googleapis.com",
+    enableUrl:
+      "https://console.cloud.google.com/apis/library/calendarmcp.googleapis.com",
+  },
+  {
+    id: "google_drive",
+    label: "Google Drive",
+    service: "drivemcp.googleapis.com",
+    enableUrl:
+      "https://console.cloud.google.com/apis/library/drivemcp.googleapis.com",
+  },
+  {
+    id: "google_docs",
+    label: "Google Docs",
+    service: "docsmcp.googleapis.com",
+    enableUrl:
+      "https://console.cloud.google.com/apis/library/docsmcp.googleapis.com",
+  },
+  {
+    id: "google_sheets",
+    label: "Google Sheets",
+    service: "sheetsmcp.googleapis.com",
+    enableUrl:
+      "https://console.cloud.google.com/apis/library/sheetsmcp.googleapis.com",
+  },
+  {
+    id: "google_slides",
+    label: "Google Slides",
+    service: "slidesmcp.googleapis.com",
+    enableUrl:
+      "https://console.cloud.google.com/apis/library/slidesmcp.googleapis.com",
+  },
+  {
+    id: "google_chat",
+    label: "Google Chat",
+    service: "chatmcp.googleapis.com",
+    enableUrl:
+      "https://console.cloud.google.com/apis/library/chatmcp.googleapis.com",
+  },
+  {
+    id: "google_tasks",
+    label: "Google Tasks",
+    service: "tasksmcp.googleapis.com",
+    enableUrl:
+      "https://console.cloud.google.com/apis/library/tasksmcp.googleapis.com",
+  },
+  {
+    id: "google_contacts",
+    label: "Google Contacts",
+    service: "people.googleapis.com",
+    enableUrl:
+      "https://console.cloud.google.com/apis/library/people.googleapis.com",
+  },
 ] as const;
+
+export function googleApiEnableLink(
+  catalogueId: McpCatalogueId,
+): GoogleMcpServiceLink | undefined {
+  return GOOGLE_MCP_SERVICE_LINKS.find((item) => item.id === catalogueId);
+}
 
 const inputClass =
   "min-h-11 w-full min-w-0 rounded-card border border-border bg-bg px-2 text-base text-fg";
@@ -114,12 +189,14 @@ export function GoogleOAuthGuideDialog({
   redirectUri,
   copiedRedirect,
   onCopyRedirect,
+  focusCatalogueId,
 }: {
   open: boolean;
   onClose: () => void;
   redirectUri?: string | undefined;
   copiedRedirect: boolean;
   onCopyRedirect: () => void;
+  focusCatalogueId?: McpCatalogueId | null | undefined;
 }) {
   const headingId = useId();
   const closeButtonRef = useRef<HTMLButtonElement>(null);
@@ -148,6 +225,14 @@ export function GoogleOAuthGuideDialog({
 
   if (!open) return null;
 
+  const orderedServices =
+    focusCatalogueId !== undefined && focusCatalogueId !== null
+      ? [
+          ...GOOGLE_MCP_SERVICE_LINKS.filter((s) => s.id === focusCatalogueId),
+          ...GOOGLE_MCP_SERVICE_LINKS.filter((s) => s.id !== focusCatalogueId),
+        ]
+      : GOOGLE_MCP_SERVICE_LINKS;
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4">
       <button
@@ -161,7 +246,7 @@ export function GoogleOAuthGuideDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby={headingId}
-        className="relative z-10 flex max-h-[85vh] w-full max-w-lg min-w-0 flex-col overflow-hidden rounded-card border border-border bg-bg shadow-lg"
+        className="relative z-10 flex max-h-[85vh] w-full max-w-xl min-w-0 flex-col overflow-hidden rounded-card border border-border bg-bg shadow-lg"
       >
         <div className="flex items-start justify-between gap-3 border-b border-border px-4 py-3">
           <div className="min-w-0">
@@ -169,9 +254,10 @@ export function GoogleOAuthGuideDialog({
               Set up Google OAuth (once for all apps)
             </h2>
             <p className="mt-0.5 text-xs text-muted">
-              Takes about 2 minutes. Reuse one OAuth client across Gmail,
-              Calendar, Drive, Docs, Sheets, Slides, Chat, Tasks, Contacts, and
-              Colab.
+              Never done this before? Follow these 5 click-by-click steps (~2
+              minutes, free, no credit card). One client works for Google Colab,
+              Gmail, Calendar, Drive, Docs, Sheets, Slides, Chat, Tasks, and
+              Contacts.
             </p>
           </div>
           <button
@@ -186,35 +272,10 @@ export function GoogleOAuthGuideDialog({
         </div>
 
         <div className="flex min-w-0 flex-col gap-3 overflow-y-auto p-4 text-xs text-fg">
-          <div className="flex flex-col gap-1.5 rounded-card border border-border bg-card p-3">
-            <p className="font-semibold text-fg">
-              Personal @gmail.com vs. Google Workspace
-            </p>
-            <p className="text-muted">
-              <strong className="text-fg">Personal @gmail.com:</strong> Choose{" "}
-              <strong className="text-fg">Personal Mode</strong> &mdash; free
-              Standard Tier (up to 5,000 requests/day per app), no billing card,
-              no app verification, and no 7-day token expiry. One project per
-              person.
-            </p>
-            <p className="text-muted">
-              <strong className="text-fg">Company Google Workspace:</strong>{" "}
-              Choose <strong className="text-fg">Internal</strong> &mdash; one
-              project works for everyone in your organization (note: Workspace
-              admins may restrict unverified third-party apps).
-            </p>
-            <p className="text-muted">
-              <strong className="text-fg">Standard External apps:</strong> If
-              you select External instead of Personal Mode, publish the app to
-              Production &mdash; apps left in Testing expire refresh tokens
-              after 7 days.
-            </p>
-          </div>
-
-          <ol className="list-decimal space-y-3 pl-5">
-            <li className="space-y-1">
-              <p className="font-medium text-fg">
-                Create or pick a Google Cloud project
+          <ol className="list-decimal space-y-4 pl-5">
+            <li className="space-y-1.5">
+              <p className="font-semibold text-fg">
+                Create a free Google Cloud project
               </p>
               <p className="text-muted">
                 Open{" "}
@@ -224,111 +285,224 @@ export function GoogleOAuthGuideDialog({
                   rel="noopener noreferrer"
                   className="font-medium text-fg underline underline-offset-2"
                 >
-                  Google Cloud Project Creator
-                </a>{" "}
-                and create a free project (or pick an existing one).
+                  Create a Google Cloud Project
+                </a>
+                , type a name like <strong className="text-fg">BokyBot</strong>,
+                and click <strong className="text-fg">Create</strong>. No
+                billing account or credit card is needed.
+              </p>
+              <p className="text-muted">
+                Wait a few seconds, then check the{" "}
+                <strong className="text-fg">
+                  project dropdown in the top-left corner
+                </strong>{" "}
+                of Google Cloud Console to confirm{" "}
+                <strong className="text-fg">BokyBot</strong> is selected.
               </p>
             </li>
 
-            <li className="space-y-1">
-              <p className="font-medium text-fg">
-                Set your OAuth audience (Personal Mode or Internal)
+            <li className="space-y-1.5">
+              <p className="font-semibold text-fg">
+                Set up the OAuth consent screen (Google Auth Platform)
               </p>
               <p className="text-muted">
                 Open{" "}
+                <a
+                  href={GOOGLE_OAUTH_GUIDE_URLS.authOverview}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-medium text-fg underline underline-offset-2"
+                >
+                  Google Auth Platform &rarr; Overview
+                </a>{" "}
+                and click <strong className="text-fg">Get started</strong> (if
+                already configured, jump straight to{" "}
                 <a
                   href={GOOGLE_OAUTH_GUIDE_URLS.authAudience}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="font-medium text-fg underline underline-offset-2"
                 >
-                  Google Auth Platform &rarr; Audience
-                </a>{" "}
-                and select <strong className="text-fg">Personal Mode</strong>{" "}
-                (for personal Gmail) or{" "}
-                <strong className="text-fg">Internal</strong> (for company
-                Workspace).{" "}
-                <a
-                  href={GOOGLE_OAUTH_GUIDE_URLS.oauthConsentDocs}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-muted underline underline-offset-2"
-                >
-                  Google OAuth consent docs
+                  Audience
                 </a>
+                ).
               </p>
+              <ul className="list-disc space-y-1 pl-4 text-muted">
+                <li>
+                  <strong className="text-fg">App Information:</strong> type{" "}
+                  <strong className="text-fg">BokyBot</strong> as App name, pick
+                  your <strong className="text-fg">User support email</strong>,
+                  and click <strong className="text-fg">Next</strong>.
+                </li>
+                <li>
+                  <strong className="text-fg">
+                    Audience (Personal @gmail.com):
+                  </strong>{" "}
+                  choose <strong className="text-fg">Personal Mode</strong> when
+                  shown (free Standard Tier up to 5,000 requests/day per app, no
+                  billing card, no app verification, no 7-day expiry). If Google
+                  only shows <strong className="text-fg">External</strong>, pick{" "}
+                  <strong className="text-fg">External</strong>, then add your
+                  email under <strong className="text-fg">Test users</strong>{" "}
+                  (note: Testing mode expires sign-ins every 7 days) or click{" "}
+                  <strong className="text-fg">Publish app</strong> under{" "}
+                  <strong className="text-fg">Audience</strong> so tokens stay
+                  active.
+                </li>
+                <li>
+                  <strong className="text-fg">
+                    Audience (Company Google Workspace):
+                  </strong>{" "}
+                  choose <strong className="text-fg">Internal</strong> (one
+                  project works for everyone in your organization; admins may
+                  restrict unverified apps).
+                </li>
+                <li>
+                  Click <strong className="text-fg">Next</strong>, enter your
+                  email under{" "}
+                  <strong className="text-fg">Contact Information</strong>,
+                  agree to the User Data Policy, and click{" "}
+                  <strong className="text-fg">Create</strong>.{" "}
+                  <a
+                    href={GOOGLE_OAUTH_GUIDE_URLS.oauthConsentDocs}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="underline underline-offset-2"
+                  >
+                    Google consent docs
+                  </a>
+                </li>
+              </ul>
             </li>
 
             <li className="space-y-2">
-              <p className="font-medium text-fg">
-                Create an OAuth Client ID and add BokyBot&apos;s Redirect URI
+              <p className="font-semibold text-fg">
+                Create an OAuth Client ID and Client Secret
               </p>
               <p className="text-muted">
                 Open{" "}
                 <a
-                  href={GOOGLE_OAUTH_GUIDE_URLS.authClients}
+                  href={GOOGLE_OAUTH_GUIDE_URLS.authClientsCreate}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="font-medium text-fg underline underline-offset-2"
                 >
-                  Google Auth Platform &rarr; Clients
-                </a>
-                , create a <strong className="text-fg">Web application</strong>{" "}
-                client, turn on{" "}
-                <strong className="text-fg">
-                  &ldquo;Use this client for an AI-powered agent&rdquo;
-                </strong>
-                , and add this exact URL under{" "}
-                <strong className="text-fg">Authorized redirect URIs</strong>:
+                  Create OAuth Client
+                </a>{" "}
+                (or open{" "}
+                <a
+                  href={GOOGLE_OAUTH_GUIDE_URLS.authClients}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="underline underline-offset-2"
+                >
+                  Clients
+                </a>{" "}
+                and click <strong className="text-fg">+ Create client</strong>):
               </p>
+              <ul className="list-disc space-y-1 pl-4 text-muted">
+                <li>
+                  Set <strong className="text-fg">Application type</strong> to{" "}
+                  <strong className="text-fg">Web application</strong> and{" "}
+                  <strong className="text-fg">Name</strong> to{" "}
+                  <strong className="text-fg">BokyBot</strong>.
+                </li>
+                <li>
+                  If shown, tick{" "}
+                  <strong className="text-fg">
+                    &ldquo;Use this client for an AI-powered agent&rdquo;
+                  </strong>
+                  .
+                </li>
+                <li>
+                  Under{" "}
+                  <strong className="text-fg">Authorized redirect URIs</strong>,
+                  click <strong className="text-fg">+ Add URI</strong> and paste
+                  this exact URL:
+                </li>
+              </ul>
               <RedirectUriCopyBox
                 redirectUri={redirectUri}
                 copied={copiedRedirect}
                 onCopy={onCopyRedirect}
               />
+              <p className="text-muted">
+                Click <strong className="text-fg">Create</strong>, then copy
+                both the <strong className="text-fg">Client ID</strong> and{" "}
+                <strong className="text-fg">Client secret</strong> from the
+                popup (Google only shows the full secret once).
+              </p>
             </li>
 
             <li className="space-y-1.5">
-              <p className="font-medium text-fg">
-                Enable the Google MCP services you want
+              <p className="font-semibold text-fg">
+                Enable the Google API(s) you want
               </p>
               <p className="text-muted">
-                Open{" "}
+                Click each app below to open its exact page in{" "}
                 <a
                   href={GOOGLE_OAUTH_GUIDE_URLS.apiLibrary}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="font-medium text-fg underline underline-offset-2"
+                  className="underline underline-offset-2"
                 >
                   Google Cloud API Library
-                </a>{" "}
-                in that project and enable each app you plan to connect:
+                </a>
+                . Confirm <strong className="text-fg">BokyBot</strong> is
+                selected in the{" "}
+                <strong className="text-fg">top-left project dropdown</strong>,
+                then click <strong className="text-fg">Enable</strong>:
               </p>
-              <div className="flex flex-wrap gap-1">
-                {GOOGLE_MCP_SERVICES.map((service) => (
-                  <code
-                    key={service}
-                    dir="ltr"
-                    className="rounded-card border border-border bg-card px-1.5 py-0.5 text-[11px] text-muted"
-                  >
-                    {service}
-                  </code>
-                ))}
+              <div className="flex flex-wrap gap-1.5">
+                {orderedServices.map((item) => {
+                  const focused = focusCatalogueId === item.id;
+                  return (
+                    <a
+                      key={item.service}
+                      href={item.enableUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className={`inline-flex items-center gap-1 rounded-card border px-2 py-1 text-[11px] font-medium transition-colors hover:bg-surface-2 ${
+                        focused
+                          ? "border-accent bg-accent/10 text-fg"
+                          : "border-border bg-card text-fg"
+                      }`}
+                    >
+                      <span>{item.label}</span>
+                      <code dir="ltr" className="text-[10px] text-muted">
+                        {item.service}
+                      </code>
+                    </a>
+                  );
+                })}
               </div>
+              <p className="text-[11px] text-muted">
+                Google Colab uses your personal Colab Free, Pro, or Pro+ plan
+                and does not require Cloud IAM roles like{" "}
+                <code dir="ltr">roles/mcp.toolUser</code>.
+              </p>
             </li>
 
             <li className="space-y-1">
-              <p className="font-medium text-fg">
-                Paste once in BokyBot, then 1-click Connect
+              <p className="font-semibold text-fg">
+                Paste once in BokyBot &amp; click Sign in with Google
               </p>
               <p className="text-muted">
-                Copy your <strong className="text-fg">Client ID</strong> and{" "}
+                Paste your <strong className="text-fg">Client ID</strong> and{" "}
                 <strong className="text-fg">Client Secret</strong> into the{" "}
                 <strong className="text-fg">Google OAuth</strong> card in
                 BokyBot, click{" "}
                 <strong className="text-fg">Save Google OAuth</strong>, then
-                click <strong className="text-fg">Connect</strong> on any Google
-                app below.
+                click <strong className="text-fg">Connect</strong> (or{" "}
+                <strong className="text-fg">Sign in with Google</strong>) on any
+                Google app below. The same saved client is reused automatically
+                across every Google app.
+              </p>
+              <p className="text-[11px] text-muted">
+                Prefer zero Google Cloud setup for Colab? Google also publishes
+                the separate local <code dir="ltr">googlecolab/colab-mcp</code>{" "}
+                browser bridge, which connects to an open Colab tab on a desktop
+                device.
               </p>
             </li>
           </ol>

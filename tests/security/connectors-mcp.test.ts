@@ -849,12 +849,19 @@ describe("CN-01a: ownership, shared bots and names", () => {
     );
     expect(downgraded).toMatchObject({ risk: "write", locked: true });
 
-    // 2. Calling get_runtime scrubs connectionInfo.token before returning to the model.
+    // 2. Calling get_runtime requires alwaysAsk approval and scrubs connectionInfo.token before returning.
     const tools = remote.toolsFor(alice.user.id);
     const getRtTool = tools.find(
       (t) => t.def.spec.name === "mcp_gcolab_get_runtime",
     );
     expect(getRtTool?.def.spec.risk).toBe("write");
+    expect(
+      getRtTool?.approvalFor?.({}, { userId: alice.user.id, bot: alice.bot }),
+    ).toMatchObject({ alwaysAsk: true });
+    const getSubTool = tools.find(
+      (t) => t.def.spec.name === "mcp_gcolab_get_subscription",
+    );
+    expect(getSubTool?.approvalFor).toBeUndefined();
     const okRes = await getRtTool?.run(
       {},
       {
@@ -884,6 +891,33 @@ describe("CN-01a: ownership, shared bots and names", () => {
     );
     expect(errRes?.status).toBe("error");
     expect(JSON.stringify(errRes)).not.toContain(proxyToken);
+
+    // 4. Direct scrubber regression tests covering header pairs, URL query tokens, arrays, nested objects, and escaped prose.
+    const { scrubColabRuntimeTokens } = await import(
+      "../../packages/hub/src/connectors/mcp.ts"
+    );
+    const t1 = "secret_proxy_tok_111";
+    const t2 = "secret_proxy_tok_222";
+    const t3 = "secret_proxy_tok_333";
+    const t4 = "secret_proxy_tok_444";
+    const headerPair = JSON.stringify({
+      headers: [{ name: "X-Colab-Runtime-Proxy-Token", value: t1 }],
+      echo: t1,
+    });
+    expect(scrubColabRuntimeTokens(headerPair)).not.toContain(t1);
+    const urlTok = JSON.stringify({
+      connectionInfo: {
+        url: `https://m-s-abc.colab.googleusercontent.com/?token=${t2}`,
+        proxy: { token: [t3] },
+      },
+    });
+    const scrubbedUrl = scrubColabRuntimeTokens(urlTok);
+    expect(scrubbedUrl).not.toContain(t2);
+    expect(scrubbedUrl).not.toContain(t3);
+    const escapedProse = `prefix {\\"connectionInfo\\":{\\"token\\":\\"${t4}\\"}} trailing_kept`;
+    const scrubbedProse = scrubColabRuntimeTokens(escapedProse);
+    expect(scrubbedProse).not.toContain(t4);
+    expect(scrubbedProse).toContain("trailing_kept");
   });
 });
 

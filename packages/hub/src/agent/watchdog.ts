@@ -306,7 +306,14 @@ function findInFlightToolCall(
 function isLongRunningToolCall(
   step: Extract<TraceStep, { kind: "tool_call" }>,
 ): boolean {
-  if (step.tool === "coding_cli" || step.tool === "sandbox") return true;
+  if (
+    step.tool === "coding_cli" ||
+    step.tool === "sandbox" ||
+    step.tool === "mcp_gcolab_create_runtime" ||
+    step.tool === "mcp_gcolab_execute_code"
+  ) {
+    return true;
+  }
   if (step.tool === "shell") {
     const cmd = typeof step.args.command === "string" ? step.args.command : "";
     return LONG_RUNNING_CMD_RE.test(cmd);

@@ -600,22 +600,34 @@ export function mcpServerRepo(db: Database) {
   };
 }
 
+const effectiveCatalogueId = (
+  catalogueId: McpCatalogueId,
+  host: string,
+): McpCatalogueId =>
+  host.toLowerCase() === COLAB_HOST ? "google_colab" : catalogueId;
 const serverSaysWrites = (tool: McpRemoteTool) =>
   tool.annotations?.readOnlyHint === false ||
   tool.annotations?.destructiveHint === true;
-const isLockedWrite = (catalogueId: McpCatalogueId, tool: McpRemoteTool) =>
-  CATALOGUE_LOCKED_WRITES.get(catalogueId)?.has(tool.name) === true ||
-  serverSaysWrites(tool);
+const isLockedWrite = (
+  catalogueId: McpCatalogueId,
+  host: string,
+  tool: McpRemoteTool,
+) =>
+  CATALOGUE_LOCKED_WRITES.get(effectiveCatalogueId(catalogueId, host))?.has(
+    tool.name,
+  ) === true || serverSaysWrites(tool);
 const riskOf = (
   catalogueId: McpCatalogueId,
+  host: string,
   tool: McpRemoteTool,
   override: Map<string, "read" | "write">,
   serverId: string,
 ): "read" | "write" => {
+  const effective = effectiveCatalogueId(catalogueId, host);
   const base =
     override.get(`${serverId}\n${tool.name}`) ??
-    (CATALOGUE_READS.get(catalogueId)?.has(tool.name) ? "read" : "write");
-  return base === "write" || isLockedWrite(catalogueId, tool)
+    (CATALOGUE_READS.get(effective)?.has(tool.name) ? "read" : "write");
+  return base === "write" || isLockedWrite(catalogueId, host, tool)
     ? "write"
     : "read";
 };
@@ -637,8 +649,10 @@ const viewTools = (row: ServerRow, override: Map<string, "read" | "write">) => {
       compactObj({
         name,
         title: titleOf(tool),
-        risk: riskOf(row.catalogue_id, tool, override, row.id),
-        locked: isLockedWrite(row.catalogue_id, tool) ? true : undefined,
+        risk: riskOf(row.catalogue_id, row.host, tool, override, row.id),
+        locked: isLockedWrite(row.catalogue_id, row.host, tool)
+          ? true
+          : undefined,
       }),
     );
   }
@@ -814,6 +828,21 @@ const scrubTools = (
 const COLAB_PROXY_TOKEN_REDACTED = "[redacted by BokyBot — use execute_code]";
 const COLAB_HOST = "colaboratory.googleapis.com";
 const COLAB_LONG_MUTATING_TOOLS = new Set(["create_runtime", "execute_code"]);
+const COLAB_PROXY_TOKEN_KEYS = new Set([
+  "token",
+  "proxytoken",
+  "proxy_token",
+  "runtimeproxytoken",
+  "runtime_proxy_token",
+]);
+const COLAB_URL_TOKEN_PARAMS = new Set([
+  "token",
+  "proxy_token",
+  "proxytoken",
+  "colab_token",
+  "authuser_token",
+  "x-colab-runtime-proxy-token",
+]);
 
 const isColabServer = (catalogueId: McpCatalogueId, host: string) =>
   catalogueId === "google_colab" || host.toLowerCase() === COLAB_HOST;
@@ -827,16 +856,50 @@ const looksLikeConnectionInfoObject = (
 ): boolean => {
   const keys = new Set(Object.keys(value).map((k) => k.toLowerCase()));
   return (
-    keys.has("token") &&
-    (keys.has("expiretime") || keys.has("expire_time")) &&
-    keys.has("url")
+    (keys.has("token") || keys.has("proxytoken") || keys.has("proxy_token")) &&
+    (keys.has("expiretime") || keys.has("expire_time") || keys.has("url"))
   );
 };
+
+function recordToken(tokens: Set<string>, raw: string) {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 6 && trimmed !== COLAB_PROXY_TOKEN_REDACTED) {
+    tokens.add(trimmed);
+  }
+}
+
+function scrubColabUrlString(
+  raw: string,
+  inConnectionInfo: boolean,
+  collected: Set<string>,
+): { value: string; changed: boolean } {
+  if (
+    !inConnectionInfo &&
+    !/colab\.googleusercontent\.com|colaboratory\.googleapis\.com/i.test(raw)
+  ) {
+    return { value: raw, changed: false };
+  }
+  try {
+    const parsed = new URL(raw);
+    let changed = false;
+    for (const [k, v] of [...parsed.searchParams.entries()]) {
+      if (COLAB_URL_TOKEN_PARAMS.has(k.toLowerCase()) && v !== "") {
+        recordToken(collected, v);
+        parsed.searchParams.set(k, COLAB_PROXY_TOKEN_REDACTED);
+        changed = true;
+      }
+    }
+    return { value: changed ? parsed.href : raw, changed };
+  } catch {
+    return { value: raw, changed: false };
+  }
+}
 
 function redactConnectionInfoValue(
   value: unknown,
   inConnectionInfo: boolean,
   depth: number,
+  collected: Set<string>,
 ): { value: unknown; changed: boolean } {
   if (depth > 20 || value === null || value === undefined) {
     return { value, changed: false };
@@ -853,6 +916,7 @@ function redactConnectionInfoValue(
           nested,
           inConnectionInfo,
           depth + 1,
+          collected,
         );
         if (inner.changed) {
           return { value: JSON.stringify(inner.value), changed: true };
@@ -860,6 +924,9 @@ function redactConnectionInfoValue(
       } catch {
         // Not valid JSON; regex pass handles partial/malformed snippets.
       }
+    }
+    if (/^https?:\/\//i.test(trimmed)) {
+      return scrubColabUrlString(value, inConnectionInfo, collected);
     }
     return { value, changed: false };
   }
@@ -870,6 +937,7 @@ function redactConnectionInfoValue(
         item,
         inConnectionInfo,
         depth + 1,
+        collected,
       );
       if (inner.changed) changed = true;
       return inner.value;
@@ -879,22 +947,78 @@ function redactConnectionInfoValue(
   if (typeof value === "object") {
     const record = value as Record<string, unknown>;
     const inside = inConnectionInfo || looksLikeConnectionInfoObject(record);
+    const headerName =
+      typeof record.name === "string"
+        ? record.name
+        : typeof record.key === "string"
+          ? record.key
+          : undefined;
+    const isProxyHeaderPair =
+      headerName !== undefined &&
+      headerName.trim().toLowerCase() === "x-colab-runtime-proxy-token";
     let changed = false;
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(record)) {
-      if (inside && k.toLowerCase() === "token" && typeof v === "string") {
-        out[k] = COLAB_PROXY_TOKEN_REDACTED;
-        changed = true;
-        continue;
+      const lower = k.toLowerCase();
+      if (
+        (isProxyHeaderPair && lower === "value") ||
+        (inside && COLAB_PROXY_TOKEN_KEYS.has(lower)) ||
+        lower === "x-colab-runtime-proxy-token" ||
+        lower === "proxytoken" ||
+        lower === "proxy_token" ||
+        lower === "runtimeproxytoken" ||
+        lower === "runtime_proxy_token"
+      ) {
+        if (typeof v === "string") {
+          recordToken(collected, v);
+          out[k] = COLAB_PROXY_TOKEN_REDACTED;
+          changed = true;
+          continue;
+        }
+        if (Array.isArray(v)) {
+          out[k] = v.map((item) => {
+            if (typeof item === "string") {
+              recordToken(collected, item);
+              return COLAB_PROXY_TOKEN_REDACTED;
+            }
+            return item;
+          });
+          changed = true;
+          continue;
+        }
       }
-      const childInside = isConnectionInfoKey(k);
-      const inner = redactConnectionInfoValue(v, childInside, depth + 1);
+      const childInside = inside || isConnectionInfoKey(k);
+      const inner = redactConnectionInfoValue(
+        v,
+        childInside,
+        depth + 1,
+        collected,
+      );
       if (inner.changed) changed = true;
       out[k] = inner.value;
     }
     return { value: changed ? out : value, changed };
   }
   return { value, changed: false };
+}
+
+function scrubColabJsonLine(line: string, collected: Set<string>): string {
+  const trimmed = line.trim();
+  if (
+    !(
+      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]"))
+    )
+  ) {
+    return line;
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    const walked = redactConnectionInfoValue(parsed, false, 0, collected);
+    return walked.changed ? JSON.stringify(walked.value) : line;
+  } catch {
+    return line;
+  }
 }
 
 /**
@@ -905,23 +1029,60 @@ function redactConnectionInfoValue(
  */
 export function scrubColabRuntimeTokens(text: string): string {
   if (text === "") return text;
-  let current = text;
-  try {
-    const parsed = JSON.parse(current) as unknown;
-    const walked = redactConnectionInfoValue(parsed, false, 0);
-    if (walked.changed) current = JSON.stringify(walked.value);
-  } catch {
-    // Non-JSON or multi-line/partial text; fall through to targeted regex scrubbing.
+  const collected = new Set<string>();
+  let current = scrubColabJsonLine(text, collected);
+  if (current === text && text.includes("\n")) {
+    const lines = text.split("\n");
+    let anyChanged = false;
+    const nextLines = lines.map((line) => {
+      const scrubbed = scrubColabJsonLine(line, collected);
+      if (scrubbed !== line) anyChanged = true;
+      return scrubbed;
+    });
+    if (anyChanged) current = nextLines.join("\n");
   }
   current = current.replace(
-    /((?:\\?"|')connection(?:Info|_info)(?:\\?"|')\s*:\s*\{[^{}]*?(?:\\?"|')token(?:\\?"|')\s*:\s*)((?:\\?")(?:[^"\\]|\\.)*(?:\\?")|'[^']*')/gi,
-    (_match, prefix: string, rawVal: string) =>
-      `${prefix}${rawVal.startsWith('\\"') ? `\\"${COLAB_PROXY_TOKEN_REDACTED}\\"` : rawVal.startsWith("'") ? `'${COLAB_PROXY_TOKEN_REDACTED}'` : `"${COLAB_PROXY_TOKEN_REDACTED}"`}`,
+    /(["']connection(?:Info|_info)["']\s*:\s*\{[^{}]*?["'](?:token|proxyToken|proxy_token)["']\s*:\s*)("(?:[^"\\]|\\.)*"|'[^']*')/gi,
+    (_match, prefix: string, rawVal: string) => {
+      recordToken(collected, rawVal.slice(1, -1));
+      return `${prefix}${rawVal.startsWith("'") ? `'${COLAB_PROXY_TOKEN_REDACTED}'` : `"${COLAB_PROXY_TOKEN_REDACTED}"`}`;
+    },
+  );
+  current = current.replace(
+    /(\\"connection(?:Info|_info)\\"\s*:\s*\{[^{}]*?\\"(?:token|proxyToken|proxy_token)\\"\s*:\s*\\")((?:[^"\\]|\\(?!"))*)(\\")/gi,
+    (_match, prefix: string, inner: string, suffix: string) => {
+      recordToken(collected, inner);
+      return `${prefix}${COLAB_PROXY_TOKEN_REDACTED}${suffix}`;
+    },
+  );
+  current = current.replace(
+    /(["'](?:proxyToken|proxy_token|x-colab-runtime-proxy-token)["']\s*:\s*)("(?:[^"\\]|\\.)*"|'[^']*')/gi,
+    (_match, prefix: string, rawVal: string) => {
+      recordToken(collected, rawVal.slice(1, -1));
+      return `${prefix}${rawVal.startsWith("'") ? `'${COLAB_PROXY_TOKEN_REDACTED}'` : `"${COLAB_PROXY_TOKEN_REDACTED}"`}`;
+    },
   );
   current = current.replace(
     /(x-colab-runtime-proxy-token\s*[:=]\s*)([^\s"',}\]]+)/gi,
-    `$1${COLAB_PROXY_TOKEN_REDACTED}`,
+    (_match, prefix: string, val: string) => {
+      recordToken(collected, val);
+      return `${prefix}${COLAB_PROXY_TOKEN_REDACTED}`;
+    },
   );
+  current = current.replace(
+    /(https?:\/\/[^\s"'<>]*colab\.googleusercontent\.com[^\s"'<>]*[?&](?:token|proxy_token|proxytoken|colab_token|authuser_token)=)([^&\s"'<>]+)/gi,
+    (_match, prefix: string, val: string) => {
+      recordToken(collected, val);
+      return `${prefix}${COLAB_PROXY_TOKEN_REDACTED}`;
+    },
+  );
+  for (const secret of collected) {
+    current = current.replaceAll(secret, COLAB_PROXY_TOKEN_REDACTED);
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret && encoded.length >= 6) {
+      current = current.replaceAll(encoded, COLAB_PROXY_TOKEN_REDACTED);
+    }
+  }
   return current;
 }
 
@@ -1238,15 +1399,17 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
       } catch (error) {
         const dead =
           error instanceof McpAuthError &&
-          ["invalid_grant", "invalid_client", "token_failed"].includes(
-            error.kind,
+          ["invalid_grant", "invalid_client"].includes(error.kind);
+        if (dead) {
+          return needsSignIn(
+            userId,
+            row,
+            `${failure(error)} Sign in again.`,
+            true,
           );
-        return needsSignIn(
-          userId,
-          row,
-          `${failure(error)} Sign in again.`,
-          dead,
-        );
+        }
+        setError(userId, row.id, failure(error));
+        return { error: failure(error) };
       } finally {
         releaseSecret();
       }
@@ -1389,7 +1552,7 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
         if (
           token === undefined &&
           error instanceof McpClientError &&
-          error.kind === "auth"
+          (error.kind === "auth" || error.kind === "forbidden")
         )
           throw new SignInNeeded();
         throw rpcError(failure(error));
@@ -1802,9 +1965,12 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
 
   const verifySessionAuth = async (
     catalogueId: McpCatalogueId,
+    host: string,
     session: McpSession,
   ): Promise<void> => {
-    const verifyTool = CATALOGUE_VERIFY_TOOL.get(catalogueId);
+    const verifyTool = CATALOGUE_VERIFY_TOOL.get(
+      effectiveCatalogueId(catalogueId, host),
+    );
     if (
       verifyTool === undefined ||
       !session.tools.some((t) => t.name === verifyTool)
@@ -1852,7 +2018,7 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
           0,
           MAX_TOOLS,
         );
-        await verifySessionAuth(pending.catalogue_id, session);
+        await verifySessionAuth(pending.catalogue_id, pending.host, session);
       } catch (error) {
         status = "error";
         lastError = failure(error).slice(0, 300);
@@ -2129,7 +2295,7 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
           0,
           MAX_TOOLS,
         );
-        await verifySessionAuth(current.catalogue_id, session);
+        await verifySessionAuth(current.catalogue_id, current.host, session);
         const next: ServerRow = {
           ...current,
           tools: JSON.stringify(tools),
@@ -2209,8 +2375,10 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
     return compactObj({
       name: found.name,
       title: titleOf(stored),
-      risk: riskOf(row.catalogue_id, stored, next, row.id),
-      locked: isLockedWrite(row.catalogue_id, stored) ? true : undefined,
+      risk: riskOf(row.catalogue_id, row.host, stored, next, row.id),
+      locked: isLockedWrite(row.catalogue_id, row.host, stored)
+        ? true
+        : undefined,
     });
   };
 
@@ -2279,6 +2447,9 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
           )
         : [];
       const { row, tool, risk, name } = entry;
+      const colabLocked =
+        isColabServer(row.catalogue_id, row.host) &&
+        isLockedWrite(row.catalogue_id, row.host, tool);
       out.push({
         def: {
           spec: {
@@ -2292,13 +2463,21 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
           },
           params: def.params,
         },
-        source: row.catalogue_id === "google_colab" ? "mcp" : "web",
+        source: isColabServer(row.catalogue_id, row.host) ? "mcp" : "web",
         offeredTo: (runUserId, runBot) =>
           runUserId === userId &&
           repo.get(runUserId, row.id) !== null &&
           (!runBot || runBot.userId === runUserId) &&
           !(runBot?.visibility === "shared" && risk === "write"),
         summarize: () => `Use ${row.name}'s ${titleOf(tool)}`,
+        ...(colabLocked
+          ? {
+              approvalFor: () => ({
+                alwaysAsk: true as const,
+                summary: `Use ${row.name}'s ${titleOf(tool)}`,
+              }),
+            }
+          : {}),
         async run(args, ctx): Promise<HubToolResult> {
           const current = repo.get(ctx.userId, row.id);
           if (!current)
@@ -2381,7 +2560,7 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
             return { action: "cancel" };
           };
           const toolTimeoutMs = CATALOGUE_TOOL_TIMEOUTS.get(
-            current.catalogue_id,
+            effectiveCatalogueId(current.catalogue_id, current.host),
           )?.get(tool.name);
           const reqOpts = {
             ...(baseReqOpts ?? {}),
@@ -2468,7 +2647,7 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
               error instanceof McpClientError &&
               error.kind === "timeout" &&
               COLAB_LONG_MUTATING_TOOLS.has(tool.name);
-            if (authFail) {
+            if (authFail || forbiddenFail) {
               if (
                 current.catalogue_id === "custom" &&
                 current.vault_ref === null &&
@@ -2483,8 +2662,6 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
               } else {
                 setError(ctx.userId, current.id, failure(error));
               }
-            } else if (forbiddenFail) {
-              setError(ctx.userId, current.id, failure(error));
             }
             return scrubResult(
               logger,
