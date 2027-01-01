@@ -21,6 +21,7 @@ import type {
   MessageDesktop,
   MessageEmail,
   MessageId,
+  ModelPricing,
   ProviderId,
   ReasoningEffort,
   Risk,
@@ -175,6 +176,9 @@ export interface AgentLoopOptions {
         | "runtimeAccounts"
         | "permissionGrants"
         | "telemetry"
+        | "providers"
+        | "brainShares"
+        | "rooms"
       >
     >;
   stream: Pick<EventStream, "commit" | "deleteConversation" | "emitLive">;
@@ -374,6 +378,11 @@ export interface AgentLoopOptions {
   runSudo?: Pick<RunSudoStore, "use" | "report" | "ownsRun" | "redactRun">;
   sessionTokenBudget?: number;
   prices?: PriceTable;
+  pricingOf?: (
+    userId: UserId,
+    providerId: ProviderId,
+    model: string,
+  ) => ModelPricing | undefined;
   runtimes?: {
     registry: RuntimeRegistry;
     dataDir: string;

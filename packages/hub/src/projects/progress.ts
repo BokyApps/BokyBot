@@ -199,6 +199,8 @@ export function humanizeToolActivity(rawTool: string): string {
       return "Checking conversation history…";
     case "tool_telemetry":
       return "Auditing tool timing telemetry…";
+    case "usage_summary":
+      return "Checking token & cost usage…";
     case "gui_screenshot":
     case "gui_mouse":
     case "gui_keyboard":

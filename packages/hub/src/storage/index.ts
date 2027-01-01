@@ -7,6 +7,13 @@ export type {
   NewAuditEntry,
 } from "./audit.ts";
 export type { BotDeviceApprovalModesRepo } from "./bot-device-approval-modes.ts";
+export {
+  type BotUsageConversationRow,
+  type BotUsageQueries,
+  type BotUsageRunRow,
+  type BotUsageTaskRow,
+  botUsageQueries,
+} from "./bot-usage.ts";
 export type { BotPatch, BotsRepo, NewBot } from "./bots.ts";
 export {
   type BrainShareInput,

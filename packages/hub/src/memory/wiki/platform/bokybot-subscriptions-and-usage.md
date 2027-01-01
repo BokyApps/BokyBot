@@ -1,7 +1,7 @@
 ---
 title: "Subscriptions and usage"
-summary: "Which sign-ins exist, why every harness runs on its own sign-in, and what the usage bars show"
-updated: "2026-12-31"
+summary: "Which sign-ins exist, why every harness runs on its own sign-in, what usage bars show, and how bots inspect their own token and USD cost usage"
+updated: "2027-01-01"
 sources: []
 ---
 # Subscriptions and usage
@@ -82,6 +82,33 @@ restart, crash, or cancel (including Antigravity transcripts) so interrupted run
 `$0`, and auxiliary Approval brain judge and 5-minute watchdog LLM calls record lightweight
 usage when they fire. An operator can set a per-conversation token budget (`BOKY_*`
 configuration) for the whole Hub.
+
+## Bot self-usage inspection (`usage_summary`)
+
+Every bot (API brains and harness brains alike) automatically receives the read-only,
+non-tainting Hub tool `usage_summary` on normal chats and background task runs — no extra
+per-bot tool setup is needed, and nothing live is injected into the system prompt so KV prompt
+caching stays intact across turns.
+
+- **Scopes in one call:**
+  - `current_chat` (default) — exact tokens (input, fresh input, cached input, cache writes,
+    output, reasoning, total), cache hit rate %, run counts, honest metered USD cost, and
+    model/brain breakdown for the active chat (plus rolled-up child task spend when called inside
+    a task thread).
+  - `task` — lookup by `taskId` or case-insensitive title substring (`query`) with rolled-up
+    direct + same-bot child task and subagent spend.
+  - `summary` (or `chats`) — bot-wide totals across chats and tasks over an optional `days`
+    window (1–3650) or all-time, ranked top chats and top tasks, model breakdown, and (when
+    running on a shared API brain) the acting user's own remaining daily/monthly spend-cap
+    allowance.
+- **Honest pricing:** Metered/priced API runs report exact USD (`costUsd` + `pricingStatus:
+  "metered"` or `"partial"`), while subscription harnesses and unpriced/OAuth subscription runs
+  report `costUsd: null` with `unpricedRunCount` so subscription usage is never misreported as
+  `$0.00`.
+- **Strict isolation & Room safety:** Every query filters by **both** the acting user and the
+  current bot (`user_id` and `bot_id`), never reads message text or prompts, never exposes
+  another user's or another bot's usage or other members' shared-brain spend, and is blocked
+  in multi-user Rooms and external-app chats.
 
 ## Zero-token tool timing & queue wait-time telemetry
 
