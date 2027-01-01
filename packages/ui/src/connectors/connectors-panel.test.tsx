@@ -2079,3 +2079,244 @@ test("Composio Google Workspace apps and Gmail IMAP preset show concise Feb 1, 2
   expect(emailTile.textContent).toContain("Google Advanced Protection");
   expect(emailTile.textContent).toContain("official Google Gmail MCP preset");
 });
+
+test("Google Colab preset renders Colab mark, validates Quota Project ID, and submits client creds + quotaProject", async () => {
+  const sent: Array<Record<string, unknown>> = [];
+  const capture = captureOpened();
+  const colabEntry: McpCatalogueEntry = {
+    id: "google_colab",
+    name: "Google Colab",
+    icon: "🟠",
+    badge: "Official Google MCP",
+    blurb:
+      "Run Python code and notebooks on Google Colab cloud CPUs, GPUs, and TPUs.",
+    defaultAddress: "https://colaboratory.googleapis.com/mcp",
+    addressLabel: "Google Colab MCP endpoint",
+    tokenLabel: "OAuth Client Secret",
+    tokenRequired: false,
+    signIn: true,
+    oauthOnly: true,
+    confidentialClient: true,
+    offlineAccess: true,
+    quotaProject: true,
+    defaultScopes: ["https://www.googleapis.com/auth/colaboratory"],
+    setupUrl: "https://console.cloud.google.com/apis/credentials",
+    setupSteps: [
+      "Enable the Google Colab API (colaboratory.googleapis.com).",
+      "Paste your Client ID, Client Secret, and optional Quota Project ID.",
+    ],
+    retentionNote:
+      "Colab runtimes and code execution always ask for approval first.",
+  };
+  const c = {
+    ...client(),
+    mcpServerSignIn: async (input: Record<string, unknown>) => {
+      sent.push(input);
+      return {
+        authorizeUrl:
+          "https://accounts.google.com/o/oauth2/v2/auth?client_id=cid_colab&access_type=offline",
+      };
+    },
+  };
+  try {
+    const q = rtl.render(
+      <ConnectorsSection
+        client={c}
+        initial={{ connectors: [], catalogue: CATALOGUE }}
+        initialMcp={{
+          catalogue: [...MCP_CATALOGUE, colabEntry],
+          servers: [],
+          redirectUri: "https://hub.example.com/oauth/callback",
+        }}
+        initialMcpForm="google_colab"
+      />,
+    );
+    const tile = q.getByRole("article", { name: "Google Colab" });
+    expect(tile.querySelector("svg")).not.toBeNull();
+    expect(tile.textContent).toContain("Official Google MCP");
+    expect(tile.textContent).toContain("Google Colab setup");
+    expect(tile.textContent).toContain(
+      "https://colaboratory.googleapis.com/mcp",
+    );
+    expect(tile.textContent).toContain("colaboratory");
+    expect(tile.textContent).toContain("x-goog-user-project");
+
+    const quotaInput = rtl
+      .within(tile)
+      .getByLabelText(/Google Cloud Quota Project ID/);
+    expect(quotaInput.getAttribute("dir")).toBe("ltr");
+
+    // Invalid Quota Project ID is blocked client-side without calling mcpServerSignIn.
+    await rtl.act(async () => {
+      rtl.fireEvent.change(rtl.within(tile).getByLabelText("Client ID"), {
+        target: { value: "colab.apps.googleusercontent.com" },
+      });
+      rtl.fireEvent.change(rtl.within(tile).getByLabelText("Client Secret"), {
+        target: { value: "colab-ui-test-secret-fixture" },
+      });
+      rtl.fireEvent.change(quotaInput, {
+        target: { value: "INVALID_UPPER" },
+      });
+      rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
+    });
+    expect(sent).toEqual([]);
+    expect(tile.textContent).toContain("6–30 lowercase letters");
+
+    // Valid Quota Project ID submits cleanly.
+    await rtl.act(async () => {
+      rtl.fireEvent.change(quotaInput, {
+        target: { value: "my-colab-proj-01" },
+      });
+      rtl.fireEvent.submit(tile.querySelector("form") as HTMLFormElement);
+    });
+    await rtl.waitFor(() => {
+      expect(sent).toEqual([
+        {
+          catalogue: "google_colab",
+          address: "https://colaboratory.googleapis.com/mcp",
+          clientId: "colab.apps.googleusercontent.com",
+          clientSecret: "colab-ui-test-secret-fixture",
+          quotaProject: "my-colab-proj-01",
+        },
+      ]);
+    });
+  } finally {
+    capture.restore();
+  }
+});
+
+test("Google Colab preset pre-fills saved Google Client ID for secret reuse and connected tile updates/clears quotaProject", async () => {
+  const sent: Array<Record<string, unknown>> = [];
+  const capture = captureOpened();
+  const gmailServer: McpConnectorView = {
+    id: "con_0123456789abcdefghjkmnpqra" as ConnectorId,
+    catalogueId: "google_gmail",
+    name: "Google Gmail",
+    address: "https://gmailmcp.googleapis.com/mcp/v1",
+    toolCount: 4,
+    status: "connected",
+    clientId: "shared.apps.googleusercontent.com",
+    hasClientSecret: true,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const colabEntry: McpCatalogueEntry = {
+    id: "google_colab",
+    name: "Google Colab",
+    icon: "🟠",
+    badge: "Official Google MCP",
+    blurb: "Run Python on Colab GPUs.",
+    defaultAddress: "https://colaboratory.googleapis.com/mcp",
+    addressLabel: "Google Colab MCP endpoint",
+    tokenLabel: "OAuth Client Secret",
+    tokenRequired: false,
+    signIn: true,
+    oauthOnly: true,
+    confidentialClient: true,
+    offlineAccess: true,
+    quotaProject: true,
+    defaultScopes: ["https://www.googleapis.com/auth/colaboratory"],
+  };
+  const c = {
+    ...client(),
+    mcpServerSignIn: async (input: Record<string, unknown>) => {
+      sent.push(input);
+      return {
+        authorizeUrl:
+          "https://accounts.google.com/o/oauth2/v2/auth?client_id=shared&access_type=offline",
+      };
+    },
+  };
+  try {
+    const q = rtl.render(
+      <ConnectorsSection
+        client={c}
+        initial={{ connectors: [], catalogue: CATALOGUE }}
+        initialMcp={{
+          catalogue: [...MCP_CATALOGUE, colabEntry],
+          servers: [gmailServer],
+          redirectUri: "https://hub.example.com/oauth/callback",
+        }}
+      />,
+    );
+    const colabTile = q.getByRole("article", { name: "Google Colab" });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl.within(colabTile).getByRole("button", { name: "Set up & Sign in" }),
+      );
+    });
+    const clientIdInput = rtl
+      .within(colabTile)
+      .getByLabelText("Client ID") as HTMLInputElement;
+    expect(clientIdInput.value).toBe("shared.apps.googleusercontent.com");
+    expect(colabTile.textContent).toContain("leave blank to reuse saved");
+
+    await rtl.act(async () => {
+      rtl.fireEvent.change(
+        rtl.within(colabTile).getByLabelText(/Google Cloud Quota Project ID/),
+        { target: { value: "colab-reuse-proj" } },
+      );
+      rtl.fireEvent.submit(colabTile.querySelector("form") as HTMLFormElement);
+    });
+    await rtl.waitFor(() => {
+      expect(sent[0]).toEqual({
+        catalogue: "google_colab",
+        address: "https://colaboratory.googleapis.com/mcp",
+        clientId: "shared.apps.googleusercontent.com",
+        quotaProject: "colab-reuse-proj",
+      });
+    });
+
+    // Connected Colab tile displays quotaProject and lets user clear it to null.
+    const colabServer: McpConnectorView = {
+      id: "con_0123456789abcdefghjkmnpqrb" as ConnectorId,
+      catalogueId: "google_colab",
+      name: "Google Colab",
+      address: "https://colaboratory.googleapis.com/mcp",
+      toolCount: 10,
+      status: "connected",
+      clientId: "shared.apps.googleusercontent.com",
+      hasClientSecret: true,
+      quotaProject: "colab-reuse-proj",
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    q.unmount();
+    const q2 = rtl.render(
+      <ConnectorsSection
+        client={c}
+        initial={{ connectors: [], catalogue: CATALOGUE }}
+        initialMcp={{
+          catalogue: [...MCP_CATALOGUE, colabEntry],
+          servers: [colabServer],
+          redirectUri: "https://hub.example.com/oauth/callback",
+        }}
+      />,
+    );
+    const connected = q2.getByRole("article", { name: "Google Colab" });
+    expect(connected.textContent).toContain("Quota project: colab-reuse-proj");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl
+          .within(connected)
+          .getByRole("button", { name: "Update OAuth credentials" }),
+      );
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.change(
+        rtl.within(connected).getByLabelText(/Google Cloud Quota Project ID/),
+        { target: { value: "" } },
+      );
+      rtl.fireEvent.submit(connected.querySelector("form") as HTMLFormElement);
+    });
+    await rtl.waitFor(() => {
+      expect(sent[1]).toEqual({
+        id: colabServer.id,
+        clientId: "shared.apps.googleusercontent.com",
+        quotaProject: null,
+      });
+    });
+  } finally {
+    capture.restore();
+  }
+});

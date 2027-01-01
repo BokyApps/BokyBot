@@ -507,6 +507,160 @@ describe("CN-01a: ownership, shared bots and names", () => {
       "Bob Gmail body stays",
     );
   });
+
+  test("Google Colab MCP locks execution/mutation tools as write, marks all tools externally tainted (mcp), isolates users and shared bots, and purges traces on disconnect", async () => {
+    const colabTools = [
+      {
+        name: "get_subscription",
+        title: "Get subscription",
+        description: "Gets Colab subscription tier.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true },
+      },
+      {
+        name: "list_runtime_specs",
+        title: "List runtime specs",
+        description: "Lists available specs.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true },
+      },
+      {
+        name: "list_runtimes",
+        title: "List runtimes",
+        description: "Lists runtimes and connectionInfo.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true },
+      },
+      {
+        name: "create_runtime",
+        title: "Create runtime",
+        description: "Creates a Colab runtime.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: false },
+      },
+      {
+        name: "delete_runtime",
+        title: "Delete runtime",
+        description: "Deletes a Colab runtime.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: true },
+      },
+      {
+        name: "execute_code",
+        title: "Execute code",
+        description: "Executes Python code in Colab.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: true },
+      },
+    ];
+    const h = setup(null, publicLookup, { tools: colabTools });
+    // Connect via direct DB/service seeding matching a completed Google Colab OAuth connector.
+    const serverId = newId("connector");
+    h.storage.db
+      .query(
+        `INSERT INTO mcp_connectors
+          (id, user_id, catalogue_id, name, url, host, quota_project, tools, tool_count, status, created_at, updated_at)
+         VALUES (?, ?, 'google_colab', 'Google Colab', 'https://colaboratory.googleapis.com/mcp', 'colaboratory.googleapis.com', 'alice-colab-proj', ?, ?, 'connected', ?, ?)`,
+      )
+      .run(
+        serverId,
+        h.alice.user.id,
+        JSON.stringify(colabTools),
+        colabTools.length,
+        T0,
+        T0,
+      );
+
+    // Owner cannot loosen locked execution/mutation tools to read.
+    for (const locked of [
+      "mcp_gcolab_create_runtime",
+      "mcp_gcolab_delete_runtime",
+      "mcp_gcolab_execute_code",
+    ]) {
+      const updated = await h.remote.setRisk(
+        h.alice.user.id,
+        serverId,
+        locked,
+        "read",
+      );
+      expect(updated.risk).toBe("write");
+      expect(updated.locked).toBe(true);
+    }
+
+    // All Colab tools are externally tainted with TrustSource "mcp".
+    const aliceTools = h.remote.toolsFor(h.alice.user.id);
+    expect(aliceTools.length).toBe(colabTools.length);
+    for (const t of aliceTools) {
+      expect(t.source).toBe("mcp");
+      expect(t.taints).not.toBe(false);
+    }
+
+    // Shared bot never receives execute_code, create_runtime, delete_runtime, or list_runtimes.
+    const sharedBot = {
+      ...h.alice.bot,
+      visibility: "shared" as const,
+      tools: aliceTools.map((t) => t.def.spec.name),
+    };
+    const sharedNames = h.remote
+      .toolsFor(h.alice.user.id, sharedBot)
+      .map((t) => t.def.spec.name);
+    expect(sharedNames).toContain("mcp_gcolab_get_subscription");
+    expect(sharedNames).toContain("mcp_gcolab_list_runtime_specs");
+    expect(sharedNames).not.toContain("mcp_gcolab_list_runtimes");
+    expect(sharedNames).not.toContain("mcp_gcolab_create_runtime");
+    expect(sharedNames).not.toContain("mcp_gcolab_delete_runtime");
+    expect(sharedNames).not.toContain("mcp_gcolab_execute_code");
+
+    // Bob cannot list, refresh, remove, or invoke Alice's Google Colab connector.
+    expect(h.remote.list(h.bob.user.id)).toEqual([]);
+    expect(h.remote.toolsFor(h.bob.user.id)).toEqual([]);
+    expect(h.remote.remove(h.bob.user.id, serverId)).toBe(false);
+
+    // Disconnecting Alice's Colab connector purges Alice's Colab trace outputs only.
+    const runId = newId("run");
+    const callId = newId("toolCall");
+    h.storage.runs.create(h.alice.user.id, {
+      id: runId,
+      conversationId: h.alice.conversation.id,
+      botId: h.alice.bot.id,
+      status: "succeeded",
+      trigger: "user",
+      tainted: true,
+      taintSources: ["mcp"],
+      startedAt: T0,
+    });
+    h.storage.traceSteps.put(h.alice.user.id, {
+      id: newId("traceStep"),
+      runId,
+      conversationId: h.alice.conversation.id,
+      index: 0,
+      kind: "tool_call",
+      callId,
+      tool: "mcp_gcolab_execute_code",
+      args: { code: "print(42)" },
+      risk: "write",
+      startedAt: T0,
+    });
+    h.storage.traceSteps.put(h.alice.user.id, {
+      id: newId("traceStep"),
+      runId,
+      conversationId: h.alice.conversation.id,
+      index: 1,
+      kind: "tool_result",
+      callId,
+      status: "ok",
+      output: "42",
+      truncated: false,
+      trust: "untrusted",
+      source: "mcp",
+      startedAt: T0,
+    });
+    expect(h.remote.remove(h.alice.user.id, serverId)).toBe(true);
+    const steps = h.storage.traceSteps.listForRun(h.alice.user.id, runId);
+    expect(steps.find((s) => s.kind === "tool_result")?.output).toBe(
+      GOOGLE_DISCONNECT_TOMBSTONE,
+    );
+  });
 });
 
 /** The abuse timeout case needs a client with a short budget; the service takes one. */

@@ -133,10 +133,12 @@ export {
   type McpClientOptions,
   type McpProtocolVersion,
   type McpRemoteTool,
+  type McpRequestOptions,
   type McpSession,
   normalizeMcpUrl,
   resourceMetadataOf,
   sseAnswer,
+  validateQuotaProject,
 } from "./mcp-client.ts";
 export {
   authorizationUrl,

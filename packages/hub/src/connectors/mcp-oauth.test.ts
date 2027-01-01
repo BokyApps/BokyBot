@@ -546,6 +546,7 @@ describe("Google Workspace Official MCP presets and static confidential OAuth", 
       ["google_docs", "gdocs", "https://docsmcp.googleapis.com/mcp/v1"],
       ["google_sheets", "gsheets", "https://sheetsmcp.googleapis.com/mcp/v1"],
       ["google_tasks", "gtasks", "https://tasksmcp.googleapis.com/mcp/v1"],
+      ["google_colab", "gcolab", "https://colaboratory.googleapis.com/mcp"],
     ];
     for (const [id, slug, endpoint] of expected) {
       const entry = MCP_CATALOGUE.find((c) => c.id === id);
@@ -760,6 +761,452 @@ describe("Google Workspace Official MCP presets and static confidential OAuth", 
     );
 
     // Client secret never appears in logs.
+    expect(logs.join("\n")).not.toContain(clientSecret);
+  });
+
+  test("Google Colab MCP preset sends x-goog-user-project, enforces locked writes and mcp taint, supports updating/clearing quotaProject, and reuses per-user Google OAuth secret safely", async () => {
+    const clientId = "colab-cid.apps.googleusercontent.com";
+    const clientSecret = "colab-test-client-secret-fixture";
+    const colabSeenHeaders: Array<{
+      method: string;
+      headers: Record<string, string>;
+    }> = [];
+    let colabAccess = "colab_access_v1";
+    const colabRefresh = "colab_refresh_v1";
+
+    const colabTools = [
+      {
+        name: "get_subscription",
+        title: "Get subscription",
+        description: "Gets Colab tier.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true, destructiveHint: false },
+      },
+      {
+        name: "list_runtime_specs",
+        title: "List runtime specs",
+        description: "Lists GPU/TPU specs.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true, destructiveHint: false },
+      },
+      {
+        name: "list_sessions",
+        title: "List sessions",
+        description: "Lists open sessions.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true, destructiveHint: false },
+      },
+      {
+        name: "list_runtimes",
+        title: "List runtimes",
+        description: "Lists active runtimes with connectionInfo.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true, destructiveHint: false },
+      },
+      {
+        name: "get_runtime",
+        title: "Get runtime",
+        description: "Gets runtime connectionInfo.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true, destructiveHint: false },
+      },
+      {
+        name: "create_runtime",
+        title: "Create runtime",
+        description: "Creates a Colab runtime.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: false },
+      },
+      {
+        name: "delete_runtime",
+        title: "Delete runtime",
+        description: "Deletes a Colab runtime.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: true },
+      },
+      {
+        name: "create_session",
+        title: "Create session",
+        description: "Creates a Jupyter session.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: false },
+      },
+      {
+        name: "delete_session",
+        title: "Delete session",
+        description: "Deletes a Jupyter session.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: true },
+      },
+      {
+        name: "execute_code",
+        title: "Execute code",
+        description: "Runs Python code in Colab.",
+        inputSchema: {
+          type: "object",
+          properties: { code: { type: "string" } },
+          required: ["code"],
+        },
+        annotations: { readOnlyHint: false, destructiveHint: true },
+      },
+    ];
+
+    const fetchFn: PinnedFetch = async (url, init) => {
+      const headers = (init.headers ?? {}) as Record<string, string>;
+      if (
+        url ===
+        "https://colaboratory.googleapis.com/.well-known/oauth-protected-resource/mcp"
+      ) {
+        return Response.json({
+          resource: "https://colaboratory.googleapis.com/mcp",
+          authorization_servers: ["https://accounts.google.com/"],
+          bearer_methods_supported: ["header"],
+          scopes_supported: ["https://www.googleapis.com/auth/colaboratory"],
+        });
+      }
+      if (
+        url ===
+        "https://gmailmcp.googleapis.com/.well-known/oauth-protected-resource/mcp/v1"
+      ) {
+        return Response.json({
+          resource: "https://gmailmcp.googleapis.com/mcp/v1",
+          authorization_servers: ["https://accounts.google.com/"],
+          bearer_methods_supported: ["header"],
+          scopes_supported: ["https://www.googleapis.com/auth/gmail.modify"],
+        });
+      }
+      if (
+        url === "https://accounts.google.com/.well-known/openid-configuration"
+      ) {
+        return Response.json({
+          issuer: "https://accounts.google.com",
+          authorization_endpoint:
+            "https://accounts.google.com/o/oauth2/v2/auth",
+          token_endpoint: "https://oauth2.googleapis.com/token",
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: [
+            "client_secret_post",
+            "client_secret_basic",
+          ],
+        });
+      }
+      if (url === "https://oauth2.googleapis.com/token") {
+        const body = new URLSearchParams(String(init.body ?? ""));
+        if (
+          body.get("client_id") !== clientId ||
+          body.get("client_secret") !== clientSecret
+        ) {
+          return Response.json({ error: "invalid_client" }, { status: 401 });
+        }
+        if (body.get("grant_type") === "refresh_token") {
+          colabAccess = "colab_access_v2";
+        }
+        return Response.json({
+          access_token: colabAccess,
+          refresh_token: colabRefresh,
+          token_type: "Bearer",
+          expires_in: 3600,
+        });
+      }
+      if (
+        url === "https://colaboratory.googleapis.com/mcp" ||
+        url === "https://gmailmcp.googleapis.com/mcp/v1"
+      ) {
+        const rpc = JSON.parse(String(init.body ?? "{}")) as {
+          id?: number;
+          method: string;
+          params?: { name?: string };
+        };
+        if (url === "https://colaboratory.googleapis.com/mcp") {
+          colabSeenHeaders.push({ method: rpc.method, headers });
+        }
+        if (rpc.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: "2025-11-25",
+              capabilities: { tools: { listChanged: false } },
+              serverInfo: { name: "StatelessServer", version: "ESF" },
+            },
+          });
+        }
+        if (rpc.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (rpc.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              tools:
+                url === "https://colaboratory.googleapis.com/mcp"
+                  ? colabTools
+                  : [
+                      {
+                        name: "get_message",
+                        title: "Get message",
+                        description: "Reads a message.",
+                        inputSchema: { type: "object", properties: {} },
+                        annotations: { readOnlyHint: true },
+                      },
+                    ],
+            },
+          });
+        }
+        if (headers.authorization !== `Bearer ${colabAccess}`) {
+          return new Response("unauthorized", { status: 401 });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: `quota=${headers["x-goog-user-project"] ?? "none"} tool=${rpc.params?.name ?? ""}`,
+              },
+            ],
+          },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const consent = (authorizeUrl: string) => {
+      const auth = new URL(authorizeUrl);
+      const back = new URL(auth.searchParams.get("redirect_uri") ?? "");
+      back.searchParams.set("code", "4/0colab_auth_code");
+      back.searchParams.set("state", auth.searchParams.get("state") ?? "");
+      return back.href;
+    };
+
+    const clock = T0;
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice", "owner");
+    const bob = seedTenant(storage, "bob", "member");
+    const logs: string[] = [];
+    const logger = createLogger({ level: "debug", sink: (l) => logs.push(l) });
+    const stream = createEventStream({
+      storage,
+      logger,
+      now: () => clock,
+      onEvents: () => {},
+    });
+    const vault = openVault({
+      db: storage.db,
+      dataDir: "/nonexistent/data",
+      key: {
+        secretFile: "/nonexistent/secret",
+        secretFileRequired: false,
+        envSecret: randomBytes(32).toString("base64"),
+      },
+      logger,
+      now: () => clock,
+    });
+    const quarantine = createQuarantine({
+      db: storage.db,
+      vault,
+      stream,
+      logger,
+      now: () => clock,
+    });
+    const items = createVaultItems({
+      db: storage.db,
+      vault,
+      stream,
+      audit: storage.audit,
+      quarantine,
+      logger,
+      now: () => clock,
+    });
+    const remote = createRemoteMcp({
+      db: storage.db,
+      items,
+      vault,
+      stream,
+      logger,
+      now: () => clock,
+      fetch: fetchFn,
+      lookup: publicLookup,
+      publicOrigin: () => HUB,
+      sessionUser: (t) =>
+        t === ALICE_SESSION
+          ? alice.user.id
+          : t === "bob-sess"
+            ? bob.user.id
+            : null,
+    });
+
+    // 1. Alice connects Gmail first with clientId + clientSecret.
+    const gmailSignIn = await remote.addOrSignIn(alice.user.id, {
+      catalogue: "google_gmail",
+      address: "https://gmailmcp.googleapis.com/mcp/v1",
+      clientId,
+      clientSecret,
+    });
+    expect("authorizeUrl" in gmailSignIn).toBe(true);
+    if (!("authorizeUrl" in gmailSignIn))
+      throw new Error("expected authorizeUrl");
+    const gmailCb = await remote.callback(
+      new Request(consent(gmailSignIn.authorizeUrl), {
+        headers: { cookie: `boky_session=${ALICE_SESSION}` },
+      }),
+    );
+    expect(gmailCb.status).toBe(200);
+    const gmailServer = remote
+      .list(alice.user.id)
+      .find((s) => s.catalogueId === "google_gmail");
+    expect(gmailServer).toBeDefined();
+
+    // 2. Bob CANNOT reuse Alice's Google OAuth client secret even with Alice's clientId.
+    await expect(
+      remote.signIn(bob.user.id, {
+        catalogue: "google_colab",
+        address: "https://colaboratory.googleapis.com/mcp",
+        clientId,
+        quotaProject: "bob-colab-proj",
+      }),
+    ).rejects.toMatchObject({
+      data: { needsClientId: true, needsClientSecret: true },
+    });
+
+    // 3. Alice connects Google Colab reusing her own saved Google secret + quotaProject.
+    const colabSignIn = await remote.addOrSignIn(alice.user.id, {
+      catalogue: "google_colab",
+      address: "https://colaboratory.googleapis.com/mcp",
+      clientId,
+      quotaProject: "alice-colab-proj",
+    });
+    expect("authorizeUrl" in colabSignIn).toBe(true);
+    if (!("authorizeUrl" in colabSignIn))
+      throw new Error("expected authorizeUrl");
+    const authUrl = new URL(colabSignIn.authorizeUrl);
+    expect(authUrl.origin).toBe("https://accounts.google.com");
+    expect(authUrl.searchParams.get("scope")).toBe(
+      "https://www.googleapis.com/auth/colaboratory",
+    );
+    expect(authUrl.searchParams.get("access_type")).toBe("offline");
+
+    colabSeenHeaders.length = 0;
+    const colabCb = await remote.callback(
+      new Request(consent(colabSignIn.authorizeUrl), {
+        headers: { cookie: `boky_session=${ALICE_SESSION}` },
+      }),
+    );
+    expect(colabCb.status).toBe(200);
+
+    // Connect after callback sent x-goog-user-project header.
+    expect(
+      colabSeenHeaders.some(
+        (h) =>
+          h.method === "tools/list" &&
+          h.headers["x-goog-user-project"] === "alice-colab-proj",
+      ),
+    ).toBe(true);
+
+    const colabServer = remote
+      .list(alice.user.id)
+      .find((s) => s.catalogueId === "google_colab");
+    expect(colabServer?.quotaProject).toBe("alice-colab-proj");
+    expect(colabServer?.hasClientSecret).toBe(true);
+    expect(colabServer?.toolCount).toBe(10);
+
+    // Verify tool risk & locking classification.
+    const byName = new Map((colabServer?.tools ?? []).map((t) => [t.name, t]));
+    expect(byName.get("mcp_gcolab_get_subscription")?.risk).toBe("read");
+    expect(byName.get("mcp_gcolab_list_runtime_specs")?.risk).toBe("read");
+    expect(byName.get("mcp_gcolab_list_sessions")?.risk).toBe("read");
+    // Proxy-token-returning runtime tools default to write (ask first), not auto-read.
+    expect(byName.get("mcp_gcolab_list_runtimes")?.risk).toBe("write");
+    expect(byName.get("mcp_gcolab_get_runtime")?.risk).toBe("write");
+    // Execution and lifecycle mutation tools are locked as write.
+    for (const lockedTool of [
+      "mcp_gcolab_create_runtime",
+      "mcp_gcolab_delete_runtime",
+      "mcp_gcolab_create_session",
+      "mcp_gcolab_delete_session",
+      "mcp_gcolab_execute_code",
+    ]) {
+      expect(byName.get(lockedTool)?.risk).toBe("write");
+      expect(byName.get(lockedTool)?.locked).toBe(true);
+      const tried = await remote.setRisk(
+        alice.user.id,
+        colabServer?.id as string,
+        lockedTool,
+        "read",
+      );
+      expect(tried.risk).toBe("write");
+      expect(tried.locked).toBe(true);
+    }
+
+    // 4. Disconnecting Gmail does NOT break Colab's independent sealed secret copy.
+    expect(remote.remove(alice.user.id, gmailServer?.id as string)).toBe(true);
+
+    // 5. Running a Colab tool marks source as "mcp", sends x-goog-user-project, and survives 401 refresh.
+    const allTools = remote.toolsFor(alice.user.id);
+    const listSpecsTool = allTools.find(
+      (t) => t.def.spec.name === "mcp_gcolab_list_runtime_specs",
+    );
+    const execTool = allTools.find(
+      (t) => t.def.spec.name === "mcp_gcolab_execute_code",
+    );
+    expect(listSpecsTool?.source).toBe("mcp");
+    expect(execTool?.source).toBe("mcp");
+    expect(execTool?.def.spec.risk).toBe("write");
+
+    colabAccess = "colab_force_refresh_once";
+    const result = await listSpecsTool?.run(
+      {},
+      {
+        userId: alice.user.id,
+        bot: alice.bot,
+        tainted: false,
+        signal: new AbortController().signal,
+      },
+    );
+    expect(result?.status).toBe("ok");
+    if (result?.status === "ok") {
+      expect(result.output).toContain("quota=alice-colab-proj");
+      expect(result.output).toContain("tool=list_runtime_specs");
+    }
+
+    // 6. Re-signing in without quotaProject preserves it; passing null clears it.
+    const keepReAuth = await remote.signIn(alice.user.id, {
+      id: colabServer?.id as NonNullable<typeof colabServer>["id"],
+    });
+    expect(
+      (
+        await remote.callback(
+          new Request(consent(keepReAuth.authorizeUrl), {
+            headers: { cookie: `boky_session=${ALICE_SESSION}` },
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      remote.list(alice.user.id).find((s) => s.catalogueId === "google_colab")
+        ?.quotaProject,
+    ).toBe("alice-colab-proj");
+
+    const clearReAuth = await remote.signIn(alice.user.id, {
+      id: colabServer?.id as NonNullable<typeof colabServer>["id"],
+      quotaProject: null,
+    });
+    expect(
+      (
+        await remote.callback(
+          new Request(consent(clearReAuth.authorizeUrl), {
+            headers: { cookie: `boky_session=${ALICE_SESSION}` },
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      remote.list(alice.user.id).find((s) => s.catalogueId === "google_colab")
+        ?.quotaProject,
+    ).toBeUndefined();
+
     expect(logs.join("\n")).not.toContain(clientSecret);
   });
 });

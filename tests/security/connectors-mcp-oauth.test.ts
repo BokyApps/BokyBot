@@ -666,4 +666,39 @@ describe("Google Workspace & static confidential OAuth security invariants", () 
     ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
     expect(h.fake.requests).toEqual([]);
   });
+
+  test("google_colab refuses non-Colab endpoints and CRLF/header-injecting quotaProject values before any network call", async () => {
+    const h = setup();
+    for (const badAddress of [
+      "https://evil.example.com/mcp",
+      "https://gmailmcp.googleapis.com/mcp/v1",
+      "http://colaboratory.googleapis.com/mcp",
+    ]) {
+      await expect(
+        h.remote.signIn(h.alice.user.id, {
+          catalogue: "google_colab",
+          address: badAddress,
+          clientId: CLIENT_ID,
+          clientSecret: CLIENT_SECRET,
+        }),
+      ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+    }
+    for (const badQuota of [
+      "proj\r\nX-Injected: 1",
+      "proj\nEvil: true",
+      "UPPER-PROJ",
+      "short",
+    ]) {
+      await expect(
+        h.remote.signIn(h.alice.user.id, {
+          catalogue: "google_colab",
+          address: "https://colaboratory.googleapis.com/mcp",
+          clientId: CLIENT_ID,
+          clientSecret: CLIENT_SECRET,
+          quotaProject: badQuota,
+        }),
+      ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+    }
+    expect(h.fake.requests).toEqual([]);
+  });
 });

@@ -1,7 +1,7 @@
 ---
 title: "Connectors"
 summary: "Connect your own email account, calendar, BokyDo, any MCP server and — optionally — a thousand apps through Composio, so your bots can search, read, send and reply without ever seeing your password"
-updated: "2026-12-16"
+updated: "2027-01-01"
 sources: []
 ---
 # Connectors
@@ -188,9 +188,11 @@ If the tile ever says **Sign in again** (you signed out of BokyDo, revoked the a
 sign-in went unused for 30 days), press it and allow BokyBot once more. Bots can't use that
 connection until you do; nothing else is lost.
 
-## Google Workspace (Official MCP)
+## Google Workspace & Colab (Official MCP)
 
-BokyBot includes ready-made presets for Google's six official Workspace MCP servers under **MCP servers**: **Google Gmail**, **Google Calendar**, **Google Drive**, **Google Docs**, **Google Sheets**, and **Google Tasks**. Google requires AI agents to use these official MCP servers starting February 1, 2027.
+BokyBot includes ready-made presets under **MCP servers** for Google's six official Workspace MCP servers (**Google Gmail**, **Google Calendar**, **Google Drive**, **Google Docs**, **Google Sheets**, and **Google Tasks**) plus Google's official hosted **Google Colab** MCP server (`https://colaboratory.googleapis.com/mcp`). Google requires AI agents to use the official Workspace MCP servers starting February 1, 2027.
+
+### Google Workspace presets
 
 1. Open Google Cloud Console → **APIs & Services → Credentials** and create an OAuth 2.0 **Web application** client.
 2. Enable **“Use this client for an AI-powered agent”** (Personal Mode on Google's free Standard Tier — up to 5,000 requests/day).
@@ -198,7 +200,19 @@ BokyBot includes ready-made presets for Google's six official Workspace MCP serv
 4. Enable the matching Google Workspace MCP server (for example `gmailmcp.googleapis.com`) in your Google Cloud project.
 5. Paste your **Client ID** and **Client Secret** into the preset tile and press **Sign in with Google**.
 
-Your Client Secret and OAuth tokens are encrypted in your [[bokybot-vault]] and never shown again. Google's Workspace AI Tools rules cap derived memory at 30 days; disconnecting a Google connector automatically purges its cached tool outputs and vault secrets.
+### Google Colab preset
+
+**Google Colab** lets your bots check your Colab tier and GPU/TPU availability, manage cloud runtimes and Jupyter sessions, and run Python code headlessly on Google Colab through `https://colaboratory.googleapis.com/mcp`.
+
+1. Open Google Cloud Console → **APIs & Services → Credentials** and create (or reuse) an OAuth 2.0 **Web application** client with BokyBot's **Redirect URI** listed under **Authorized redirect URIs**.
+2. Enable the Google Colab API (`colaboratory.googleapis.com`) in your Google Cloud project and ensure your Google account has the **MCP Tool User** role (`roles/mcp.toolUser`) or project owner/editor access.
+3. Paste your **Client ID** and **Client Secret** (if you already connected another official Google preset with the same Client ID, you can leave Client Secret blank to reuse your saved secret), optionally enter your **Google Cloud Quota Project ID** (sent in the `x-goog-user-project` header for quota and billing attribution), and press **Sign in with Google**.
+
+Colab runtime creation, runtime/session deletion, and Python code execution (`execute_code`) are locked as writes and **always ask for approval first** — they never run silently on untrusted runs or on shared bots. All Colab tool outputs are marked externally tainted, and disconnecting purges cached Colab tool outputs and vault secrets automatically.
+
+If you prefer bridging a bot to an open Colab tab in your desktop browser, Google also publishes the open-source local `googlecolab/colab-mcp` (Apache-2.0) stdio server (`uvx git+https://github.com/googlecolab/colab-mcp`), which can be configured on a connected desktop device in its local `mcp.json`.
+
+Your Client Secret and OAuth tokens are encrypted in your [[bokybot-vault]] and never shown again. Google's Workspace AI Tools rules cap derived memory at 30 days; disconnecting any Google connector automatically purges its cached tool outputs and vault secrets.
 
 ## Add an MCP server by address
 

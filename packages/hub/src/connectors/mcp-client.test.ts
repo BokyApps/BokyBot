@@ -351,4 +351,114 @@ describe("Sol's review of #504: an SSE answer on a stream that stays open", () =
       createMcpClient({ authHeader: "x-bad: injected\r\n" }),
     ).toThrow(/invalid authHeader/);
   });
+
+  test("sends validated x-goog-user-project header on connect and callTool when quotaProject is set", async () => {
+    const seenHeaders: Array<Record<string, string>> = [];
+    const client = createMcpClient({
+      lookup: publicLookup,
+      fetch: async (_url, init) => {
+        const headers = (init.headers ?? {}) as Record<string, string>;
+        seenHeaders.push(headers);
+        const body = JSON.parse(String(init.body)) as {
+          id?: number;
+          method: string;
+        };
+        if (body.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              protocolVersion: "2025-11-25",
+              capabilities: { tools: {} },
+              serverInfo: { name: "StatelessServer", version: "ESF" },
+            },
+          });
+        }
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (body.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: "list_runtime_specs",
+                  inputSchema: { type: "object" },
+                },
+              ],
+            },
+          });
+        }
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { content: [{ type: "text", text: "ok" }] },
+        });
+      },
+    });
+
+    await client.connect("https://colaboratory.googleapis.com/mcp", TOKEN, {
+      quotaProject: "my-colab-proj-123",
+    });
+    expect(seenHeaders.length).toBeGreaterThanOrEqual(2);
+    for (const headers of seenHeaders) {
+      expect(headers["x-goog-user-project"]).toBe("my-colab-proj-123");
+    }
+
+    seenHeaders.length = 0;
+    const called = await client.callTool(
+      "https://colaboratory.googleapis.com/mcp",
+      TOKEN,
+      "list_runtime_specs",
+      {},
+      { quotaProject: "my-colab-proj-123" },
+    );
+    expect(called.text).toBe("ok");
+    expect(seenHeaders.length).toBeGreaterThanOrEqual(2);
+    for (const headers of seenHeaders) {
+      expect(headers["x-goog-user-project"]).toBe("my-colab-proj-123");
+    }
+  });
+
+  test("refuses malformed or header-injecting quotaProject values before any network call", async () => {
+    let calls = 0;
+    const client = createMcpClient({
+      lookup: publicLookup,
+      fetch: async () => {
+        calls += 1;
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+
+    for (const bad of [
+      "",
+      "short",
+      "My-Upper-Proj",
+      "-leading-hyphen",
+      "trailing-hyphen-",
+      "1starts-with-digit",
+      "has spaces-123",
+      "valid-proj\r\nX-Injected: 1",
+      "valid-proj\nEvil: true",
+      `a${"b".repeat(30)}`,
+    ]) {
+      await expect(
+        client.connect("https://colaboratory.googleapis.com/mcp", TOKEN, {
+          quotaProject: bad,
+        }),
+      ).rejects.toMatchObject({ kind: "invalid" });
+      await expect(
+        client.callTool(
+          "https://colaboratory.googleapis.com/mcp",
+          TOKEN,
+          "list_runtime_specs",
+          {},
+          { quotaProject: bad },
+        ),
+      ).rejects.toMatchObject({ kind: "invalid" });
+    }
+    expect(calls).toBe(0);
+  });
 });

@@ -391,8 +391,24 @@ export const McpCatalogueId = z.enum([
   "google_docs",
   "google_sheets",
   "google_tasks",
+  "google_colab",
 ]);
 export type McpCatalogueId = z.infer<typeof McpCatalogueId>;
+
+/**
+ * Official Google Cloud Project ID format (`x-goog-user-project` header):
+ * 6–30 lowercase ASCII letters, digits, or hyphens, starting with a letter and ending with
+ * a letter or digit. Rejects whitespace, control characters, CRLF, and header injection.
+ */
+export const GCP_PROJECT_ID_RE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
+export const GcpProjectId = z
+  .string()
+  .trim()
+  .regex(
+    GCP_PROJECT_ID_RE,
+    "Google Cloud Project ID must be 6–30 lowercase letters, digits, or hyphens, starting with a letter and ending with a letter or digit.",
+  );
+export type GcpProjectId = z.infer<typeof GcpProjectId>;
 
 /**
  * Fixed `McpServerName`-compatible slugs (`^[a-z][a-z0-9]{0,15}$`) for built-in MCP
@@ -409,9 +425,10 @@ export const MCP_CATALOGUE_SLUGS: Readonly<
   google_docs: "gdocs",
   google_sheets: "gsheets",
   google_tasks: "gtasks",
+  google_colab: "gcolab",
 };
 
-/** True for official Google Workspace MCP catalogue presets. */
+/** True for official Google MCP catalogue presets (Workspace and Colab). */
 export function isGoogleMcpCatalogue(id: McpCatalogueId): boolean {
   return id.startsWith("google_");
 }
@@ -435,6 +452,8 @@ export const McpConnectorView = z.object({
   clientId: z.string().min(1).max(256).optional(),
   /** True when a confidential OAuth client secret is sealed in the Secret Vault. */
   hasClientSecret: z.boolean().optional(),
+  /** Optional Google Cloud Quota Project ID sent via `x-goog-user-project` (non-secret). */
+  quotaProject: GcpProjectId.optional(),
   /** Why the last refresh failed, in plain words; never a token. */
   lastError: z.string().min(1).max(300).optional(),
   /** The tools a bot may be offered, at most 128. */
@@ -477,6 +496,8 @@ export const McpCatalogueEntry = z.object({
   confidentialClient: z.boolean().optional(),
   /** True when authorization should request offline refresh tokens (`access_type=offline`). */
   offlineAccess: z.boolean().optional(),
+  /** True when this preset supports a Google Cloud Quota Project ID (`x-goog-user-project`). */
+  quotaProject: z.boolean().optional(),
   /** Curated default OAuth scopes preferred over requesting every `scopes_supported` entry. */
   defaultScopes: z.array(z.string().min(1).max(160)).max(32).optional(),
   /** Plain-English setup instructions shown in the preset's connect form. */
@@ -506,6 +527,7 @@ export const McpConnectorAddParams = z.object({
   token: z.string().min(1).max(4096).optional(),
   clientId: z.string().trim().min(1).max(256).optional(),
   clientSecret: z.string().min(1).max(4096).optional(),
+  quotaProject: GcpProjectId.optional(),
 });
 export type McpConnectorAddParams = z.infer<typeof McpConnectorAddParams>;
 
@@ -513,7 +535,8 @@ export type McpConnectorAddParams = z.infer<typeof McpConnectorAddParams>;
  * CN-01b: start signing in to a remote MCP server. Either a new server (`catalogue` and
  * `address`, exactly as the tile asked) or a saved one (`id`, from its "Sign in again"
  * button). `clientId` and `clientSecret` supply static OAuth credentials for servers
- * without dynamic registration or requiring confidential clients.
+ * without dynamic registration or requiring confidential clients. `quotaProject` sets or
+ * clears (`null`) the optional Google Cloud Quota Project ID (`x-goog-user-project`).
  */
 export const McpSignInParams = z.object({
   id: ConnectorId.optional(),
@@ -521,6 +544,7 @@ export const McpSignInParams = z.object({
   address: z.string().trim().min(1).max(2048).optional(),
   clientId: z.string().trim().min(1).max(256).optional(),
   clientSecret: z.string().min(1).max(4096).optional(),
+  quotaProject: GcpProjectId.nullable().optional(),
 });
 export type McpSignInParams = z.infer<typeof McpSignInParams>;
 

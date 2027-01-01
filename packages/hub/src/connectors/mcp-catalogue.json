@@ -229,6 +229,33 @@
       "reads": ["list_task_lists", "list_tasks", "get_task"]
     },
     {
+      "id": "google_colab",
+      "name": "Google Colab",
+      "icon": "🟠",
+      "badge": "Official Google MCP",
+      "blurb": "Run Python code and notebooks on Google Colab cloud CPUs, GPUs, and TPUs through Google's official Colab MCP server.",
+      "defaultAddress": "https://colaboratory.googleapis.com/mcp",
+      "addressLabel": "Google Colab MCP endpoint",
+      "addressHint": "https://colaboratory.googleapis.com/mcp",
+      "tokenLabel": "OAuth Client Secret",
+      "tokenRequired": false,
+      "signIn": true,
+      "oauthOnly": true,
+      "confidentialClient": true,
+      "offlineAccess": true,
+      "quotaProject": true,
+      "defaultScopes": ["https://www.googleapis.com/auth/colaboratory"],
+      "setupUrl": "https://console.cloud.google.com/apis/credentials",
+      "setupSteps": [
+        "Open Google Cloud Console → APIs & Services → Credentials and create (or reuse) an OAuth 2.0 Web application client.",
+        "Copy BokyBot's Redirect URI below and add it under Authorized redirect URIs on that client.",
+        "Enable the Google Colab API (colaboratory.googleapis.com) in your Google Cloud project and grant your account the MCP Tool User role (roles/mcp.toolUser) or project editor/owner access.",
+        "Paste your Client ID, Client Secret, and optional Google Cloud Quota Project ID below, then click Sign in with Google."
+      ],
+      "retentionNote": "Colab runtimes and code execution always ask for approval first. Disconnecting purges cached Google Colab tool outputs and vault secrets automatically.",
+      "reads": ["get_subscription", "list_runtime_specs", "list_sessions"]
+    },
+    {
       "id": "custom",
       "name": "Add an MCP server by address",
       "icon": "🔌",

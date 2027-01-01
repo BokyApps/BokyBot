@@ -17,7 +17,16 @@ import {
   DeviceId,
   DevicePolicy,
   defaultDevicePolicy,
+  GCP_PROJECT_ID_RE,
+  GcpProjectId,
+  isGoogleMcpCatalogue,
   MAX_GROUP_BOTS,
+  MCP_CATALOGUE_SLUGS,
+  McpCatalogueEntry,
+  McpCatalogueId,
+  McpConnectorAddParams,
+  McpConnectorView,
+  McpSignInParams,
   Message,
   MessageReply,
   modeSafetyPreset,
@@ -630,5 +639,96 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
         owner: "../etc",
       }).success,
     ).toBe(false);
+  });
+});
+
+describe("Google Colab MCP protocol schema and GcpProjectId validation", () => {
+  test("recognizes google_colab catalogue preset and fixed gcolab slug", () => {
+    expect(McpCatalogueId.parse("google_colab")).toBe("google_colab");
+    expect(MCP_CATALOGUE_SLUGS.google_colab).toBe("gcolab");
+    expect(isGoogleMcpCatalogue("google_colab")).toBe(true);
+  });
+
+  test("GcpProjectId accepts valid GCP project IDs and rejects invalid or header-injecting values", () => {
+    for (const ok of [
+      "a12345",
+      "my-colab-project",
+      "colab-gpu-2027",
+      `p${"a1-".repeat(9)}a1`,
+    ]) {
+      expect(GCP_PROJECT_ID_RE.test(ok)).toBe(true);
+      expect(GcpProjectId.parse(`  ${ok}  `)).toBe(ok);
+    }
+
+    for (const bad of [
+      "",
+      "short",
+      "My-Upper-Project",
+      "1starts-with-digit",
+      "-leading-hyphen",
+      "trailing-hyphen-",
+      "has spaces-123",
+      "has_underscore",
+      "valid-proj\r\nX-Evil: 1",
+      "valid-proj\nInjected: yes",
+      `a${"b".repeat(30)}`,
+    ]) {
+      expect(GCP_PROJECT_ID_RE.test(bad)).toBe(false);
+      expect(GcpProjectId.safeParse(bad).success).toBe(false);
+    }
+  });
+
+  test("MCP connector params and views accept optional validated quotaProject (and null to clear on signIn)", () => {
+    expect(
+      McpConnectorAddParams.parse({
+        catalogue: "google_colab",
+        address: "https://colaboratory.googleapis.com/mcp",
+        clientId: "123.apps.googleusercontent.com",
+        clientSecret: "sec-value",
+        quotaProject: "my-colab-proj",
+      }).quotaProject,
+    ).toBe("my-colab-proj");
+
+    expect(
+      McpSignInParams.parse({
+        id: newId("connector"),
+        quotaProject: null,
+      }).quotaProject,
+    ).toBeNull();
+
+    expect(
+      McpSignInParams.safeParse({
+        catalogue: "google_colab",
+        quotaProject: "bad\r\nHeader: 1",
+      }).success,
+    ).toBe(false);
+
+    const view = McpConnectorView.parse({
+      id: newId("connector"),
+      catalogueId: "google_colab",
+      name: "Google Colab",
+      address: "https://colaboratory.googleapis.com/mcp",
+      toolCount: 10,
+      status: "connected",
+      clientId: "123.apps.googleusercontent.com",
+      hasClientSecret: true,
+      quotaProject: "my-colab-proj",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    expect(view.quotaProject).toBe("my-colab-proj");
+
+    const entry = McpCatalogueEntry.parse({
+      id: "google_colab",
+      name: "Google Colab",
+      icon: "🟠",
+      blurb: "Run Python on Colab GPUs.",
+      defaultAddress: "https://colaboratory.googleapis.com/mcp",
+      addressLabel: "Google Colab MCP endpoint",
+      tokenLabel: "OAuth Client Secret",
+      tokenRequired: false,
+      quotaProject: true,
+    });
+    expect(entry.quotaProject).toBe(true);
   });
 });

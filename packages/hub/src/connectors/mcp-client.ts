@@ -2,7 +2,7 @@
  * CN-01a: Streamable HTTP MCP client (`initialize`, `tools/list`, `tools/call`).
  * Pinned HTTPS egress, no redirects, capped JSON/SSE responses, fixed-sentence errors.
  */
-import type { McpCatalogueId } from "@bokybot/protocol";
+import { GCP_PROJECT_ID_RE, type McpCatalogueId } from "@bokybot/protocol";
 import { z } from "zod";
 import { type PinnedFetch, pinnedFetch } from "../net/egress.ts";
 import { defaultLookup, type Lookup } from "../providers/hosts.ts";
@@ -108,15 +108,36 @@ export interface McpAuthProbe {
   resourceMetadata: string | null;
 }
 
+export interface McpRequestOptions {
+  /** Validated Google Cloud Project ID sent via the `x-goog-user-project` header. */
+  quotaProject?: string;
+}
+
 export interface McpClient {
-  connect(url: string, token?: string): Promise<McpSession>;
+  connect(
+    url: string,
+    token?: string,
+    opts?: McpRequestOptions,
+  ): Promise<McpSession>;
   probeAuth(url: string): Promise<McpAuthProbe>;
   callTool(
     url: string,
     token: string | undefined,
     name: string,
     args: Record<string, unknown>,
+    opts?: McpRequestOptions,
   ): Promise<McpCallResult>;
+}
+
+/**
+ * Strictly validates a Google Cloud Quota Project ID before emitting it as the
+ * `x-goog-user-project` HTTP header (zero whitespace, control chars, or CRLF injection).
+ */
+export function validateQuotaProject(value: string): string {
+  if (!GCP_PROJECT_ID_RE.test(value)) {
+    throw new McpClientError("invalid");
+  }
+  return value;
 }
 
 const RE_RESOURCE_METADATA =
@@ -334,6 +355,7 @@ interface State {
   url: string;
   host: string;
   token: string | undefined;
+  quotaProject: string | undefined;
   sessionId: string | undefined;
   protocolVersion: McpProtocolVersion | undefined;
   nextId: number;
@@ -446,6 +468,9 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
           ? authHeader === "authorization"
             ? { authorization: `Bearer ${state.token}` }
             : { [authHeader]: state.token }
+          : {}),
+        ...(state.quotaProject !== undefined
+          ? { "x-goog-user-project": state.quotaProject }
           : {}),
         ...(state.sessionId !== undefined
           ? { "mcp-session-id": state.sessionId }
@@ -584,13 +609,22 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
     return out;
   }
 
-  function openState(url: string, token: string | undefined): State {
+  function openState(
+    url: string,
+    token: string | undefined,
+    opts?: McpRequestOptions,
+  ): State {
     const parsed = new URL(url);
     if (parsed.protocol !== "https:") throw new McpClientError("invalid");
+    const quotaProject =
+      opts?.quotaProject !== undefined
+        ? validateQuotaProject(opts.quotaProject)
+        : undefined;
     return {
       url: parsed.href,
       host: bareHost(parsed.hostname),
       token,
+      quotaProject,
       sessionId: undefined,
       protocolVersion: undefined,
       nextId: 1,
@@ -639,8 +673,8 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
 
   return {
     probeAuth,
-    async connect(url, token) {
-      const state = openState(url, token);
+    async connect(url, token, opts) {
+      const state = openState(url, token, opts);
       const initialized = await initialize(state);
       const tools = await listTools(state);
       return {
@@ -652,8 +686,8 @@ export function createMcpClient(options: McpClientOptions = {}): McpClient {
         call: (name, args) => callOn(state, name, args),
       };
     },
-    async callTool(url, token, name, args) {
-      const state = openState(url, token);
+    async callTool(url, token, name, args, opts) {
+      const state = openState(url, token, opts);
       await initialize(state);
       return callOn(state, name, args);
     },

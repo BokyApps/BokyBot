@@ -26,6 +26,7 @@ import {
   type ConnectorId,
   type ConnectorProviderView,
   type ConnectorView,
+  GCP_PROJECT_ID_RE,
   isGoogleMcpCatalogue,
   MCP_CATALOGUE_SLUGS,
   type McpCatalogueEntry,
@@ -2121,6 +2122,56 @@ function BokyDoMark() {
   );
 }
 
+/** Crisp Google Colab-inspired CO ribbon mark, inlined as SVG for light/dark themes. */
+function ColabMark() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 32 32" className="size-5 shrink-0">
+      <rect width="32" height="32" rx="8" fill="#f9ab00" />
+      <path
+        d="M14.5 11.5a4.5 4.5 0 1 0 0 9"
+        fill="none"
+        stroke="#fff"
+        strokeWidth="2.8"
+        strokeLinecap="round"
+      />
+      <circle
+        cx="19.5"
+        cy="16"
+        r="4.5"
+        fill="none"
+        stroke="#e37400"
+        strokeWidth="2.8"
+      />
+      <path
+        d="M19.5 11.5a4.5 4.5 0 0 1 0 9"
+        fill="none"
+        stroke="#fff"
+        strokeWidth="2.8"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+function McpPresetMark({
+  catalogueId,
+  icon,
+}: {
+  catalogueId: McpCatalogueId;
+  icon: string;
+}) {
+  if (catalogueId === "bokydo") return <BokyDoMark />;
+  if (catalogueId === "google_colab") return <ColabMark />;
+  return (
+    <span aria-hidden="true" className="text-xl">
+      {icon}
+    </span>
+  );
+}
+
+const QUOTA_PROJECT_ERROR =
+  "Google Cloud Project ID must be 6–30 lowercase letters, digits, or hyphens, starting with a letter and ending with a letter or digit.";
+
 /**
  * CN-01a/CN-03: the MCP servers under Connectors. BokyDo is one tile; "Add an MCP server
  * by address" is the power-user one. Both ask only what a person knows (the address, and
@@ -2184,6 +2235,7 @@ function McpServers({
   const [token, setToken] = useState("");
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
+  const [quotaProject, setQuotaProject] = useState("");
   /** CN-01b: the form wants a token or a client id because the server said so. */
   const [wants, setWants] = useState<"none" | "token" | "client_id">("none");
   const [wantsClientSecret, setWantsClientSecret] = useState(false);
@@ -2194,6 +2246,7 @@ function McpServers({
   );
   const [editClientId, setEditClientId] = useState("");
   const [editClientSecret, setEditClientSecret] = useState("");
+  const [editQuotaProject, setEditQuotaProject] = useState("");
   /** CN-01b: a sign-in is open in another tab; the event clears this. */
   const [waiting, setWaiting] = useState(false);
   const [confirming, setConfirming] = useState<ConnectorId | null>(null);
@@ -2258,6 +2311,7 @@ function McpServers({
       setEditingCredsId(null);
       setEditClientId("");
       setEditClientSecret("");
+      setEditQuotaProject("");
       read();
     });
     return () => stop?.();
@@ -2320,6 +2374,7 @@ function McpServers({
     setToken("");
     setClientId("");
     setClientSecret("");
+    setQuotaProject("");
     setWants("none");
     setWantsClientSecret(false);
     setShowCustomOauth(false);
@@ -2338,8 +2393,17 @@ function McpServers({
     }
   };
 
-  /** OAuth sign-in flow (BokyDo, Google Workspace presets, or custom static OAuth). */
+  /** OAuth sign-in flow (BokyDo, official Google presets, or custom static OAuth). */
   const signIn = async (entry: McpCatalogueEntry) => {
+    const trimmedQuota = quotaProject.trim();
+    if (
+      entry.quotaProject === true &&
+      trimmedQuota !== "" &&
+      !GCP_PROJECT_ID_RE.test(trimmedQuota)
+    ) {
+      setError(QUOTA_PROJECT_ERROR);
+      return;
+    }
     setBusy(true);
     setError(undefined);
     try {
@@ -2356,6 +2420,9 @@ function McpServers({
           ? { clientId: trimmedClientId }
           : {}),
         ...(includeClientCreds && clientSecret !== "" ? { clientSecret } : {}),
+        ...(entry.quotaProject === true && trimmedQuota !== ""
+          ? { quotaProject: trimmedQuota }
+          : {}),
       });
       if (openSignIn(result.authorizeUrl)) closeForm();
     } catch (reason) {
@@ -2413,8 +2480,23 @@ function McpServers({
   /** The connected tile's "Sign in again": reuses saved OAuth credentials unless updated. */
   const reconnect = async (
     id: ConnectorId,
-    creds?: { clientId?: string; clientSecret?: string },
+    creds?: {
+      clientId?: string;
+      clientSecret?: string;
+      quotaProject?: string | null;
+    },
   ) => {
+    const rawQuota = creds?.quotaProject;
+    const trimmedQuota =
+      typeof rawQuota === "string" ? rawQuota.trim() : rawQuota;
+    if (
+      typeof trimmedQuota === "string" &&
+      trimmedQuota !== "" &&
+      !GCP_PROJECT_ID_RE.test(trimmedQuota)
+    ) {
+      setError(QUOTA_PROJECT_ERROR);
+      return;
+    }
     setBusy(true);
     setError(undefined);
     try {
@@ -2427,11 +2509,17 @@ function McpServers({
         ...(creds?.clientSecret !== undefined && creds.clientSecret !== ""
           ? { clientSecret: creds.clientSecret }
           : {}),
+        ...(trimmedQuota === null
+          ? { quotaProject: null }
+          : typeof trimmedQuota === "string" && trimmedQuota !== ""
+            ? { quotaProject: trimmedQuota }
+            : {}),
       });
       if (openSignIn(result.authorizeUrl)) {
         setEditingCredsId(null);
         setEditClientId("");
         setEditClientSecret("");
+        setEditQuotaProject("");
       }
     } catch (reason) {
       setError(readProblem(reason, "the sign-in couldn't be started"));
@@ -2516,7 +2604,10 @@ function McpServers({
       <div className="flex flex-col gap-1 rounded-card border border-border bg-bg/60 p-2 text-xs">
         <span className="font-medium text-fg">Hub Redirect URI</span>
         <div className="flex flex-wrap items-center gap-2">
-          <code className="min-w-0 flex-1 break-all text-[11px] text-muted">
+          <code
+            dir="ltr"
+            className="min-w-0 flex-1 break-all text-[11px] text-muted"
+          >
             {visible(data.redirectUri)}
           </code>
           <button
@@ -2541,6 +2632,8 @@ function McpServers({
     const signedOut = server.status === "needs_sign_in";
     const isConfidential =
       server.hasClientSecret === true || entry?.confidentialClient === true;
+    const supportsQuota =
+      entry?.quotaProject === true || server.quotaProject !== undefined;
     const isEditingCreds = editingCredsId === server.id;
     return (
       <article
@@ -2549,13 +2642,10 @@ function McpServers({
         className="flex min-w-0 flex-col rounded-card border border-border bg-card p-4"
       >
         <div className="flex flex-wrap items-center gap-2">
-          {server.catalogueId === "bokydo" ? (
-            <BokyDoMark />
-          ) : (
-            <span aria-hidden="true" className="text-xl">
-              {entry?.icon ?? "🔌"}
-            </span>
-          )}
+          <McpPresetMark
+            catalogueId={server.catalogueId}
+            icon={entry?.icon ?? "🔌"}
+          />
           <h3 className="min-w-0 text-sm font-semibold">
             {visible(server.name)}
           </h3>
@@ -2567,8 +2657,13 @@ function McpServers({
         </div>
         <p className="mt-1 break-all text-xs text-muted">
           {signedOut ? "Signed out of " : "Connected to "}
-          {visible(server.address)}
+          <span dir="ltr">{visible(server.address)}</span>
         </p>
+        {server.quotaProject !== undefined ? (
+          <p className="break-all text-xs text-muted">
+            Quota project: <code dir="ltr">{visible(server.quotaProject)}</code>
+          </p>
+        ) : null}
         {signedOut ? (
           <p className="text-xs text-danger">
             {visible(
@@ -2642,10 +2737,21 @@ function McpServers({
               className="mt-3 flex flex-col gap-2 rounded-card border border-border bg-bg/60 p-3"
               onSubmit={(event) => {
                 event.preventDefault();
+                const trimmedEditQuota = editQuotaProject.trim();
+                const quotaUpdate = supportsQuota
+                  ? trimmedEditQuota !== ""
+                    ? trimmedEditQuota
+                    : server.quotaProject !== undefined
+                      ? null
+                      : undefined
+                  : undefined;
                 void reconnect(server.id, {
                   clientId: editClientId,
                   ...(editClientSecret !== ""
                     ? { clientSecret: editClientSecret }
+                    : {}),
+                  ...(quotaUpdate !== undefined
+                    ? { quotaProject: quotaUpdate }
                     : {}),
                 });
               }}
@@ -2654,6 +2760,7 @@ function McpServers({
                 <span className="text-xs text-muted">OAuth Client ID</span>
                 <input
                   type="text"
+                  dir="ltr"
                   required
                   value={editClientId}
                   autoComplete="off"
@@ -2685,6 +2792,25 @@ function McpServers({
                   className={inputClass}
                 />
               </label>
+              {supportsQuota ? (
+                <label className={labelClass}>
+                  <span className="text-xs text-muted">
+                    Google Cloud Quota Project ID (optional)
+                  </span>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={editQuotaProject}
+                    placeholder="my-gcp-project-id"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    spellCheck={false}
+                    onChange={(e) => setEditQuotaProject(e.currentTarget.value)}
+                    className={inputClass}
+                  />
+                </label>
+              ) : null}
               <div className="flex flex-wrap gap-2">
                 <button type="submit" disabled={busy} className={primaryClass}>
                   {busy ? "Opening…" : "Save & Sign in"}
@@ -2696,6 +2822,7 @@ function McpServers({
                     setEditingCredsId(null);
                     setEditClientId("");
                     setEditClientSecret("");
+                    setEditQuotaProject("");
                   }}
                   className={quietClass}
                 >
@@ -2711,6 +2838,7 @@ function McpServers({
                 setEditingCredsId(server.id);
                 setEditClientId(server.clientId ?? "");
                 setEditClientSecret("");
+                setEditQuotaProject(server.quotaProject ?? "");
               }}
               className="mt-2 self-start text-xs text-muted underline"
             >
@@ -2772,6 +2900,13 @@ function McpServers({
     );
   };
 
+  const savedGoogleClient = data?.servers.find(
+    (s) =>
+      isGoogleMcpCatalogue(s.catalogueId) &&
+      s.hasClientSecret === true &&
+      s.clientId !== undefined,
+  );
+
   const formTile = (entry: McpCatalogueEntry) => {
     const open = form === entry.id;
     const isGoogle = isGoogleMcpCatalogue(entry.id);
@@ -2781,6 +2916,15 @@ function McpServers({
       isConfidentialPreset ||
       wants === "client_id" ||
       (entry.id === "custom" && showCustomOauth);
+    const canReuseGoogleSecret =
+      isGoogle &&
+      clientId.trim() !== "" &&
+      data?.servers.some(
+        (s) =>
+          isGoogleMcpCatalogue(s.catalogueId) &&
+          s.hasClientSecret === true &&
+          s.clientId === clientId.trim(),
+      ) === true;
     const setupHref = externalUrl(entry.setupUrl);
     return (
       <article
@@ -2789,14 +2933,10 @@ function McpServers({
         className="flex min-w-0 flex-col rounded-card border border-border bg-card p-4"
       >
         <div className="flex flex-wrap items-center gap-2">
-          {entry.id === "bokydo" ? (
-            <BokyDoMark />
-          ) : (
-            <span aria-hidden="true" className="text-xl">
-              {entry.icon}
-            </span>
-          )}
-          <h3 className="text-sm font-semibold">{visible(entry.name)}</h3>
+          <McpPresetMark catalogueId={entry.id} icon={entry.icon} />
+          <h3 className="min-w-0 text-sm font-semibold">
+            {visible(entry.name)}
+          </h3>
           {entry.badge !== undefined ? (
             <span className="rounded-card border border-border px-1.5 py-0.5 text-[10px] uppercase text-muted">
               {visible(entry.badge)}
@@ -2820,7 +2960,9 @@ function McpServers({
               <div className="flex flex-col gap-1.5 rounded-card border border-border bg-bg/60 p-3 text-xs text-muted">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium text-fg">
-                    Personal Mode setup
+                    {entry.id === "google_colab"
+                      ? "Google Colab setup"
+                      : "Personal Mode setup"}
                   </span>
                   {setupHref !== undefined ? (
                     <a
@@ -2845,13 +2987,14 @@ function McpServers({
 
             {entry.defaultAddress !== undefined ? (
               <p className="break-all text-xs text-muted">
-                Endpoint: <code>{visible(entry.defaultAddress)}</code>
+                Endpoint: <code dir="ltr">{visible(entry.defaultAddress)}</code>
               </p>
             ) : (
               <label className={labelClass}>
                 <span className="text-xs text-muted">{entry.addressLabel}</span>
                 <input
                   type="url"
+                  dir="ltr"
                   required
                   value={address}
                   placeholder={entry.addressHint}
@@ -2900,6 +3043,7 @@ function McpServers({
                   <span className="text-xs text-muted">Client ID</span>
                   <input
                     type="text"
+                    dir="ltr"
                     required
                     value={clientId}
                     placeholder={
@@ -2916,15 +3060,24 @@ function McpServers({
                 <label className={labelClass}>
                   <span className="text-xs text-muted">
                     Client Secret
-                    {isConfidentialPreset || wantsClientSecret
-                      ? ""
-                      : " (optional)"}
+                    {canReuseGoogleSecret
+                      ? " (leave blank to reuse saved)"
+                      : isConfidentialPreset || wantsClientSecret
+                        ? ""
+                        : " (optional)"}
                   </span>
                   <input
                     type="password"
-                    required={isConfidentialPreset || wantsClientSecret}
+                    required={
+                      (isConfidentialPreset || wantsClientSecret) &&
+                      !canReuseGoogleSecret
+                    }
                     value={clientSecret}
-                    placeholder="Sealed in Secret Vault"
+                    placeholder={
+                      canReuseGoogleSecret
+                        ? "Leave blank to reuse saved Google OAuth secret"
+                        : "Sealed in Secret Vault"
+                    }
                     autoComplete="new-password"
                     autoCorrect="off"
                     autoCapitalize="off"
@@ -2938,6 +3091,31 @@ function McpServers({
                     className={inputClass}
                   />
                 </label>
+                {entry.quotaProject === true ? (
+                  <label className={labelClass}>
+                    <span className="text-xs text-muted">
+                      Google Cloud Quota Project ID (optional)
+                    </span>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={quotaProject}
+                      placeholder="my-gcp-project-id"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                      onChange={(event) =>
+                        setQuotaProject(event.currentTarget.value)
+                      }
+                      className={inputClass}
+                    />
+                    <span className="text-[11px] text-muted">
+                      Sent via the <code dir="ltr">x-goog-user-project</code>{" "}
+                      header for Google Cloud quota and billing attribution.
+                    </span>
+                  </label>
+                ) : null}
                 <Note text="Your Client Secret and OAuth tokens are encrypted in your Secret Vault and never shown again." />
               </>
             ) : null}
@@ -3044,8 +3222,9 @@ function McpServers({
               setForm(entry.id);
               setAddress(entry.defaultAddress ?? "");
               setToken("");
-              setClientId("");
+              setClientId(isGoogle ? (savedGoogleClient?.clientId ?? "") : "");
               setClientSecret("");
+              setQuotaProject("");
               setWants("none");
               setWantsClientSecret(false);
               setShowCustomOauth(false);
@@ -3098,9 +3277,8 @@ function McpServers({
     <section aria-label="MCP servers" className="flex min-w-0 flex-col gap-3">
       <h2 className="text-base font-semibold">MCP servers</h2>
       <p className="text-xs text-muted">
-        Official Google Workspace MCP presets, BokyDo, and any MCP server you
-        add. Each server's tools stay off until you turn them on in a bot's
-        Tools.
+        Official Google MCP presets, BokyDo, and any MCP server you add. Each
+        server's tools stay off until you turn them on in a bot's Tools.
       </p>
       {form === null ? <ErrorLine text={error} /> : null}
       {waiting ? (
@@ -3121,12 +3299,11 @@ function McpServers({
         <div className="mt-2 flex min-w-0 flex-col gap-2">
           <div>
             <h3 className="text-sm font-semibold">
-              Google Workspace (Official MCP)
+              Google Workspace &amp; Colab (Official MCP)
             </h3>
             <p className="text-xs text-muted">
-              Connect Gmail, Calendar, Drive, Docs, Sheets, and Tasks directly
-              through Google's official Workspace MCP servers (Personal Mode,
-              free Standard Tier up to 5,000 req/day).
+              Connect Gmail, Calendar, Drive, Docs, Sheets, Tasks, and Google
+              Colab directly through Google's official MCP servers.
             </p>
           </div>
           <div className="grid min-w-0 gap-4 sm:grid-cols-2">

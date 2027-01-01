@@ -59,6 +59,7 @@ import { v155MultiUserRooms } from "./v155_multi_user_rooms.ts";
 import { v156BotSubtaskGuardrails } from "./v156_bot_subtask_guardrails.ts";
 import { v157SandboxHostDevice } from "./v157_sandbox_host_device.ts";
 import { v158UpstreamModelTransparency } from "./v158_upstream_model_transparency.ts";
+import { v159GoogleColabMcpAndQuotaProject } from "./v159_google_colab_mcp_and_quota_project.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -123,6 +124,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v156BotSubtaskGuardrails,
   v157SandboxHostDevice,
   v158UpstreamModelTransparency,
+  v159GoogleColabMcpAndQuotaProject,
 ];
 
 export const MIGRATIONS: readonly Migration[] = [

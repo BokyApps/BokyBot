@@ -17,6 +17,13 @@ describe("Google Workspace detection helpers", () => {
   test("isGoogleMcpConnector identifies Google presets and Google API hosts only", () => {
     expect(isGoogleMcpConnector({ catalogueId: "google_gmail" })).toBe(true);
     expect(isGoogleMcpConnector({ catalogueId: "google_tasks" })).toBe(true);
+    expect(isGoogleMcpConnector({ catalogueId: "google_colab" })).toBe(true);
+    expect(
+      isGoogleMcpConnector({
+        catalogueId: "custom",
+        host: "colaboratory.googleapis.com",
+      }),
+    ).toBe(true);
     expect(
       isGoogleMcpConnector({
         catalogueId: "custom",
