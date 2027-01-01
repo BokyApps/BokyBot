@@ -3149,7 +3149,7 @@ export function createProjectService(options: TaskServiceOptions) {
                 exhaustedPrimary ||
                 checkInSessionOpenExhausted;
               if (wantBackupFailover) {
-                const failedBrain =
+                const primaryOrOverride =
                   latest.brainOverride ??
                   (assignedBot
                     ? effectivePrimaryBrain(
@@ -3157,14 +3157,22 @@ export function createProjectService(options: TaskServiceOptions) {
                         options.resolvePresetBrain,
                       )
                     : undefined);
-                const triedBrains = failedBrain ? [failedBrain] : undefined;
+                const failedBrain = run.brain ?? primaryOrOverride;
+                const triedBrains: BotBrain[] = [];
+                if (primaryOrOverride) triedBrains.push(primaryOrOverride);
+                if (
+                  failedBrain &&
+                  !sameBotBrain(failedBrain, primaryOrOverride)
+                ) {
+                  triedBrains.push(failedBrain);
+                }
                 const backup =
                   assignedBot && options.resolveBackupBrain
                     ? options.resolveBackupBrain(
                         run.userId,
                         assignedBot,
                         failedBrain,
-                        triedBrains,
+                        triedBrains.length > 0 ? triedBrains : undefined,
                       )
                     : null;
                 if (backup) {

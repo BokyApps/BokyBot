@@ -923,4 +923,72 @@ describe("Interactive AgentLoop in-run failover preserves taint and security pol
 
     await loop.close();
   });
+
+  test("background task fails over immediately to Work Claude backup account on Claude Code 5-hour limit", async () => {
+    const personalClaude: BotBrain = {
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "default",
+      model: "opus",
+      reasoning: "high",
+    };
+    const workClaude: BotBrain = {
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "a-work",
+      model: "opus",
+      reasoning: "high",
+    };
+    const s = setupTaskService({ botBackupBrain: workClaude });
+    s.storage.bots.update(s.owner.user.id, s.owner.bot.id, {
+      brain: personalClaude,
+      backupBrain: workClaude,
+    });
+    try {
+      const task = await s.service.createTask(
+        s.owner.user.id,
+        { kind: "user" },
+        {
+          title: "Scorsese render job",
+          prompt: "Render the updated devlog cut",
+          botId: s.owner.bot.id,
+          sourceConversationId: s.owner.conversation.id,
+        },
+      );
+      const firstRunId = must(task.lastRunId, "firstRunId");
+
+      // Exact live Claude Code 5-hour limit failure string from Hilda.
+      s.finishRun(firstRunId, "failed", {
+        error: {
+          code: "runtime_error",
+          message:
+            "claude-code failed: You've hit your 5-hour limit · resets 4:30pm (UTC) · out of usage credits",
+        },
+      });
+
+      const afterFail = s.service.getTask(
+        s.owner.user.id,
+        { kind: "user" },
+        task.id,
+      );
+      expect(afterFail.state).toBe("working");
+      expect(afterFail.activeBackupBrain).toEqual(workClaude);
+      expect(afterFail.checkinPrompt).toContain(
+        "Switched to backup brain: Claude Code",
+      );
+
+      // Next check-in dispatches with Work Claude override.
+      s.advance(5_500);
+      s.service.tick();
+      await new Promise((r) => setTimeout(r, 15));
+      const call2 = must(s.sentCalls.at(-1), "call2");
+      expect(
+        call2.origin && "task" in call2.origin
+          ? call2.origin.task.brainOverride
+          : undefined,
+      ).toEqual(workClaude);
+    } finally {
+      s.service.stop();
+    }
+  });
 });

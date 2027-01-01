@@ -346,6 +346,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       bot,
       brain,
     );
+  const limits = runtimeLimits({ now });
   const resolveBackupBrain = (
     userId: UserId,
     bot: Bot,
@@ -357,6 +358,8 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
         defaultBackupBrain: () => storage.runtimeSettings.backupBrainRef(),
         isOwner,
         hasRuntime: hasManagedRuntime,
+        isRateLimited: (runtimeId, accountId) =>
+          limits.until(runtimeId, accountId) !== undefined,
         resolvePresetBrain,
         canUseApiBrain: (u, b, brain) =>
           providers.resolveBrainModel(u, b, brain) !== null,
@@ -1049,7 +1052,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
       registry: runtimeRegistry,
       dataDir: config.dataDir,
       folders: botFolders,
-      limits: runtimeLimits({ now }),
+      limits,
     },
     logger,
     now,

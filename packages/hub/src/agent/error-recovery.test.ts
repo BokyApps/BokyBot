@@ -202,6 +202,29 @@ describe("classifyRunError", () => {
       {
         code: "runtime_error",
         message:
+          "claude-code failed: You've hit your 5-hour limit · resets 4:30pm (UTC) · out of usage credits",
+      },
+      {
+        code: "runtime_error",
+        message:
+          "claude-code failed: You've hit your limit · resets 4:30pm (UTC)",
+      },
+      {
+        code: "runtime_error",
+        message: "claude-code failed: You have hit your weekly limit",
+      },
+      {
+        code: "runtime_error",
+        message: "claude-code failed: You're out of extra usage",
+      },
+      {
+        code: "runtime_error",
+        message:
+          "commandcode failed: Command Code credits are exhausted for this plan or window.",
+      },
+      {
+        code: "runtime_error",
+        message:
           "antigravity failed: You have reached your Antigravity quota for this period.",
       },
       {
@@ -693,5 +716,92 @@ describe("resolveBackupBrainCandidate and applyBrainOverride", () => {
         },
       }).category,
     ).toBe("non_retryable");
+  });
+
+  test("keeps token/context limit errors as session_poisoned rather than quota big_error", () => {
+    for (const message of [
+      "reached the maximum token limit for this request",
+      "exceeded the context window limit",
+    ]) {
+      const c = classifyRunError({
+        status: "failed",
+        error: { code: "runtime_error", message },
+      });
+      expect(c.category).toBe("session_poisoned");
+      expect(c.immediateBackupFailover).toBe(false);
+    }
+  });
+
+  test("resolveBackupBrainCandidate switches same-runtime different-account and skips rate-limited backups when a ready fallback exists", () => {
+    const personalClaude: BotBrain = {
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "default",
+      model: "opus",
+      reasoning: "high",
+    };
+    const workClaude: BotBrain = {
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "a-work",
+      model: "opus",
+      reasoning: "high",
+    };
+    const hubAgy: BotBrain = {
+      kind: "harness",
+      runtimeId: "antigravity",
+      accountId: "default",
+      model: "gemini-4-neon",
+    };
+    const scorsese = makeBot({
+      brain: personalClaude,
+      backupBrain: workClaude,
+    });
+
+    // Same runtime + same model + different accountId -> eligible backup.
+    expect(
+      resolveBackupBrainCandidate(
+        {
+          defaultBackupBrain: () => hubAgy,
+          isOwner: () => true,
+          hasRuntime: () => true,
+          isRateLimited: (runtimeId, accountId) =>
+            runtimeId === "claude-code" && accountId === "default",
+        },
+        OWNER,
+        scorsese,
+        personalClaude,
+      ),
+    ).toEqual(workClaude);
+
+    // If per-bot work account is also rate-limited, prefer the ready Hub default.
+    expect(
+      resolveBackupBrainCandidate(
+        {
+          defaultBackupBrain: () => hubAgy,
+          isOwner: () => true,
+          hasRuntime: () => true,
+          isRateLimited: (runtimeId) => runtimeId === "claude-code",
+        },
+        OWNER,
+        scorsese,
+        personalClaude,
+      ),
+    ).toEqual(hubAgy);
+
+    // If work account is the only eligible backup and rate-limited, still return it as last resort.
+    expect(
+      resolveBackupBrainCandidate(
+        {
+          defaultBackupBrain: () => null,
+          isOwner: () => true,
+          hasRuntime: () => true,
+          isRateLimited: (runtimeId) => runtimeId === "claude-code",
+        },
+        OWNER,
+        scorsese,
+        personalClaude,
+      ),
+    ).toEqual(workClaude);
   });
 });

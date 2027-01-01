@@ -132,7 +132,7 @@ const GENERIC_REFUSAL_MSG_RE =
   /(?:(?:the )?provider refused|command code refused|refused this turn)/i;
 
 const BIG_ERROR_QUOTA_RE =
-  /(?:reached your [^\n]{0,60}quota|quota(?:_|\s+)exceeded|insufficient_quota|out of credits|no credits|credit balance|payment required|\bHTTP 402\b|billing (?:limit|error|issue|required|exhausted)|usage limit|plan limit|rate[_ ]limit(?:ed| exceeded)?|too many requests|\bHTTP 429\b)/i;
+  /(?:reached your [^\n]{0,60}quota|(?:you(?:'ve| have)\s+)?hit your\s+(?:[^\n]{0,40}\s+)?limit\b|\b(?:5-hour|five[- ]hour|weekly|daily|monthly)\s+(?:usage\s+)?limit\b|\busage\s+cap\b|quota(?:_|\s+)exceeded|insufficient[_ ](?:quota|credits?)|out of (?:[^\n]{0,24}\s+)?credits?\b|out of (?:extra )?usage\b|credits?\s+(?:are\s+|have\s+been\s+)?(?:exhausted|depleted|used up)|no credits|credit balance|payment required|\bHTTP 402\b|billing (?:limit|error|issue|required|exhausted)|usage limit|plan limit|rate[_ ]limit(?:ed| exceeded)?|too many requests|\bHTTP 429\b)/i;
 
 const BIG_ERROR_AUTH_RE =
   /(?:bad[_ ]key|invalid[_ ]api[_ ]key|incorrect api key|authentication failed|unauthorized|\bHTTP 401\b|\bHTTP 403\b|\bforbidden\b|sign in to [a-z]|subscription sign-in is no longer valid|agent needs a sign-in|not signed in|sign in again|account suspended|api key[^\n]{0,40}revoked|credentials? (?:invalid|expired|missing))/i;
@@ -391,7 +391,7 @@ export function sameBotBrain(
   if (na.kind === "harness" && nb.kind === "harness") {
     return (
       na.runtimeId === nb.runtimeId &&
-      na.accountId === nb.accountId &&
+      (na.accountId ?? "default") === (nb.accountId ?? "default") &&
       (na.model ?? "") === (nb.model ?? "")
     );
   }
@@ -455,6 +455,10 @@ export interface BackupBrainResolverDeps {
   hasRuntime?:
     | ((runtimeId: RuntimeId, accountId: string, userId: UserId) => boolean)
     | undefined;
+  /** True when the harness account currently has an active rate-limit hold. */
+  isRateLimited?:
+    | ((runtimeId: RuntimeId, accountId: string) => boolean)
+    | undefined;
   resolvePresetBrain?: ((bot: Bot) => BotBrain | undefined) | undefined;
   canUseApiBrain?: (
     userId: UserId,
@@ -512,6 +516,7 @@ export function resolveBackupBrainCandidate(
     deps.defaultBackupBrain?.(),
   ];
   const owner = deps.isOwner?.(userId) === true;
+  let rateLimitedFallback: BotBrain | null = null;
 
   for (const raw of candidates) {
     if (!raw) continue;
@@ -526,13 +531,14 @@ export function resolveBackupBrainCandidate(
       if (primaryKind !== "harness") continue;
       // Harness brains run on their own owner's account, so only on that person's own bots.
       if (bot.userId !== userId) continue;
+      const accountId = norm.accountId ?? "default";
       const usable =
-        deps.hasRuntime?.(
-          norm.runtimeId,
-          norm.accountId ?? "default",
-          userId,
-        ) ?? owner;
+        deps.hasRuntime?.(norm.runtimeId, accountId, userId) ?? owner;
       if (!usable) continue;
+      if (deps.isRateLimited?.(norm.runtimeId, accountId)) {
+        rateLimitedFallback ??= norm;
+        continue;
+      }
       return norm;
     }
 
@@ -544,7 +550,7 @@ export function resolveBackupBrainCandidate(
       return norm;
     }
   }
-  return null;
+  return rateLimitedFallback;
 }
 
 /**

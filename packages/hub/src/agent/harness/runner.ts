@@ -967,6 +967,7 @@ export async function executeRuntime(
   let text = "";
   let terminal: Extract<RuntimeEvent, { type: "done" | "error" }> | undefined;
   let broken = false;
+  let rejectedRateLimit = false;
   let effectiveReasoning: string | undefined = normalizeHarnessReasoning(
     brain.reasoning,
   );
@@ -1310,12 +1311,15 @@ export async function executeRuntime(
         }
         if (changed) syncHarnessRunModel();
       } else if (event.type === "rate_limit") {
-        if (event.status === "rejected" && event.resetsAt !== undefined) {
-          runtimeOptions.limits?.hit(
-            runtimeId,
-            event.resetsAt,
-            brain.accountId,
-          );
+        if (event.status === "rejected") {
+          rejectedRateLimit = true;
+          if (event.resetsAt !== undefined) {
+            runtimeOptions.limits?.hit(
+              runtimeId,
+              event.resetsAt,
+              brain.accountId,
+            );
+          }
         }
       } else {
         terminal = event;
@@ -1353,7 +1357,10 @@ export async function executeRuntime(
         !terminal ||
         (terminal.type === "error" &&
           classifyRunError({
-            error: { code: "runtime_error", message: terminal.message },
+            error: {
+              code: rejectedRateLimit ? "rate_limited" : "runtime_error",
+              message: terminal.message,
+            },
             ...(bloat
               ? {
                   stepCount: bloat.stepCount,
@@ -1397,7 +1404,7 @@ export async function executeRuntime(
   }
   if (terminal.type === "error") {
     return fail(
-      "runtime_error",
+      rejectedRateLimit ? "rate_limited" : "runtime_error",
       `${runtimeId} failed: ${clip(cleanUntrusted(terminal.message), 500)}`,
     );
   }

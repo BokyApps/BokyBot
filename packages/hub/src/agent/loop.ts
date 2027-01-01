@@ -49,6 +49,7 @@ import {
   detectRunBloatSignals,
   effectivePrimaryBrain,
   IN_RUN_RECOVERY_DELAY_MS,
+  sameBotBrain,
 } from "./error-recovery.ts";
 import { DEFAULT_MAX_HANDOFFS } from "./handoff.ts";
 import { harnessOf, waitForRuntimeLimit } from "./harness/helpers.ts";
@@ -294,6 +295,47 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     maxHandoffs: limits.maxHandoffs,
   });
 
+  function pickReadyBackupBrain(
+    userId: UserId,
+    bot: Bot,
+    currentBrain: BotBrain | undefined,
+    initialTried?: readonly BotBrain[],
+  ): BotBrain | null {
+    if (!options.resolveBackupBrain) return null;
+    const tried: BotBrain[] = [...(initialTried ?? [])];
+    if (currentBrain && !tried.some((b) => sameBotBrain(b, currentBrain))) {
+      tried.push(currentBrain);
+    }
+    for (let i = 0; i < 4; i++) {
+      const candidate = options.resolveBackupBrain(
+        userId,
+        bot,
+        currentBrain,
+        tried,
+      );
+      if (!candidate) return null;
+      const norm = normalizeBrain(candidate);
+      if (tried.some((b) => sameBotBrain(b, norm))) return null;
+      tried.push(norm);
+      if (norm.kind === "harness") {
+        const heldUntil = options.runtimes?.limits?.until(
+          norm.runtimeId,
+          norm.accountId,
+        );
+        if (heldUntil !== undefined) continue;
+        return norm;
+      }
+      if (norm.kind === "api") {
+        const apiUsable =
+          !options.providerForBrain ||
+          options.providerForBrain(bot, userId, norm) !== null;
+        if (!apiUsable) continue;
+        return norm;
+      }
+    }
+    return null;
+  }
+
   async function executeChatRun(
     userId: UserId,
     bot: Bot,
@@ -330,15 +372,28 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       const effectiveStartBot = startOverride
         ? applyBrainOverride(bot, startOverride)
         : bot;
-      const heldRun = await waitForRuntimeLimit({
-        storage,
-        stream,
-        limits: options.runtimes?.limits,
-        userId,
-        bot: effectiveStartBot,
-        run,
-        signal,
-      });
+      const startHarness = harnessOf(effectiveStartBot);
+      const startHeldUntil = startHarness
+        ? options.runtimes?.limits?.until(
+            startHarness.runtimeId,
+            startHarness.accountId,
+          )
+        : undefined;
+      const preemptiveBackup =
+        startHarness && startHeldUntil !== undefined
+          ? pickReadyBackupBrain(userId, bot, startHarness)
+          : null;
+      const heldRun = preemptiveBackup
+        ? run
+        : await waitForRuntimeLimit({
+            storage,
+            stream,
+            limits: options.runtimes?.limits,
+            userId,
+            bot: effectiveStartBot,
+            run,
+            signal,
+          });
       if (signal.aborted) return finish(userId, run.id, "cancelled");
       let timedOut = false;
       deadline =
@@ -359,6 +414,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         fromHandoff,
         fromTask,
         fromProactive,
+        preemptiveBackup ?? undefined,
       );
     } finally {
       if (deadline !== undefined) clearTimeout(deadline);
@@ -496,6 +552,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     fromHandoff?: HandoffContext,
     fromTask?: TaskRunContext,
     fromProactive?: ProactiveRunContext,
+    preemptiveBackup?: BotBrain,
   ): Promise<Run> {
     const { id: runId, conversationId } = run;
     const foundIn = (
@@ -662,7 +719,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       }
     }
     const effectiveTaskBrainOverride =
-      fromTask?.brainOverride ?? directTaskBrain;
+      preemptiveBackup ?? fromTask?.brainOverride ?? directTaskBrain;
     const initialBot = effectiveTaskBrainOverride
       ? applyBrainOverride(bot, effectiveTaskBrainOverride)
       : bot;
@@ -1355,6 +1412,12 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     // Background tasks handle durable backoff recovery & failover via ProjectService;
     // delegations are bounded sub-runs managed by their parent run.
     if (taskContext || delegation) {
+      if (preemptiveBackup) {
+        note(
+          "warn",
+          `Primary brain is rate-limited; using backup brain: ${brainDisplayLabel(preemptiveBackup)}.`,
+        );
+      }
       const res = await executeAttempt(initialBot, {
         brainOverride: effectiveTaskBrainOverride,
         resetSession: fromTask?.resetRuntimeSession,
@@ -1365,17 +1428,28 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     }
 
     // Interactive / non-task runs: bounded in-run self-healing retry (max 1) + automatic Backup Brain failover (max 1).
-    let currentBot = initialBot;
-    let currentBrainOverride: BotBrain | undefined;
-    let currentBrain = effectivePrimaryBrain(
-      currentBot,
-      options.resolvePresetBrain,
-    );
-    const triedBrains: BotBrain[] = [];
+    let currentBot = preemptiveBackup
+      ? applyBrainOverride(bot, preemptiveBackup)
+      : initialBot;
+    let currentBrainOverride: BotBrain | undefined = preemptiveBackup;
+    const primaryBrain = effectivePrimaryBrain(bot, options.resolvePresetBrain);
+    let currentBrain =
+      preemptiveBackup ??
+      effectivePrimaryBrain(currentBot, options.resolvePresetBrain);
+    const triedBrains: BotBrain[] =
+      preemptiveBackup && primaryBrain ? [primaryBrain] : [];
     let primaryRetries = 0;
-    let usedBackup = false;
+    let usedBackup = Boolean(preemptiveBackup);
+    let inRunBackupSwitched = false;
     let resetSession = false;
     let continuationPrompt: string | undefined;
+
+    if (preemptiveBackup) {
+      note(
+        "warn",
+        `Primary brain is rate-limited; using backup brain: ${brainDisplayLabel(preemptiveBackup)}.`,
+      );
+    }
 
     for (;;) {
       const res = await executeAttempt(currentBot, {
@@ -1463,38 +1537,38 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         continue;
       }
 
-      if (!usedBackup && options.resolveBackupBrain) {
+      const canSwitchBackup =
+        !usedBackup ||
+        (Boolean(preemptiveBackup) &&
+          !inRunBackupSwitched &&
+          classification.immediateBackupFailover);
+      if (canSwitchBackup && options.resolveBackupBrain) {
         if (currentBrain) triedBrains.push(currentBrain);
-        const backup = options.resolveBackupBrain(
+        const backup = pickReadyBackupBrain(
           userId,
           bot,
           currentBrain,
           triedBrains,
         );
         if (backup) {
-          const apiUsable =
-            backup.kind !== "api" ||
-            !options.providerForBrain ||
-            options.providerForBrain(bot, userId, backup) !== null;
-          if (apiUsable) {
-            usedBackup = true;
-            resetSession = true;
-            currentBrainOverride = backup;
-            currentBot = applyBrainOverride(bot, backup);
-            currentBrain = backup;
-            note(
-              "warn",
-              `Primary brain failed (${classification.reason}); switching to backup brain: ${brainDisplayLabel(backup)}.`,
-            );
-            continuationPrompt = buildRecoveryContinuationPrompt({
-              errorReason: classification.reason,
-              sessionReset: true,
-              switchedToBackup: backup,
-              recentSteps,
-              isTask: false,
-            });
-            continue;
-          }
+          usedBackup = true;
+          inRunBackupSwitched = true;
+          resetSession = true;
+          currentBrainOverride = backup;
+          currentBot = applyBrainOverride(bot, backup);
+          currentBrain = backup;
+          note(
+            "warn",
+            `Primary brain failed (${classification.reason}); switching to backup brain: ${brainDisplayLabel(backup)}.`,
+          );
+          continuationPrompt = buildRecoveryContinuationPrompt({
+            errorReason: classification.reason,
+            sessionReset: true,
+            switchedToBackup: backup,
+            recentSteps,
+            isTask: false,
+          });
+          continue;
         }
       }
 

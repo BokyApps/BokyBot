@@ -59,6 +59,7 @@ import { type RuntimeAdapter, RuntimeRefused } from "../runtimes/types.ts";
 import type { Storage } from "../storage/index.ts";
 import { createEventStream } from "../stream/index.ts";
 import type { HubTool } from "../tools/types.ts";
+import { resolveBackupBrainCandidate } from "./error-recovery.ts";
 import {
   type Authorization,
   type CallToAuthorize,
@@ -120,6 +121,10 @@ function harness(
     /** OB-73: a real adapter that writes under the Hub's data dir needs its own. */
     dataDir?: string;
     logger?: Logger;
+    resolveBackupBrain?: Parameters<
+      typeof createAgentLoop
+    >[0]["resolveBackupBrain"];
+    inRunRecoveryDelayMs?: number;
   } = {},
 ) {
   const storage = memoryStorage();
@@ -191,6 +196,12 @@ function harness(
     },
     ...(opts.llm || opts.subagents ? { subagents: opts.subagents ?? {} } : {}),
     ...(opts.handoffs ? { handoffs: opts.handoffs } : {}),
+    ...(opts.resolveBackupBrain
+      ? { resolveBackupBrain: opts.resolveBackupBrain }
+      : {}),
+    ...(opts.inRunRecoveryDelayMs !== undefined
+      ? { inRunRecoveryDelayMs: opts.inRunRecoveryDelayMs }
+      : {}),
     tools: opts.tools ?? [],
     capabilityTools: () => opts.capabilities ?? [],
     hubTools: opts.hubTools ?? [],
@@ -1689,6 +1700,288 @@ test("DF-58: a limited account queues its bot until reset and never opens anothe
   });
   h.agent.cancel(h.owner, sent.runId);
   expect((await sent.done).status).toBe("cancelled");
+});
+
+describe("Claude Code usage-limit failover to backup account", () => {
+  const personalClaude = {
+    kind: "harness" as const,
+    runtimeId: "claude-code" as const,
+    accountId: "default",
+    model: "opus",
+    reasoning: "high" as const,
+  };
+  const workClaude = {
+    kind: "harness" as const,
+    runtimeId: "claude-code" as const,
+    accountId: "a-work",
+    model: "opus",
+    reasoning: "high" as const,
+  };
+
+  test("fails over mid-turn on Claude Code 5-hour usage limit to Work Claude backup account", async () => {
+    const limits = runtimeLimits({ now: () => T0 });
+    const claude = fakeRuntime(
+      [
+        [
+          {
+            type: "rate_limit",
+            window: "five_hour",
+            status: "rejected",
+            resetsAt: T0 + 3_600_000,
+          },
+          {
+            type: "error",
+            message:
+              "You've hit your 5-hour limit · resets 4:30pm (UTC) · out of usage credits",
+          },
+        ],
+        [
+          { type: "text", text: "Answered from Work Claude." },
+          { type: "done" },
+        ],
+      ],
+      "claude-code",
+    );
+    const h = harness([], {
+      adapters: [claude.adapter],
+      limits,
+      inRunRecoveryDelayMs: 0,
+      resolveBackupBrain: (userId, bot, currentBrain, triedBrains) =>
+        resolveBackupBrainCandidate(
+          {
+            isOwner: (u) => u === h.owner,
+            hasRuntime: () => true,
+            isRateLimited: (runtimeId, accountId) =>
+              limits.until(runtimeId, accountId) !== undefined,
+          },
+          userId,
+          bot,
+          currentBrain,
+          triedBrains,
+        ),
+    });
+    h.storage.bots.update(h.owner, h.alice.bot.id, {
+      brain: personalClaude,
+      backupBrain: workClaude,
+    });
+
+    const { run, answers, steps } = await h.ask("continue editing the video");
+    expect(run.status).toBe("succeeded");
+    expect(answers.map((m) => m.text)).toEqual(["Answered from Work Claude."]);
+    expect(claude.opened.map((o) => o.accountId)).toEqual([
+      "default",
+      "a-work",
+    ]);
+    expect(run.brain).toMatchObject({
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "a-work",
+    });
+    expect(limits.until("claude-code", "default")).toBe(T0 + 3_600_000);
+    expect(limits.until("claude-code", "a-work")).toBeUndefined();
+    expect(
+      steps.some(
+        (s) =>
+          s.kind === "note" &&
+          s.text.includes("switching to backup brain: Claude Code"),
+      ),
+    ).toBe(true);
+  });
+
+  test("switches immediately to Work Claude instead of waiting when Personal Claude is already rate-limited", async () => {
+    const limits = runtimeLimits({ now: () => T0 });
+    limits.hit("claude-code", T0 + 3_600_000, "default");
+    const claude = fakeRuntime(
+      [
+        [
+          { type: "text", text: "Handled immediately on Work Claude." },
+          { type: "done" },
+        ],
+      ],
+      "claude-code",
+    );
+    const h = harness([], {
+      adapters: [claude.adapter],
+      limits,
+      resolveBackupBrain: (userId, bot, currentBrain, triedBrains) =>
+        resolveBackupBrainCandidate(
+          {
+            isOwner: (u) => u === h.owner,
+            hasRuntime: () => true,
+            isRateLimited: (runtimeId, accountId) =>
+              limits.until(runtimeId, accountId) !== undefined,
+          },
+          userId,
+          bot,
+          currentBrain,
+          triedBrains,
+        ),
+    });
+    h.storage.bots.update(h.owner, h.alice.bot.id, {
+      brain: personalClaude,
+      backupBrain: workClaude,
+    });
+    h.storage.runtimeSessions.put(
+      h.owner,
+      h.alice.conversation.id,
+      `claude-code:default:${h.alice.bot.id}`,
+      "sess_personal_keep",
+    );
+
+    const { run, answers, steps } = await h.ask("adjust the sqlite line");
+    expect(run.status).toBe("succeeded");
+    expect(run.waiting).toBeUndefined();
+    expect(answers.map((m) => m.text)).toEqual([
+      "Handled immediately on Work Claude.",
+    ]);
+    expect(claude.opened.map((o) => o.accountId)).toEqual(["a-work"]);
+    expect(run.brain).toMatchObject({
+      kind: "harness",
+      runtimeId: "claude-code",
+      accountId: "a-work",
+    });
+    // Preserves the primary account's saved session while opening Work Claude's own session.
+    expect(
+      h.storage.runtimeSessions.get(
+        h.owner,
+        h.alice.conversation.id,
+        `claude-code:default:${h.alice.bot.id}`,
+      ),
+    ).toBe("sess_personal_keep");
+    expect(
+      steps.some(
+        (s) =>
+          s.kind === "note" &&
+          s.text.includes("Primary brain is rate-limited; using backup brain"),
+      ),
+    ).toBe(true);
+  });
+
+  test("falls back to Hub default when both Personal and Work Claude are held, and queues if no ready backup exists", async () => {
+    const limits = runtimeLimits({ now: () => T0 });
+    limits.hit("claude-code", T0 + 3_600_000, "default");
+    limits.hit("claude-code", T0 + 3_600_000, "a-work");
+    const agy = fakeRuntime(
+      [
+        [
+          { type: "text", text: "Answered from Hub default Antigravity." },
+          { type: "done" },
+        ],
+      ],
+      "antigravity",
+    );
+    const claude = fakeRuntime(
+      [[{ type: "text", text: "must not run" }, { type: "done" }]],
+      "claude-code",
+    );
+    const hubAgy = {
+      kind: "harness" as const,
+      runtimeId: "antigravity" as const,
+      accountId: "default",
+      model: "gemini-4-neon",
+    };
+    const h = harness([], {
+      adapters: [claude.adapter, agy.adapter],
+      limits,
+      resolveBackupBrain: (userId, bot, currentBrain, triedBrains) =>
+        resolveBackupBrainCandidate(
+          {
+            defaultBackupBrain: () => hubAgy,
+            isOwner: (u) => u === h.owner,
+            hasRuntime: () => true,
+            isRateLimited: (runtimeId, accountId) =>
+              limits.until(runtimeId, accountId) !== undefined,
+          },
+          userId,
+          bot,
+          currentBrain,
+          triedBrains,
+        ),
+    });
+    h.storage.bots.update(h.owner, h.alice.bot.id, {
+      brain: personalClaude,
+      backupBrain: workClaude,
+    });
+
+    const { run, answers } = await h.ask("try hub default");
+    expect(run.status).toBe("succeeded");
+    expect(answers.map((m) => m.text)).toEqual([
+      "Answered from Hub default Antigravity.",
+    ]);
+    expect(claude.opened).toHaveLength(0);
+    expect(agy.opened.map((o) => o.accountId)).toEqual(["default"]);
+
+    // When Hub default is ALSO rate-limited, no ready backup exists -> wait on primary.
+    limits.hit("antigravity", T0 + 3_600_000, "default");
+    const sent = await h.agent.send(h.owner, {
+      conversationId: h.alice.conversation.id,
+      text: "wait now",
+    });
+    for (
+      let n = 0;
+      n < 50 && !h.storage.runs.get(h.owner, sent.runId)?.waiting;
+      n++
+    ) {
+      await Bun.sleep(2);
+    }
+    expect(h.storage.runs.get(h.owner, sent.runId)?.waiting).toEqual({
+      runtimeId: "claude-code",
+      until: T0 + 3_600_000,
+    });
+    h.agent.cancel(h.owner, sent.runId);
+    expect((await sent.done).status).toBe("cancelled");
+  });
+
+  test("structured rate_limit rejected event triggers immediate failover even with generic error prose", async () => {
+    const limits = runtimeLimits({ now: () => T0 });
+    const claude = fakeRuntime(
+      [
+        [
+          {
+            type: "rate_limit",
+            window: "seven_day",
+            status: "rejected",
+          },
+          {
+            type: "error",
+            message: "request stopped by upstream server",
+          },
+        ],
+        [{ type: "text", text: "Recovered on Work Claude." }, { type: "done" }],
+      ],
+      "claude-code",
+    );
+    const h = harness([], {
+      adapters: [claude.adapter],
+      limits,
+      inRunRecoveryDelayMs: 0,
+      resolveBackupBrain: (userId, bot, currentBrain, triedBrains) =>
+        resolveBackupBrainCandidate(
+          {
+            isOwner: (u) => u === h.owner,
+            hasRuntime: () => true,
+            isRateLimited: (runtimeId, accountId) =>
+              limits.until(runtimeId, accountId) !== undefined,
+          },
+          userId,
+          bot,
+          currentBrain,
+          triedBrains,
+        ),
+    });
+    h.storage.bots.update(h.owner, h.alice.bot.id, {
+      brain: personalClaude,
+      backupBrain: workClaude,
+    });
+
+    const { run, answers } = await h.ask("structured rate limit test");
+    expect(run.status).toBe("succeeded");
+    expect(answers.map((m) => m.text)).toEqual(["Recovered on Work Claude."]);
+    expect(claude.opened.map((o) => o.accountId)).toEqual([
+      "default",
+      "a-work",
+    ]);
+  });
 });
 
 describe("OB-50 a brain change hands the chat over", () => {
