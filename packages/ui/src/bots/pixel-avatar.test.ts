@@ -31,6 +31,7 @@ import {
   frameGrid,
   frameUrl,
   HAIRS,
+  HATS,
   MONSTER_BASE,
   MONSTER_EYES,
   MONSTER_HEADS,
@@ -613,6 +614,79 @@ describe("monster pixel avatars (pxm1)", () => {
         ),
       ).size,
     ).toBe(MONSTER_MARKS.length);
+  });
+
+  test("codes saved before the art polish still name the same monsters", () => {
+    const saved = new Map<string, string>([
+      ["goblin-king", "pxm1-1l2fer"],
+      ["bloop-slime", "pxm1-yaw2"],
+      ["chomper-brute", "pxm1-98a3qv"],
+      ["stitch-imp", "pxm1-e4fbjl"],
+    ]);
+    for (const p of MONSTER_PRESETS) {
+      expect(encode(p.s)).toBe(saved.get(p.id) ?? "");
+    }
+  });
+
+  test("no crest, hat or head leaves pixels floating away from the monster", () => {
+    const pieces = (g: ReturnType<typeof frameGrid>) => {
+      const left = new Set(g.flatMap((c, i) => (c ? [i] : [])));
+      let count = 0;
+      for (const start of left) {
+        count++;
+        left.delete(start);
+        const queue = [start];
+        for (const i of queue) {
+          for (const dy of [-1, 0, 1]) {
+            for (const dx of [-1, 0, 1]) {
+              const x = (i % 32) + dx;
+              const next = i + dy * 32 + dx;
+              if (x >= 0 && x < 32 && left.delete(next)) queue.push(next);
+            }
+          }
+        }
+      }
+      return count;
+    };
+    for (const head of MONSTER_HEADS) {
+      for (const top of MONSTER_TOPS) {
+        for (const hat of HATS) {
+          const s = { ...MONSTER_BASE, mhead: head.k, mtop: top.k, hat: hat.k };
+          const label = `${head.k} ${top.k} ${hat.k}`;
+          expect([label, pieces(frameGrid(s, "idle", 0, true))]).toEqual([
+            label,
+            1,
+          ]);
+        }
+      }
+    }
+  });
+
+  test("each mood changes a monster's face, whatever its resting mouth", () => {
+    const face = (mouth: string | number, st: "idle" | "done" | "review") =>
+      // Chin rows only, so badges and glances cannot make two moods look different.
+      sig(
+        frameGrid({ ...MONSTER_BASE, mmouth: mouth }, st, 0, true).slice(
+          22 * 32,
+        ),
+      );
+    for (const mouth of MONSTER_MOUTHS) {
+      const moods = [
+        face(mouth.k, "idle"),
+        face(mouth.k, "done"),
+        face(mouth.k, "review"),
+      ];
+      expect(new Set(moods).size).toBe(3);
+    }
+  });
+
+  test("horns and antennae still show beside a fitted hat", () => {
+    for (const top of ["horns", "antennae"]) {
+      const hatted = { ...MONSTER_BASE, hat: "beanie" };
+      expect(
+        sig(frameGrid({ ...hatted, mtop: top }, "idle", 0, true)),
+      ).not.toBe(sig(frameGrid({ ...hatted, mtop: "none" }, "idle", 0, true)));
+    }
   });
 
   test("monster animated states stay inside 32x32 bounds and produce valid path-only SVGs", () => {

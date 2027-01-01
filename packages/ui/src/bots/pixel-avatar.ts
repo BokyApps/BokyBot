@@ -1000,8 +1000,10 @@ function drawHat(B: Grid, k: string, hc: Mat, ear?: string, hairKey = "crop") {
       }
       P(B, 14, 9, "#9a9ca6"); P(B, 16, 9, "#9a9ca6"); P(B, 18, 9, "#9a9ca6");
       P(B, 15, 2, hc[1]); P(B, 16, 2, hc[1]); P(B, 15, 1, hc[0]); P(B, 16, 1, hc[0]); break;
+    case "phoneBand": paint(B, HM.phoneBand, DARK, { mode: "outer" }); break;
     case "phones": {
-      if (hairKey !== "mohawk") {
+      // Mohawks and monsters have the band drawn earlier, behind the crest.
+      if (hairKey !== "mohawk" && hairKey !== "monster") {
         const band = hairKey === "bun" ? HM.phoneBandBun : HM.phoneBand;
         paint(B, band, DARK, { mode: "outer" });
       }
