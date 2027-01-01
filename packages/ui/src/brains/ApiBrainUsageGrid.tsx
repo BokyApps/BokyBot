@@ -132,9 +132,121 @@ export function ApiBrainMark({ mark }: { mark: BrainMark }) {
   );
 }
 
+type MetricRow = {
+  label: string;
+  format: (window: ApiBrainUsageWindow) => string;
+  cellClass: (empty: boolean) => string;
+};
+
+const METRICS: readonly MetricRow[] = [
+  {
+    label: "Cost",
+    format: formatApiCost,
+    cellClass: (empty) =>
+      empty ? "font-normal text-muted" : "font-medium text-fg",
+  },
+  {
+    label: "Tokens",
+    format: formatApiTokens,
+    cellClass: (empty) =>
+      empty ? "font-normal text-muted" : "font-normal text-fg",
+  },
+  {
+    label: "Cache",
+    format: formatApiCacheHit,
+    cellClass: () => "font-normal text-muted",
+  },
+];
+
 /**
- * Shared-header compact 3×4 usage grid for API brains (Cost, Tokens, Cache × Day, Week,
- * Month, Year). Intentionally renders no health/quota bar and no pixel heart.
+ * Day / Week / Month / Year header cells: small, italic and semibold over a hairline, so they
+ * read as labels for the numbers below and not as another brain name or metric row.
+ */
+const COLUMN_HEADER_CELL =
+  "border-b border-border pb-0.5 text-[11px] font-semibold italic tracking-wide text-muted";
+
+/** An API brain's icon, name, shared badge and an optional trailing note. */
+function ApiBrainName({
+  brain,
+  note,
+}: {
+  brain: ApiBrainUsage;
+  note?: string;
+}) {
+  const mark = providerMark({ name: brain.label, baseUrl: brain.baseUrl });
+  return (
+    <span className="flex items-center gap-1.5 text-sm font-medium text-fg">
+      <ApiBrainMark mark={mark} />
+      <span className="min-w-0 wrap-anywhere">{brain.label}</span>
+      {brain.sharedBy ? (
+        <span className="shrink-0 text-xs font-normal text-muted">
+          from {brain.sharedBy}
+        </span>
+      ) : null}
+      {note ? (
+        <span className="ms-auto shrink-0 text-xs font-normal text-muted">
+          {note}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+/**
+ * One active API brain: its name first, then its own Day / Week / Month / Year header, then
+ * the Cost, Tokens and Cache rows. Every brain's table shares the same fixed column widths,
+ * so the numbers stay aligned from one brain to the next.
+ */
+function ApiBrainTable({ brain }: { brain: ApiBrainUsage }) {
+  return (
+    <table className="w-full table-fixed text-xs leading-4 tabular-nums">
+      <caption className="pb-0.5 text-start">
+        <ApiBrainName brain={brain} />
+      </caption>
+      <thead>
+        <tr>
+          <td className={`w-12 ${COLUMN_HEADER_CELL}`} />
+          {WINDOWS.map((w) => (
+            <th
+              key={w.id}
+              scope="col"
+              className={`text-end ${COLUMN_HEADER_CELL}`}
+            >
+              <span aria-hidden="true">{w.short}</span>
+              <span className="sr-only">{w.long}</span>
+            </th>
+          ))}
+        </tr>
+      </thead>
+      <tbody className="[&>tr:first-child>*]:pt-0.5">
+        {METRICS.map((metric) => (
+          <tr key={metric.label}>
+            <th scope="row" className="text-start font-normal text-muted">
+              {metric.label}
+            </th>
+            {WINDOWS.map((w) => {
+              const text = metric.format(brain[w.id]);
+              return (
+                <td
+                  key={w.id}
+                  className={`whitespace-nowrap text-end ${metric.cellClass(text === "—")}`}
+                >
+                  <bdi dir="ltr">{text}</bdi>
+                </td>
+              );
+            })}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+/**
+ * Compact 3×4 usage grid for API brains (Cost, Tokens, Cache × Day, Week, Month, Year),
+ * grouped by brain: name, then its column header, then its numbers. Brains with no usage in
+ * the past year collapse to one `No usage` line with no header. Intentionally renders no
+ * health/quota bar and no pixel heart.
  */
 export function ApiUsageGrid({
   apiBrains,
@@ -147,132 +259,22 @@ export function ApiUsageGrid({
   return (
     <section
       aria-label="API usage"
-      className={hasSubscriptions ? "border-t border-border pt-2" : ""}
+      className={`flex flex-col gap-1.5 ${
+        hasSubscriptions ? "border-t border-border pt-2" : ""
+      }`}
     >
+      <h3 className="text-xs font-medium text-muted">API</h3>
       {/* Keep table-fixed from stretching the desktop `w-max` popover to viewport width. */}
-      <div className="w-0 min-w-full">
-        <table className="w-full table-fixed text-xs leading-4 tabular-nums">
-          <caption className="sr-only">
-            API brain cost, tokens and cache hit rate
-          </caption>
-          <thead className="text-muted">
-            <tr>
-              <th scope="col" className="w-12 text-start font-medium">
-                API
-              </th>
-              {WINDOWS.map((w) => (
-                <th key={w.id} scope="col" className="text-end font-normal">
-                  <span aria-hidden="true">{w.short}</span>
-                  <span className="sr-only">{w.long}</span>
-                </th>
-              ))}
-            </tr>
-          </thead>
-          {apiBrains.map((brain) => {
-            const mark = providerMark({
-              name: brain.label,
-              baseUrl: brain.baseUrl,
-            });
-            const hasUsage = apiBrainHasUsage(brain);
-            return (
-              <tbody key={brain.providerId}>
-                <tr>
-                  <th
-                    scope="rowgroup"
-                    colSpan={5}
-                    className="pt-2 text-start text-sm font-medium"
-                  >
-                    <span className="flex items-center gap-1.5">
-                      <ApiBrainMark mark={mark} />
-                      <span className="min-w-0 wrap-anywhere">
-                        {brain.label}
-                      </span>
-                      {brain.sharedBy ? (
-                        <span className="shrink-0 text-xs font-normal text-muted">
-                          from {brain.sharedBy}
-                        </span>
-                      ) : null}
-                      {!hasUsage ? (
-                        <span className="ms-auto shrink-0 text-xs font-normal text-muted">
-                          No usage
-                        </span>
-                      ) : null}
-                    </span>
-                  </th>
-                </tr>
-                {hasUsage ? (
-                  <>
-                    <tr>
-                      <th
-                        scope="row"
-                        className="text-start font-normal text-muted"
-                      >
-                        Cost
-                      </th>
-                      {WINDOWS.map((w) => {
-                        const text = formatApiCost(brain[w.id]);
-                        const empty = text === "—";
-                        return (
-                          <td
-                            key={w.id}
-                            className={`whitespace-nowrap text-end ${
-                              empty
-                                ? "font-normal text-muted"
-                                : "font-medium text-fg"
-                            }`}
-                          >
-                            <bdi dir="ltr">{text}</bdi>
-                          </td>
-                        );
-                      })}
-                    </tr>
-                    <tr>
-                      <th
-                        scope="row"
-                        className="text-start font-normal text-muted"
-                      >
-                        Tokens
-                      </th>
-                      {WINDOWS.map((w) => {
-                        const text = formatApiTokens(brain[w.id]);
-                        const empty = text === "—";
-                        return (
-                          <td
-                            key={w.id}
-                            className={`whitespace-nowrap text-end font-normal ${
-                              empty ? "text-muted" : "text-fg"
-                            }`}
-                          >
-                            <bdi dir="ltr">{text}</bdi>
-                          </td>
-                        );
-                      })}
-                    </tr>
-                    <tr>
-                      <th
-                        scope="row"
-                        className="text-start font-normal text-muted"
-                      >
-                        Cache
-                      </th>
-                      {WINDOWS.map((w) => {
-                        const text = formatApiCacheHit(brain[w.id]);
-                        return (
-                          <td
-                            key={w.id}
-                            className="whitespace-nowrap text-end font-normal text-muted"
-                          >
-                            <bdi dir="ltr">{text}</bdi>
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  </>
-                ) : null}
-              </tbody>
-            );
-          })}
-        </table>
+      <div className="flex w-0 min-w-full flex-col gap-2">
+        {apiBrains.map((brain) =>
+          apiBrainHasUsage(brain) ? (
+            <ApiBrainTable key={brain.providerId} brain={brain} />
+          ) : (
+            <div key={brain.providerId}>
+              <ApiBrainName brain={brain} note="No usage" />
+            </div>
+          ),
+        )}
       </div>
     </section>
   );

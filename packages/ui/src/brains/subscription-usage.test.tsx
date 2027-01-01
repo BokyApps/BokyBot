@@ -638,7 +638,7 @@ describe("API brain compact 3x4 usage grid", () => {
     expect(formatApiCacheHit({ cacheHitPct: 100 })).toBe("100%");
   });
 
-  test("renders a single shared-header 3x4 grid with zero health bars and collapses idle brains", () => {
+  test("puts each active brain's Day/Week/Month/Year header under its name, italic and bold, and collapses idle brains with no header", () => {
     const view = rtl.render(
       <ApiUsageGrid
         apiBrains={[openRouterUsage, sharedGatewayUsage, idleOllamaUsage]}
@@ -649,20 +649,55 @@ describe("API brain compact 3x4 usage grid", () => {
     expect(view.container.querySelectorAll(".hp-bar")).toHaveLength(0);
     expect(view.container.querySelectorAll(".hp-heart")).toHaveLength(0);
 
-    const tables = view.getAllByRole("table");
-    expect(tables).toHaveLength(1);
-    const colHeaders = view
-      .getAllByRole("columnheader")
-      .map((el) => el.textContent);
-    expect(colHeaders).toEqual([
-      "API",
-      "DayLast 24 hours",
-      "WeekLast 7 days",
-      "MonthLast 30 days",
-      "YearLast 365 days",
-    ]);
+    // One clean `API` section heading on top, not a table column header.
+    const heading = view.getByRole("heading", { name: "API" });
+    expect(heading.tagName).toBe("H3");
+    expect(
+      view.queryAllByRole("columnheader").map((el) => el.textContent),
+    ).not.toContain("API");
 
-    expect(view.getByText("OpenRouter")).toBeTruthy();
+    // One table per active brain, named by its brain; the idle brain gets none.
+    const tables = view.getAllByRole("table");
+    expect(tables).toHaveLength(2);
+    const openRouter = view.getByRole("table", { name: "OpenRouter" });
+    const gateway = view.getByRole("table", {
+      name: "Vercel AI Gateway from Boss",
+    });
+
+    for (const table of [openRouter, gateway]) {
+      const rows = rtl.within(table).getAllByRole("row");
+      // Header row, then Cost, Tokens and Cache.
+      expect(rows).toHaveLength(4);
+      const [headerRow, ...metricRows] = rows;
+      const colHeaders = rtl
+        .within(headerRow as HTMLElement)
+        .getAllByRole("columnheader");
+      expect(colHeaders.map((el) => el.textContent)).toEqual([
+        "DayLast 24 hours",
+        "WeekLast 7 days",
+        "MonthLast 30 days",
+        "YearLast 365 days",
+      ]);
+      for (const th of colHeaders) {
+        expect(th.getAttribute("scope")).toBe("col");
+        expect(th.className).toContain("italic");
+        expect(th.className).toContain("font-semibold");
+      }
+      expect(
+        metricRows.map(
+          (row) => rtl.within(row).getByRole("rowheader").textContent,
+        ),
+      ).toEqual(["Cost", "Tokens", "Cache"]);
+
+      // The brain's name comes first, then its column header, then its numbers.
+      const caption = table.querySelector("caption");
+      const thead = table.querySelector("thead");
+      expect(caption?.nextElementSibling).toBe(thead);
+      expect(thead?.contains(headerRow as HTMLElement)).toBe(true);
+      expect(caption?.className ?? "").not.toContain("italic");
+    }
+
+    expect(rtl.within(openRouter).getByText("OpenRouter")).toBeTruthy();
     expect(view.getByText("$0.42")).toBeTruthy();
     expect(view.getByText("$3.18")).toBeTruthy();
     expect(view.getByText("$12.50")).toBeTruthy();
@@ -676,16 +711,18 @@ describe("API brain compact 3x4 usage grid", () => {
     expect(view.getByText("88%")).toBeTruthy();
     expect(view.getByText("86%")).toBeTruthy();
 
-    expect(view.getByText("Vercel AI Gateway")).toBeTruthy();
-    expect(view.getByText("from Boss")).toBeTruthy();
-    expect(view.getByText("<$0.01")).toBeTruthy();
-    expect(view.getAllByText("$4.00+")).toHaveLength(2);
+    expect(rtl.within(gateway).getByText("from Boss")).toBeTruthy();
+    expect(rtl.within(gateway).getByText("<$0.01")).toBeTruthy();
+    expect(rtl.within(gateway).getAllByText("$4.00+")).toHaveLength(2);
 
-    // Idle brain collapses to its single name row with "No usage".
-    expect(view.getByText("Ollama")).toBeTruthy();
-    expect(view.getByText("No usage")).toBeTruthy();
-    // 1 thead row + 4 rows (OpenRouter) + 4 rows (Vercel) + 1 collapsed row (Ollama) = 10 rows.
-    expect(view.getAllByRole("row")).toHaveLength(10);
+    // The idle brain collapses to one name line with "No usage" and no header row.
+    const idle = view.getByText("No usage").parentElement as HTMLElement;
+    expect(rtl.within(idle).getByText("Ollama")).toBeTruthy();
+    expect(idle.closest("table")).toBeNull();
+    expect(rtl.within(idle).queryAllByRole("columnheader")).toHaveLength(0);
+    expect(view.getAllByRole("columnheader")).toHaveLength(8);
+    expect(view.getAllByRole("row")).toHaveLength(8);
+
     // All numeric cells use <bdi dir="ltr"> for RTL safety.
     expect(view.container.querySelectorAll('td bdi[dir="ltr"]')).toHaveLength(
       24,
