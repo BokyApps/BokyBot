@@ -145,16 +145,30 @@ describe("GitHub Releases node URL allowlisting", () => {
     ).toBeNull();
   });
 
-  test("resolves release tags for stable semver vs branch/dev builds", () => {
+  test("resolves release tags for 3-part and 4-part releases vs branch/dev builds", () => {
     expect(resolveDefaultNodeReleaseTag({ version: "v0.9.0" })).toBe("v0.9.0");
     expect(resolveDefaultNodeReleaseTag({ version: "0.9.0" })).toBe("v0.9.0");
+    expect(resolveDefaultNodeReleaseTag({ version: "v0.9.0.1" })).toBe(
+      "v0.9.0.1",
+    );
+    expect(resolveDefaultNodeReleaseTag({ version: "0.9.0.1" })).toBe(
+      "v0.9.0.1",
+    );
+    expect(resolveDefaultNodeReleaseTag({ version: "v0.9.0.1.2" })).toBe(
+      "node-edge",
+    );
     expect(
       resolveDefaultNodeReleaseTag({ version: "v0.9.0", channel: "branch" }),
+    ).toBe("node-edge");
+    expect(
+      resolveDefaultNodeReleaseTag({ version: "v0.9.0.1", channel: "branch" }),
     ).toBe("node-edge");
     expect(resolveDefaultNodeReleaseTag({ version: "dev-abc1234" })).toBe(
       "node-edge",
     );
     expect(resolveGitHubTagForNodeVersion("v1.2.3")).toBe("v1.2.3");
+    expect(resolveGitHubTagForNodeVersion("v0.9.0.1")).toBe("v0.9.0.1");
+    expect(resolveGitHubTagForNodeVersion("v0.9.0.1.2")).toBeNull();
     expect(resolveGitHubTagForNodeVersion("edge-abc1234")).toBe("node-edge");
     expect(resolveGitHubTagForNodeVersion("dev")).toBeNull();
   });

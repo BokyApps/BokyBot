@@ -1,7 +1,7 @@
 ---
 title: "BokyBot FAQ"
 summary: "Short answers to the questions people and bots ask most"
-updated: "2026-12-31"
+updated: "2027-01-01"
 sources: []
 ---
 # BokyBot FAQ
@@ -114,7 +114,7 @@ inline approvals. See [[bokybot-gateways]].
 Updates use a slim decoupled Hub container image (typically sub-60s), with automatic
 **pre-flight migration checks**, **rollback image snapshots**, `/healthz` verification, and
 5-phase live update progress. Device-node binaries ship separately via GitHub Releases
-(`vX.Y.Z` + rolling `node-edge`) with SHA-256 verification and an on-demand Hub cache proxy.
+(`vx.y.z.a` + rolling `node-edge`) with SHA-256 verification and an on-demand Hub cache proxy.
 See [[bokybot-updates-and-architecture]].
 
 ## How do I back up?

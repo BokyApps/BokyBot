@@ -38,7 +38,10 @@ const MAX_RELEASE_BYTES = 1024 * 1024;
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
-const VERSION_RE = /^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+const VERSION_RE =
+  /^v?\d+\.\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const VERSION_PARTS_RE =
+  /^v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/;
 // packages/protocol/src/signing.ts: a raw 32-byte key and a 64-byte signature, base64url.
 const KEY_RE = /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/;
 const SIG_RE = /^[A-Za-z0-9_-]{85}[AQgw]$/;
@@ -173,26 +176,32 @@ export function repositoryOf(ref: string): string | null {
   return REPOSITORY_RE.test(repo) ? repo : null;
 }
 
-type Precedence = { core: [bigint, bigint, bigint]; pre: string[] };
+type Precedence = { core: [bigint, bigint, bigint, bigint]; pre: string[] };
 
 function precedence(version: string): Precedence | null {
   if (!VERSION_RE.test(version)) return null;
-  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:([-+])([0-9A-Za-z.-]+))?$/.exec(version);
+  const m = VERSION_PARTS_RE.exec(version);
   if (!m) return null;
   // Build metadata (`+…`) carries no precedence (SemVer §10).
-  const pre = m[4] === "-" && m[5] !== undefined ? m[5].split(".") : [];
+  // Legacy 3-part versions (`vx.y.z`) compare identically to `vx.y.z.0`.
+  const pre = m[5] !== undefined ? m[5].split(".") : [];
   return {
-    core: [BigInt(m[1] ?? 0), BigInt(m[2] ?? 0), BigInt(m[3] ?? 0)],
+    core: [
+      BigInt(m[1] ?? 0),
+      BigInt(m[2] ?? 0),
+      BigInt(m[3] ?? 0),
+      BigInt(m[4] ?? 0),
+    ],
     pre,
   };
 }
 
-/** SemVer §11 ordering: negative when `a` is older than `b`. Null if either isn't a version. */
+/** 4-part + SemVer §11 ordering: negative when `a` is older than `b`. Null if either isn't a version. */
 export function compareVersions(a: string, b: string): number | null {
   const pa = precedence(a);
   const pb = precedence(b);
   if (!pa || !pb) return null;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     const x = pa.core[i] as bigint;
     const y = pb.core[i] as bigint;
     if (x !== y) return x < y ? -1 : 1;

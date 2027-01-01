@@ -27,6 +27,7 @@ import { join } from "node:path";
 import { exportPublicKey, generateSigningKeyPair } from "@bokybot/protocol";
 import {
   buildManifest,
+  buildTauriReleaseConfig,
   fileSha256,
   generateReleaseKey,
   importSigningKey,
@@ -760,5 +761,57 @@ describe("the release manifest's shape", () => {
     });
     expect(parseManifest(manifest)).not.toBeNull();
     expect(parseManifest({ ...manifest, artifacts: [] })).toBeNull();
+  });
+
+  test("accepts 4-part vx.y.z.a versions and rejects malformed segment counts", async () => {
+    const dist = fakeDist();
+    const manifest = await buildManifest({
+      version: "v0.9.0.1",
+      dist,
+      now: 1,
+    });
+    expect(manifest.version).toBe("v0.9.0.1");
+    expect(parseManifest(manifest)?.version).toBe("v0.9.0.1");
+    const { privateKey, publicKey } = await newKeys();
+    const signed = await signRelease(privateKey, manifest, publicKey);
+    expect(await verifyRelease(signed, publicKey)).toEqual({
+      ok: true,
+      manifest,
+    });
+
+    for (const bad of ["v0.9", "v0.9.0.1.2", "v0.9.0.", "v0.9.0.1-"]) {
+      await expect(buildManifest({ version: bad, dist })).rejects.toThrow();
+      expect(parseManifest({ ...manifest, version: bad })).toBeNull();
+    }
+  });
+
+  test("maps 4-part and 3-part versions cleanly into Tauri 2 release config", () => {
+    expect(buildTauriReleaseConfig("v0.9.0.1")).toEqual({
+      version: "0.9.0+1",
+      bundle: {
+        createUpdaterArtifacts: false,
+        windows: { wix: { version: "0.9.0.1" } },
+      },
+    });
+    expect(buildTauriReleaseConfig("v0.9.1.0")).toEqual({
+      version: "0.9.1",
+      bundle: {
+        createUpdaterArtifacts: false,
+        windows: { wix: { version: "0.9.1.0" } },
+      },
+    });
+    expect(buildTauriReleaseConfig("v0.8.2")).toEqual({
+      version: "0.8.2",
+      bundle: {
+        createUpdaterArtifacts: false,
+      },
+    });
+    expect(buildTauriReleaseConfig("v0.9.0.2-rc.1")).toEqual({
+      version: "0.9.0-rc.1+2",
+      bundle: {
+        createUpdaterArtifacts: false,
+      },
+    });
+    expect(() => buildTauriReleaseConfig("v0.9.0.1.2")).toThrow();
   });
 });

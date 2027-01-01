@@ -7,6 +7,7 @@ import {
   NodeUpdateProgressParams,
   NodeUpdateUnsigned,
   nodeUpdateSigningInput,
+  resolveGitHubTagForNodeVersion,
 } from "./index.ts";
 
 const update = {
@@ -74,4 +75,14 @@ test("only supported targets, lowercase hashes, fresh-format nonces and bounded 
       NodeUpdateProgressParams.safeParse({ ...progress, ...invalid }).success,
     ).toBe(false);
   }
+});
+
+test("resolveGitHubTagForNodeVersion supports 4-part vx.y.z.a and legacy 3-part tags", () => {
+  expect(resolveGitHubTagForNodeVersion("v0.8.2")).toBe("v0.8.2");
+  expect(resolveGitHubTagForNodeVersion("v0.9.0.1")).toBe("v0.9.0.1");
+  expect(resolveGitHubTagForNodeVersion("v0.9.1.0")).toBe("v0.9.1.0");
+  expect(resolveGitHubTagForNodeVersion("edge-abcdef1")).toBe("node-edge");
+  expect(resolveGitHubTagForNodeVersion("v0.9.0.1.2")).toBeNull();
+  expect(resolveGitHubTagForNodeVersion("0.9.0.1")).toBeNull();
+  expect(resolveGitHubTagForNodeVersion("dev")).toBeNull();
 });

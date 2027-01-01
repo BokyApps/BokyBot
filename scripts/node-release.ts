@@ -1,7 +1,7 @@
 /**
  * Generates `NODE-RELEASE.json`, per-target `.sha256` sidecars, and `SHA256SUMS`
- * for BokyBot's decoupled GitHub Releases node distribution (both stable `vX.Y.Z`
- * releases and rolling `node-edge` pre-releases from `main`).
+ * for BokyBot's decoupled GitHub Releases node distribution (both stable `vx.y.z.a` / legacy
+ * `vX.Y.Z` releases and rolling `node-edge` pre-releases from `main`).
  *
  * Usage:
  *   bun scripts/node-release.ts build \

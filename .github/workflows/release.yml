@@ -161,8 +161,8 @@ jobs:
           plain="${VERSION#v}"
           tags=(--tag "$image:$VERSION" --tag "$image:$plain")
           # Only a final release moves the `<major>.<minor>` tag; a pre-release must not.
-          if [[ "$plain" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            tags+=(--tag "$image:${plain%.*}")
+          if [[ "$plain" =~ ^([0-9]+\.[0-9]+)\.[0-9]+(\.[0-9]+)?$ ]]; then
+            tags+=(--tag "$image:${BASH_REMATCH[1]}")
           fi
           docker buildx create --name bokybot --driver docker-container --use
           docker buildx build \
@@ -341,15 +341,9 @@ jobs:
           NO_STRIP: "true"
         run: |
           set -euo pipefail
-          plain="${VERSION#v}"
-          cat > apps/desktop/src-tauri/tauri.release.conf.json <<EOF
-          {
-            "version": "${plain}",
-            "bundle": {
-              "createUpdaterArtifacts": false
-            }
-          }
-          EOF
+          bun scripts/release.ts tauri-config \
+            --version "$VERSION" \
+            --out apps/desktop/src-tauri/tauri.release.conf.json
           cd apps/desktop
           bunx @tauri-apps/cli@2 build \
             --target "${{ matrix.rust_target }}" \

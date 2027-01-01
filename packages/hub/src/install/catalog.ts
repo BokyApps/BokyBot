@@ -37,7 +37,7 @@ const TARGET_NAMES: ReadonlySet<string> = new Set(
   NODE_TARGETS.map((t) => t.name),
 );
 const SHA256_HEX = /^[0-9a-f]{64}$/i;
-const STABLE_SEMVER_RE = /^v?(\d+\.\d+\.\d+)$/;
+const STABLE_SEMVER_RE = /^v?(\d+\.\d+\.\d+(?:\.\d+)?)$/;
 // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional sanitization of version/commit metadata
 const ASCII_CONTROL_RE = /[\u0000-\u001F\u007F]/g;
 
@@ -114,7 +114,7 @@ function hasAnyLocalBinary(nodeDir: string | undefined): boolean {
 /**
  * Selects the default GitHub Release tag for this Hub:
  * - Explicit `githubTag` override if valid
- * - `vX.Y.Z` for stable release builds (unless channel is explicitly `"branch"`)
+ * - `vx.y.z.a` (or legacy `vx.y.z`) for stable release builds (unless channel is explicitly `"branch"`)
  * - `node-edge` for `main` / `dev-*` / branch builds
  */
 export function resolveDefaultNodeReleaseTag(options: {
