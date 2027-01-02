@@ -141,11 +141,11 @@ const OFF = {
   devices: "Devices are turned off for now",
 } as const;
 
-test("a fresh Hub has routines, projects and devices on, sharing off and runtime sandbox on, and anyone signed in may read that", async () => {
+test("a fresh Hub has sharing, routines, projects, devices and runtime sandbox on, and anyone signed in may read that", async () => {
   const h = await hub();
   const expected = {
     features: {
-      sharing: false,
+      sharing: true,
       routines: true,
       projects: true,
       devices: true,
@@ -158,7 +158,7 @@ test("a fresh Hub has routines, projects and devices on, sharing off and runtime
 
 test("each area off refuses its methods with one 'turned off for now' error naming it; on, the same call works as before", async () => {
   const h = await hub();
-  for (const feature of ["routines", "projects", "devices"] as const)
+  for (const feature of ["routines", "projects", "devices", "sharing"] as const)
     await h.set(feature, false);
   const sampleTaskId = newId("task");
   const cases: [HubFeature, Method, () => unknown][] = [
@@ -172,6 +172,8 @@ test("each area off refuses its methods with one 'turned off for now' error nami
       "bot.create",
       () => ({ name: "Family helper", sharedWith: [h.member] }),
     ],
+    ["sharing", "brain.share.list", () => ({})],
+    ["sharing", "brain.spend.summary", () => ({})],
   ];
   for (const [feature, method, params] of cases) {
     expect(await h.refusal(h.call(h.owner, method, params()))).toEqual({

@@ -28,6 +28,7 @@ import {
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { Reauth } from "../settings/AccountPanel";
 import type { AuthApi } from "../settings/auth-api";
+import { useFeature } from "../shared/features.tsx";
 import { ApiBrainAdd, ApiBrainCard } from "./ApiBrains";
 import {
   type BrainClient,
@@ -276,6 +277,7 @@ export function BrainsPanel({
     onChange: announce,
     initialHarnesses,
   });
+  const sharingEnabled = useFeature("sharing");
   const [adding, setAdding] = useState(false);
   const [apiAdd, setApiAdd] = useState(false);
   const [account, setAccount] = useState<{ runtimeId: ManagedRuntimeId }>();
@@ -371,7 +373,7 @@ export function BrainsPanel({
                 }
                 onApproval={setApproval}
                 onComputerUse={setComputerUse}
-                onShare={setSharing}
+                {...(sharingEnabled ? { onShare: setSharing } : {})}
               />
             ),
           });
@@ -401,7 +403,7 @@ export function BrainsPanel({
             onChanged={announce}
             onApproval={setApproval}
             onComputerUse={setComputerUse}
-            onShare={setSharing}
+            {...(sharingEnabled ? { onShare: setSharing } : {})}
           />
         ),
       });
@@ -861,7 +863,12 @@ export function BrainsPanel({
             {ordered.map((entry) => entry.node)}
           </ul>
           <SharedWithYou brains={data.received} />
-          <BrainSpendBreakdown client={client} initialSummary={initialSpend} />
+          {sharingEnabled ? (
+            <BrainSpendBreakdown
+              client={client}
+              initialSummary={initialSpend}
+            />
+          ) : null}
         </>
       )}
       {notice ? (

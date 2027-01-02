@@ -8,6 +8,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   botManager,
   type ClientConnection,
+  createAccounts,
   createAgentLoop,
   createEventStream,
   createProviderService,
@@ -26,6 +27,7 @@ import {
   RpcError,
   TOS_BAN_RISK_ERROR_CODE,
   type UserId,
+  VERCEL_TOKEN_PASS_MODELS,
 } from "@bokybot/protocol";
 import { brainShareHandler } from "../../packages/hub/src/providers/brain-shares.ts";
 
@@ -629,5 +631,187 @@ describe("personal subscriptions", () => {
     );
     expect(refused.code).toBe(ErrorCode.NotFound);
     expect(h.storage.brainShares.list(h.member.user.id)).toEqual([]);
+  });
+
+  test("Vercel Token Pass shares end-to-end with newly created users (before and after first password change), enforces allowed models, never exposes keys, and supports edit + revoke", async () => {
+    const h = household();
+    const ownerId = h.owner.user.id;
+    const vaultStore = new Map<string, string>();
+    const accounts = createAccounts({
+      db: h.storage.db,
+      ownerId,
+      vault: {
+        put: (_userId, _name, value) => {
+          const ref = `vlt_${Math.random().toString(36).slice(2, 14)}`;
+          vaultStore.set(ref, value);
+          return ref;
+        },
+        get: (_userId, ref) => vaultStore.get(ref) ?? null,
+        delete: (_userId, ref) => vaultStore.delete(ref),
+      },
+      logger: silentLogger,
+    });
+    const created = await accounts.createMember({
+      loginName: "joe",
+      displayName: "Joe",
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error("expected member creation to succeed");
+    const joeId = created.member.userId;
+    expect(created.member.mustChangePassword).toBe(true);
+
+    // Owner configures Vercel AI Gateway in Token Pass mode.
+    const vercelTp = h.storage.providers.create(ownerId, {
+      id: newId("provider"),
+      scope: "user",
+      kind: "openai-compatible",
+      name: "Vercel AI Gateway",
+      baseUrl: "https://ai-gateway.vercel.sh/v1",
+      auth: "api_key",
+      secretRef: h.owner.provider.secretRef,
+      models: [...VERCEL_TOKEN_PASS_MODELS],
+      tokenPass: true,
+      enabled: true,
+      createdAt: NOON,
+    });
+    const tpRef = { kind: "api" as const, providerId: vercelTp.id };
+
+    // Newly created user appears in recipients BEFORE their first sign-in.
+    const listedBefore = await h.call(ownerId, "brain.share.list", {
+      brain: tpRef,
+    });
+    expect(listedBefore.recipients).toContainEqual({
+      userId: joeId,
+      displayName: "Joe",
+    });
+
+    // Sharing without ToS confirmation is refused with clear non-contradictory Vercel Token Pass copy.
+    const refused = await h.failure(
+      h.call(ownerId, "brain.share.upsert", {
+        brain: tpRef,
+        targetKind: "user",
+        targetUserId: joeId,
+        allowedModels: ["zai/glm-5.4"],
+      }),
+    );
+    expect(refused.code).toBe(ErrorCode.Conflict);
+    expect(refused.message).toContain("Vercel Token Pass");
+    expect(refused.message).not.toContain("(Vercel AI Gateway,");
+    expect(refused.data).toMatchObject({
+      code: TOS_BAN_RISK_ERROR_CODE,
+      trigger: "share_brain",
+      riskyBrains: [
+        {
+          label: "Vercel Token Pass",
+          sourceKind: "subscription_api",
+          providerId: vercelTp.id,
+        },
+      ],
+    });
+
+    // Sharing with confirmTosRisk: true succeeds and records acknowledgment.
+    const { share } = await h.call(ownerId, "brain.share.upsert", {
+      brain: tpRef,
+      targetKind: "user",
+      targetUserId: joeId,
+      allowedModels: ["zai/glm-5.4"],
+      confirmTosRisk: true,
+    });
+    expect(share.tosRiskAckAt).toBe(NOON);
+    expect(share.allowedModels).toEqual(["zai/glm-5.4"]);
+
+    // After Joe completes his forced first-login password change, he remains listed and can use the brain.
+    const signedIn = await accounts.login({
+      loginName: "joe",
+      password: created.temporaryPassphrase,
+      ip: "127.0.0.1",
+      userAgent: "test",
+    });
+    expect(signedIn.ok).toBe(true);
+    if (signedIn.ok) expect(signedIn.mustChangePassword).toBe(true);
+    const changedPw = await accounts.changePassword(
+      joeId,
+      created.temporaryPassphrase,
+      "Strong-New-Passphrase-2027!",
+      "127.0.0.1",
+      "test",
+    );
+    expect(changedPw.ok).toBe(true);
+
+    const listedAfter = await h.call(ownerId, "brain.share.list", {
+      brain: tpRef,
+    });
+    expect(listedAfter.recipients).toContainEqual({
+      userId: joeId,
+      displayName: "Joe",
+    });
+
+    // Joe sees ONLY the allowed Token Pass model, never the owner's key or provider row.
+    const joeBrains = await h.providers.apiBrains(joeId);
+    const sharedView = joeBrains.find((b) => b.id === `api:${vercelTp.id}`);
+    expect(sharedView?.ready).toBe(true);
+    expect(sharedView?.models.map((m) => m.id)).toEqual(["zai/glm-5.4"]);
+    expect(JSON.stringify(sharedView)).not.toContain(OWNER_KEY);
+    expect(await h.call(joeId, "provider.list")).toEqual({ providers: [] });
+
+    // Joe creates a private bot on the allowed model and gets a real reply using the owner's key.
+    const { bot: joeBot } = await h.call(joeId, "bot.create", {
+      name: "Joe's helper",
+      model: { providerId: vercelTp.id, model: "zai/glm-5.4" },
+    });
+    // Disallowed Token Pass model is rejected.
+    const wrongModel = await h.failure(
+      h.call(joeId, "bot.update", {
+        botId: joeBot.id,
+        model: { providerId: vercelTp.id, model: "moonshotai/kimi-k3" },
+      }),
+    );
+    expect(wrongModel.code).toBe(ErrorCode.InvalidParams);
+
+    const done = await h.run(joeBot, joeId);
+    expect(done.status).toBe("succeeded");
+    expect(h.requests.at(-1)?.key).toBe(`Bearer ${OWNER_KEY}`);
+
+    // Metered pay-as-you-go Vercel AI Gateway (tokenPass: false) shares with NO ToS confirmation and supports USD caps.
+    const vercelPayg = h.storage.providers.create(ownerId, {
+      id: newId("provider"),
+      scope: "user",
+      kind: "openai-compatible",
+      name: "Vercel Pay-as-you-go",
+      baseUrl: "https://ai-gateway.vercel.sh/v1",
+      auth: "api_key",
+      secretRef: h.owner.provider.secretRef,
+      models: ["openai/gpt-5"],
+      tokenPass: false,
+      enabled: true,
+      createdAt: NOON,
+    });
+    const paygShare = await h.call(ownerId, "brain.share.upsert", {
+      brain: { kind: "api", providerId: vercelPayg.id },
+      targetKind: "user",
+      targetUserId: joeId,
+      allowedModels: ["openai/gpt-5"],
+      dailyLimitUsd: 5,
+      monthlyLimitUsd: 25,
+    });
+    expect(paygShare.share.tosRiskAckAt).toBeUndefined();
+    expect(paygShare.share.dailyLimitUsd).toBe(5);
+    expect(paygShare.share.monthlyLimitUsd).toBe(25);
+
+    // Owner edits the share (widens allowed models without re-asking ToS risk) and then revokes it.
+    const updated = await h.call(ownerId, "brain.share.upsert", {
+      brain: tpRef,
+      targetKind: "user",
+      targetUserId: joeId,
+      allowedModels: ["zai/glm-5.4", "moonshotai/kimi-k3"],
+    });
+    expect(updated.share.id).toBe(share.id);
+    expect(updated.share.allowedModels).toEqual([
+      "zai/glm-5.4",
+      "moonshotai/kimi-k3",
+    ]);
+
+    await h.call(ownerId, "brain.share.remove", { shareId: share.id });
+    expect(h.providers.resolveModel(joeId, joeBot)).toBeNull();
   });
 });

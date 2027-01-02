@@ -48,7 +48,7 @@ const HubSettingsContext = createContext<HubSettingsValue>({
 
 export const DEFAULT_SETTINGS: HubSettings = {
   features: {
-    sharing: false,
+    sharing: true,
     routines: true,
     projects: true,
     devices: true,

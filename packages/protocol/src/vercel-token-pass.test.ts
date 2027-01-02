@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { ProviderId } from "./ids.ts";
 import { SubscriptionId } from "./runtimes.ts";
-import { classifyProviderTosRisk } from "./sharing-risk.ts";
+import {
+  classifyProviderTosRisk,
+  formatMeteredApiAlternatives,
+  formatTosBanRiskMessage,
+  TOS_BAN_RISK_ERROR_CODE,
+} from "./sharing-risk.ts";
 import {
   filterVercelTokenPassModels,
   isVercelAiGatewayUrl,
@@ -116,9 +121,52 @@ describe("vercel-token-pass protocol helpers", () => {
     expect(tp).toEqual({
       slot: "primary",
       brainId: `api:${id}`,
-      label: "Vercel AI Gateway",
+      label: "Vercel Token Pass",
       sourceKind: "subscription_api",
       providerId: id,
     });
+
+    const customNamedTp = classifyProviderTosRisk({
+      id,
+      name: "Work Vercel",
+      auth: "api_key",
+      baseUrl: "https://ai-gateway.vercel.sh/v1",
+      tokenPass: true,
+    });
+    expect(customNamedTp?.label).toBe("Work Vercel (Vercel Token Pass)");
+
+    const alreadyNamedTp = classifyProviderTosRisk({
+      id,
+      name: "My Token Pass",
+      auth: "api_key",
+      baseUrl: "https://ai-gateway.vercel.sh/v1",
+      tokenPass: true,
+    });
+    expect(alreadyNamedTp?.label).toBe("My Token Pass");
+
+    if (!tp) throw new Error("expected Vercel Token Pass risk entry");
+    const msg = formatTosBanRiskMessage({
+      code: TOS_BAN_RISK_ERROR_CODE,
+      trigger: "share_brain",
+      sharedUserCount: 1,
+      riskyBrains: [tp],
+    });
+    expect(msg).toContain("Vercel Token Pass");
+    expect(msg).not.toContain("(Vercel AI Gateway,");
+    expect(msg).toContain("turn off Token Pass on Vercel AI Gateway");
+    expect(formatMeteredApiAlternatives([tp])).not.toContain(
+      "Vercel AI Gateway",
+    );
+    expect(
+      formatMeteredApiAlternatives([
+        {
+          slot: "primary",
+          brainId: "harness:claude-code:default",
+          label: "Claude Code",
+          sourceKind: "harness",
+          runtimeId: "claude-code",
+        },
+      ]),
+    ).toContain("Vercel AI Gateway (pay-as-you-go)");
   });
 });

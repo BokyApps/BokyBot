@@ -3,13 +3,15 @@
  * personal subscription) and spend breakdown, and what a recipient sees and picks.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import type { HubClient } from "@bokybot/client";
+import { createStore, type HubClient } from "@bokybot/client";
+import { HubProvider } from "@bokybot/client/react";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
 import {
   type BotBrain,
   type BrainShareView,
   type BrainSpendSummary,
   type BrainView,
+  classifyProviderTosRisk,
   ErrorCode,
   makeBrainBudget,
   type ProviderId,
@@ -18,9 +20,11 @@ import {
   TOS_BAN_RISK_ERROR_CODE,
   type TosRiskyBrainEntry,
   type UserId,
+  VERCEL_TOKEN_PASS_MODELS,
 } from "@bokybot/protocol";
 import { useState } from "react";
 import { authApi } from "../settings/auth-api.ts";
+import { HubSettingsProvider } from "../shared/features.tsx";
 import { BrainPicker } from "./BrainPicker.tsx";
 import {
   BrainShareModal,
@@ -259,6 +263,243 @@ describe("the share dialog", () => {
     for (const bad of ["-1", "1,5", "1e9", "five", "99999999"]) {
       expect(parseLimit(bad)).toBeUndefined();
     }
+  });
+
+  test("Vercel Token Pass shows non-contradictory banner/dialog copy, filters 9 models, and completes confirm + edit + stop", async () => {
+    const JOE = "usr_joe00000001" as UserId;
+    const TEST_USER = "usr_test0000001" as UserId;
+    const vercelTpRisk = classifyProviderTosRisk({
+      id: PROVIDER,
+      name: "Vercel AI Gateway",
+      auth: "api_key",
+      baseUrl: "https://ai-gateway.vercel.sh/v1",
+      tokenPass: true,
+    });
+    if (!vercelTpRisk) throw new Error("expected Vercel Token Pass risk");
+    const vercelTp: ShareableBrain = {
+      ref: { kind: "api", providerId: PROVIDER },
+      label: "Vercel AI Gateway",
+      models: [...VERCEL_TOKEN_PASS_MODELS],
+      risk: vercelTpRisk,
+    };
+
+    const sent: Sent[] = [];
+    let shares: BrainShareView[] = [];
+    const request = async (method: string, params: Record<string, unknown>) => {
+      if (method === "brain.share.list") {
+        return {
+          shares,
+          recipients: [
+            { userId: JOE, displayName: "Joe" },
+            { userId: TEST_USER, displayName: "test" },
+          ],
+        };
+      }
+      sent.push({ method, params });
+      if (method === "brain.share.remove") {
+        shares = shares.filter((s) => s.id !== params.shareId);
+        return { removed: true };
+      }
+      if (method !== "brain.share.upsert") throw new Error(`no ${method}`);
+      if (params.confirmTosRisk !== true && shares.length === 0) {
+        throw new RpcError(ErrorCode.Conflict, "ban risk", {
+          code: TOS_BAN_RISK_ERROR_CODE,
+          trigger: "share_brain",
+          sharedUserCount: 1,
+          riskyBrains: [vercelTpRisk],
+        });
+      }
+      const share = {
+        id: "bsh_vercel000001",
+        brainId: `api:${PROVIDER}`,
+        createdAt: 1,
+        updatedAt: 1,
+        ...params,
+        ...(params.targetUserId === JOE ? { targetName: "Joe" } : {}),
+      } as unknown as BrainShareView;
+      shares = [share];
+      return { share };
+    };
+    const hub = {
+      sent,
+      client: { request: request as HubClient["request"] },
+    };
+
+    await openModal(hub, vercelTp);
+
+    // Banner clearly names Vercel Token Pass and does not contradict itself.
+    const banner = screen().getByTestId("tos-ban-risk-banner-brain_share");
+    expect(banner.textContent).toContain(
+      "Account ban risk: Vercel Token Pass is a personal subscription",
+    );
+    expect(banner.textContent).not.toContain(
+      "Vercel AI Gateway is a personal subscription",
+    );
+    expect(banner.textContent).not.toContain("(Vercel AI Gateway,");
+    expect(banner.textContent).toContain(
+      "turn off Token Pass on Vercel AI Gateway for pay-as-you-go",
+    );
+
+    // Share with dropdown is enabled and lists newly created active users.
+    const select = screen().getByLabelText("Share with") as HTMLSelectElement;
+    expect(select.disabled).toBe(false);
+    expect([...select.options].map((o) => o.textContent)).toEqual([
+      "Pick someone",
+      "All Hub members",
+      "Joe",
+      "test",
+    ]);
+
+    await change("Share with", JOE);
+    await click("radio", "Only the models you pick");
+
+    // Search filters the 9 Token Pass models cleanly and shows empty-search feedback.
+    await change("Search models", "no-such-model");
+    expect(screen().getByText("No models match that search.")).toBeDefined();
+    await change("Search models", "glm-5.4");
+    await click("checkbox", "zai/glm-5.4");
+
+    // Submitting pops the ToS confirmation dialog with non-contradictory copy.
+    await click("button", "Share brain");
+    const alertDialog = screen().getByRole("alertdialog");
+    expect(alertDialog.textContent).toContain(
+      "You are about to share your personal Vercel Token Pass brain",
+    );
+    expect(alertDialog.textContent).toContain("turn off Token Pass");
+    expect(alertDialog.textContent).not.toContain(
+      "Vercel AI Gateway, OpenRouter",
+    );
+    await click("checkbox", /permanent account ban/);
+    await click("button", /accept ban risk/);
+
+    expect(sent.at(-1)).toEqual({
+      method: "brain.share.upsert",
+      params: {
+        brain: vercelTp.ref,
+        targetKind: "user",
+        targetUserId: JOE,
+        allowedModels: ["zai/glm-5.4"],
+        dailyLimitUsd: null,
+        monthlyLimitUsd: null,
+        confirmTosRisk: true,
+      },
+    });
+    expect(
+      screen().getByRole("list", { name: "Shared with" }).textContent,
+    ).toContain("Joe");
+
+    // Owner can edit and revoke cleanly.
+    await click("button", "Change Joe");
+    await click("radio", "Every model you have turned on");
+    await click("button", "Save changes");
+    expect(sent.at(-1)?.params).toMatchObject({
+      targetUserId: JOE,
+      allowedModels: null,
+    });
+    await click("button", "Stop sharing with Joe");
+    expect(screen().queryByRole("list", { name: "Shared with" })).toBeNull();
+  });
+
+  test("explains when sharing is turned off and recovers via Try again", async () => {
+    let blocked = true;
+    const hub = {
+      sent: [] as Sent[],
+      client: {
+        request: (async (method: string) => {
+          if (method === "brain.share.list" && blocked) {
+            throw new RpcError(
+              ErrorCode.Forbidden,
+              "Bot sharing is turned off for now",
+            );
+          }
+          return {
+            shares: [],
+            recipients: [{ userId: KIM, displayName: "Kim" }],
+          };
+        }) as HubClient["request"],
+      },
+    };
+    await openModal(hub, vercel);
+    expect(screen().getByRole("alert").textContent).toContain(
+      "Settings → Advanced → Features",
+    );
+    blocked = false;
+    await click("button", "Try again");
+    const select = screen().getByLabelText("Share with") as HTMLSelectElement;
+    expect(select.disabled).toBe(false);
+    expect(select.textContent).toContain("Kim");
+  });
+
+  test("BrainsPanel hides Share brain and spend breakdown when sharing feature is turned off", async () => {
+    const own: ProviderView = {
+      id: PROVIDER,
+      scope: "user",
+      kind: "openai-compatible",
+      name: "Vercel AI Gateway",
+      baseUrl: "https://ai-gateway.vercel.sh/v1",
+      auth: "api_key",
+      models: ["zai/glm-5.4"],
+      tokenPass: true,
+      enabled: true,
+      createdAt: 1,
+      mine: true,
+      hasKey: true,
+    };
+    const store = createStore();
+    const calls: string[] = [];
+    const client = {
+      store,
+      connect: async () => {},
+      close: async () => {},
+      connection: {
+        state: "live",
+        user: { id: "usr_owner", displayName: "Owner", role: "owner" },
+      },
+      subscribeConnection: () => () => {},
+      botList: never,
+      providerList: never,
+      providerTest: never,
+      capabilityList: never,
+      request: (async (method: string) => {
+        calls.push(method);
+        if (method === "hub.settings.get") {
+          return {
+            features: {
+              sharing: false,
+              routines: true,
+              projects: true,
+              devices: true,
+            },
+            runtimeSandbox: true,
+          };
+        }
+        return never();
+      }) as HubClient["request"],
+    } as unknown as HubClient;
+
+    await rtl.act(async () => {
+      rtl.render(
+        <HubProvider client={client} autoConnect={false}>
+          <HubSettingsProvider>
+            <BrainsPanel
+              client={client}
+              api={api}
+              totp={false}
+              owner={true}
+              initialExpanded={`api:${PROVIDER}`}
+              initialSettings={{ bots: [], runtimes: [], presets: {} }}
+              initialHarnesses={[]}
+              initialProviders={[own]}
+              initialReceived={[]}
+            />
+          </HubSettingsProvider>
+        </HubProvider>,
+      );
+    });
+    expect(
+      screen().queryByRole("button", { name: /Share Vercel AI Gateway/i }),
+    ).toBeNull();
+    expect(calls).not.toContain("brain.spend.summary");
   });
 });
 

@@ -1934,7 +1934,7 @@ test("DF-65 adds the owner's switches as a new table, with every feature off and
   }
   expect(hubSettingsRepo(db).all()).toEqual({
     features: {
-      sharing: false,
+      sharing: true,
       routines: true,
       projects: true,
       devices: true,

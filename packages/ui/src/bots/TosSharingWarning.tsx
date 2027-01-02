@@ -16,7 +16,9 @@ import {
   type BotBrain,
   type BrainView,
   evaluateBotTosSharingTransition,
+  formatMeteredApiAlternatives,
   formatRiskyBrainNames,
+  hasVercelTokenPassRisk,
   type ModelPresetView,
   type ProviderView,
   parseTosBanRiskError,
@@ -103,6 +105,11 @@ export function TosBanRiskBanner({
     );
   }
 
+  const meteredList = formatMeteredApiAlternatives(riskyBrains);
+  const vercelHint = hasVercelTokenPassRisk(riskyBrains)
+    ? " — or turn off Token Pass on Vercel AI Gateway for pay-as-you-go —"
+    : "";
+
   const headline =
     context === "gateway"
       ? `Account ban risk: multi-user groups use ${brainNames}`
@@ -114,12 +121,12 @@ export function TosBanRiskBanner({
 
   const detail =
     context === "gateway"
-      ? "Allowing multi-user gateway groups on a personal subscription can violate provider Terms of Service and get your account permanently banned. Consider switching this bot to a metered API brain (OpenRouter, Anthropic API, OpenAI API, Gemini API, or NanoGPT)."
+      ? `Allowing multi-user gateway groups on a personal subscription can violate provider Terms of Service and get your account permanently banned. Consider switching this bot to a metered API brain (${meteredList})${vercelHint}.`
       : context === "brain_share"
-        ? "Letting other people use your personal subscription can violate provider Terms of Service and get your account permanently banned. Share a metered API brain (Vercel AI Gateway, OpenRouter, Anthropic API, OpenAI API, Gemini API, or NanoGPT) to stay safe."
+        ? `Letting other people use your personal subscription can violate provider Terms of Service and get your account permanently banned. Share a metered API brain (${meteredList})${vercelHint} to stay safe.`
         : sharedUserCount && sharedUserCount > 0
-          ? `This bot is shared with ${pluralPeople(sharedUserCount)} using a personal subscription. Sharing personal subscriptions across multiple users can violate provider Terms of Service and get your account permanently banned. Switch to a metered API brain (OpenRouter, Anthropic API, OpenAI API, Gemini API, or NanoGPT) to stay safe.`
-          : "Sharing a personal subscription across multiple users can violate provider Terms of Service and get your account permanently banned. Switch to a metered API brain (OpenRouter, Anthropic API, OpenAI API, Gemini API, or NanoGPT) to stay safe.";
+          ? `This bot is shared with ${pluralPeople(sharedUserCount)} using a personal subscription. Sharing personal subscriptions across multiple users can violate provider Terms of Service and get your account permanently banned. Switch to a metered API brain (${meteredList})${vercelHint} to stay safe.`
+          : `Sharing a personal subscription across multiple users can violate provider Terms of Service and get your account permanently banned. Switch to a metered API brain (${meteredList})${vercelHint} to stay safe.`;
 
   return (
     <div
@@ -322,10 +329,24 @@ export function TosBanRiskDialog({
                 ? "Share a metered"
                 : "Switch this shared bot to a metered"}{" "}
               <strong>API brain</strong> instead — such as{" "}
-              <strong>Vercel AI Gateway</strong>, <strong>OpenRouter</strong>,{" "}
-              <strong>Anthropic API</strong>, <strong>OpenAI API</strong>,{" "}
-              <strong>Google Gemini API</strong>, or <strong>NanoGPT</strong>.
-              API brains bill per token and are built for multi-user bots.
+              {hasVercelTokenPassRisk(data.riskyBrains) ? (
+                <>
+                  <strong>OpenRouter</strong>, <strong>Anthropic API</strong>,{" "}
+                  <strong>OpenAI API</strong>,{" "}
+                  <strong>Google Gemini API</strong>, or{" "}
+                  <strong>NanoGPT</strong> (or turn off Token Pass on{" "}
+                  <strong>Vercel AI Gateway</strong> for pay-as-you-go)
+                </>
+              ) : (
+                <>
+                  <strong>Vercel AI Gateway (pay-as-you-go)</strong>,{" "}
+                  <strong>OpenRouter</strong>, <strong>Anthropic API</strong>,{" "}
+                  <strong>OpenAI API</strong>,{" "}
+                  <strong>Google Gemini API</strong>, or{" "}
+                  <strong>NanoGPT</strong>
+                </>
+              )}
+              . API brains bill per token and are built for multi-user bots.
             </p>
           </div>
 

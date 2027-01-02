@@ -115,8 +115,16 @@ function summaryOf(share: BrainShareView): string {
   ].join(" · ");
 }
 
+function errorMessageOf(e: unknown): string {
+  return e instanceof Error ? e.message : "";
+}
+
 function why(e: unknown): string {
   switch (codeOf(e)) {
+    case ErrorCode.Forbidden:
+      return errorMessageOf(e).toLowerCase().includes("turned off")
+        ? "Sharing is turned off right now. Turn on Bot sharing in Settings → Advanced → Features."
+        : "You don't have permission to share this brain.";
     case ErrorCode.InvalidParams:
       return "The Hub refused that. Check the person, the models and the limits.";
     case ErrorCode.NotFound:
@@ -181,30 +189,36 @@ function ModelLimit({
               onChange={(e) => setQuery(e.currentTarget.value)}
             />
           ) : null}
-          <ul
-            aria-label="Allowed models"
-            className="flex max-h-52 min-w-0 flex-col overflow-y-auto"
-          >
-            {shown.map((m) => (
-              <li key={m}>
-                <label className="flex min-h-11 min-w-0 items-center gap-2 sm:min-h-8">
-                  <input
-                    type="checkbox"
-                    checked={allowed.includes(m)}
-                    disabled={disabled}
-                    onChange={(e) =>
-                      onChange(
-                        e.currentTarget.checked
-                          ? [...allowed, m]
-                          : allowed.filter((other) => other !== m),
-                      )
-                    }
-                  />
-                  <span className="min-w-0 break-all">{m}</span>
-                </label>
-              </li>
-            ))}
-          </ul>
+          {shown.length === 0 ? (
+            <p className="py-2 text-xs text-muted">
+              No models match that search.
+            </p>
+          ) : (
+            <ul
+              aria-label="Allowed models"
+              className="flex max-h-52 min-w-0 flex-col overflow-y-auto"
+            >
+              {shown.map((m) => (
+                <li key={m}>
+                  <label className="flex min-h-11 min-w-0 items-center gap-2 sm:min-h-8">
+                    <input
+                      type="checkbox"
+                      checked={allowed.includes(m)}
+                      disabled={disabled}
+                      onChange={(e) =>
+                        onChange(
+                          e.currentTarget.checked
+                            ? [...allowed, m]
+                            : allowed.filter((other) => other !== m),
+                        )
+                      }
+                    />
+                    <span className="min-w-0 break-all">{m}</span>
+                  </label>
+                </li>
+              ))}
+            </ul>
+          )}
           <p className="text-xs text-muted">
             {allowed.length} of {models.length} picked
           </p>
@@ -257,11 +271,13 @@ export function BrainShareModal({
   onChanged: () => void;
 }) {
   const headingId = useId();
+  const formId = useId();
   const dialog = useRef<HTMLDivElement>(null);
   const [shares, setShares] = useState<readonly BrainShareView[]>();
   const [people, setPeople] = useState<readonly BrainShareRecipient[]>([]);
   const [draft, setDraft] = useState<BrainShareDraft>(EMPTY);
   const [busy, setBusy] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [message, setMessage] = useState<string>();
   const [problem, setProblem] = useState<string>();
   const [tos, setTos] = useState<TosBanRiskErrorData>();
@@ -272,14 +288,27 @@ export function BrainShareModal({
   const brainKey = JSON.stringify(brainRef);
   // biome-ignore lint/correctness/useExhaustiveDependencies: `brainKey` stands for the ref, which callers rebuild on every render
   const load = useCallback(async () => {
+    setLoadFailed(false);
     const r = await client.request("brain.share.list", { brain: brainRef });
     setShares(r.shares);
     setPeople(r.recipients);
   }, [client, brainKey]);
 
-  useEffect(() => {
-    load().catch(() => setProblem("Couldn't read who it's shared with."));
+  const reload = useCallback(() => {
+    setProblem(undefined);
+    load().catch((e) => {
+      setLoadFailed(true);
+      setProblem(
+        codeOf(e) === ErrorCode.Forbidden
+          ? why(e)
+          : "Couldn't read who it's shared with.",
+      );
+    });
   }, [load]);
+
+  useEffect(() => {
+    reload();
+  }, [reload]);
 
   useEffect(() => {
     const previous = document.activeElement;
@@ -419,10 +448,10 @@ export function BrainShareModal({
           aria-modal="true"
           aria-labelledby={headingId}
           tabIndex={-1}
-          className="flex max-h-[calc(100dvh-1.5rem)] w-full max-w-lg flex-col gap-4 overflow-y-auto rounded-card border border-border bg-bg p-4 text-start text-fg shadow-xl outline-none sm:p-5"
+          className="flex max-h-[calc(100dvh-1.5rem)] w-full max-w-lg flex-col overflow-hidden rounded-card border border-border bg-bg text-start text-fg shadow-xl outline-none"
           onKeyDown={onKeyDown}
         >
-          <div className="flex items-start justify-between gap-3">
+          <div className="flex shrink-0 items-start justify-between gap-3 border-b border-border px-4 py-3 sm:px-5 sm:py-4">
             <div className="min-w-0">
               <h2 id={headingId} className="break-words text-lg font-semibold">
                 Share {brain.label}
@@ -438,138 +467,173 @@ export function BrainShareModal({
             </button>
           </div>
 
-          {brain.risk ? (
-            <TosBanRiskBanner
-              riskyBrains={[brain.risk]}
-              context="brain_share"
-            />
-          ) : null}
-          {brainRef.kind === "harness" ? (
-            <p className="text-sm text-muted">
-              Members will see this brain, but can't run their own bots on it
-              yet. An API brain works for them right away.
-            </p>
-          ) : null}
-
-          {shares && shares.length > 0 ? (
-            <ul
-              aria-label="Shared with"
-              className="flex min-w-0 flex-col gap-2"
-            >
-              {shares.map((share) => (
-                <li
-                  key={share.id}
-                  className="flex min-w-0 flex-wrap items-center gap-2 rounded-card border border-border bg-surface p-2.5 text-sm"
-                >
-                  <div className="min-w-0 flex-1 basis-40">
-                    <p className="break-words font-medium">{nameOf(share)}</p>
-                    <p className="text-xs text-muted">{summaryOf(share)}</p>
-                  </div>
-                  <button
-                    type="button"
-                    className={button}
-                    aria-label={`Change ${nameOf(share)}`}
-                    disabled={busy}
-                    onClick={() => {
-                      setMessage(undefined);
-                      setProblem(undefined);
-                      setDraft(draftOf(share, models));
-                    }}
-                  >
-                    Change
-                  </button>
-                  <button
-                    type="button"
-                    className={`${button} text-danger`}
-                    aria-label={`Stop sharing with ${nameOf(share)}`}
-                    disabled={busy}
-                    onClick={() => remove(share)}
-                  >
-                    Stop
-                  </button>
-                </li>
-              ))}
-            </ul>
-          ) : null}
-
-          <form
-            className="flex min-w-0 flex-col gap-3"
-            onSubmit={(e: FormEvent) => {
-              e.preventDefault();
-              save();
-            }}
-          >
-            <label className="flex flex-col gap-1 text-sm">
-              <span className="text-muted">Share with</span>
-              <select
-                className={field}
-                value={draft.target}
-                disabled={busy || shares === undefined}
-                onChange={(e) => {
-                  const target = e.currentTarget.value;
-                  const existing = shares?.find((s) => targetOf(s) === target);
-                  setDraft(
-                    existing ? draftOf(existing, models) : { ...draft, target },
-                  );
-                }}
-              >
-                <option value="">Pick someone</option>
-                <option value={EVERYONE}>All Hub members</option>
-                {people.map((p) => (
-                  <option key={p.userId} value={p.userId}>
-                    {p.displayName}
-                  </option>
-                ))}
-              </select>
-            </label>
-            {brain.models ? (
-              <ModelLimit
-                models={models}
-                allowed={draft.allowedModels}
-                disabled={busy}
-                onChange={(allowedModels) =>
-                  setDraft({ ...draft, allowedModels })
-                }
+          <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 py-4 sm:px-5">
+            {brain.risk ? (
+              <TosBanRiskBanner
+                riskyBrains={[brain.risk]}
+                context="brain_share"
               />
             ) : null}
-            {metered ? (
-              <div className="flex min-w-0 flex-col gap-1">
-                <div className="flex flex-wrap gap-3">
-                  <LimitField
-                    label="Daily limit (USD)"
-                    value={draft.daily}
-                    disabled={busy}
-                    onChange={(daily) => setDraft({ ...draft, daily })}
-                  />
-                  <LimitField
-                    label="Monthly limit (USD)"
-                    value={draft.monthly}
-                    disabled={busy}
-                    onChange={(monthly) => setDraft({ ...draft, monthly })}
-                  />
-                </div>
-                <p className="text-xs text-muted">
-                  Each person gets the full limit. Their bots stop when it's
-                  used up. Days and months start at midnight UTC.
-                </p>
-              </div>
+            {brainRef.kind === "harness" ? (
+              <p className="text-sm text-muted">
+                Members will see this brain, but can't run their own bots on it
+                yet. An API brain works for them right away.
+              </p>
             ) : null}
+
+            {shares && shares.length > 0 ? (
+              <ul
+                aria-label="Shared with"
+                className="flex min-w-0 flex-col gap-2"
+              >
+                {shares.map((share) => (
+                  <li
+                    key={share.id}
+                    className="flex min-w-0 flex-wrap items-center gap-2 rounded-card border border-border bg-surface p-2.5 text-sm"
+                  >
+                    <div className="min-w-0 flex-1 basis-40">
+                      <p className="break-words font-medium">{nameOf(share)}</p>
+                      <p className="text-xs text-muted">{summaryOf(share)}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className={button}
+                      aria-label={`Change ${nameOf(share)}`}
+                      disabled={busy}
+                      onClick={() => {
+                        setMessage(undefined);
+                        setProblem(undefined);
+                        setDraft(draftOf(share, models));
+                      }}
+                    >
+                      Change
+                    </button>
+                    <button
+                      type="button"
+                      className={`${button} text-danger`}
+                      aria-label={`Stop sharing with ${nameOf(share)}`}
+                      disabled={busy}
+                      onClick={() => remove(share)}
+                    >
+                      Stop
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+
+            <form
+              id={formId}
+              className="flex min-w-0 flex-col gap-3"
+              onSubmit={(e: FormEvent) => {
+                e.preventDefault();
+                save();
+              }}
+            >
+              <label className="flex flex-col gap-1 text-sm">
+                <span className="text-muted">Share with</span>
+                <select
+                  className={field}
+                  value={draft.target}
+                  disabled={busy || shares === undefined}
+                  onChange={(e) => {
+                    const target = e.currentTarget.value;
+                    const existing = shares?.find(
+                      (s) => targetOf(s) === target,
+                    );
+                    setDraft(
+                      existing
+                        ? draftOf(existing, models)
+                        : { ...draft, target },
+                    );
+                  }}
+                >
+                  <option value="">Pick someone</option>
+                  <option value={EVERYONE}>All Hub members</option>
+                  {people.map((p) => (
+                    <option key={p.userId} value={p.userId}>
+                      {p.displayName}
+                    </option>
+                  ))}
+                </select>
+                {shares !== undefined && people.length === 0 ? (
+                  <span className="text-xs text-muted">
+                    Add people in Settings → Users to share with a specific
+                    person.
+                  </span>
+                ) : null}
+              </label>
+              {brain.models ? (
+                <ModelLimit
+                  models={models}
+                  allowed={draft.allowedModels}
+                  disabled={busy || shares === undefined}
+                  onChange={(allowedModels) =>
+                    setDraft({ ...draft, allowedModels })
+                  }
+                />
+              ) : null}
+              {metered ? (
+                <div className="flex min-w-0 flex-col gap-1">
+                  <div className="flex flex-wrap gap-3">
+                    <LimitField
+                      label="Daily limit (USD)"
+                      value={draft.daily}
+                      disabled={busy || shares === undefined}
+                      onChange={(daily) => setDraft({ ...draft, daily })}
+                    />
+                    <LimitField
+                      label="Monthly limit (USD)"
+                      value={draft.monthly}
+                      disabled={busy || shares === undefined}
+                      onChange={(monthly) => setDraft({ ...draft, monthly })}
+                    />
+                  </div>
+                  <p className="text-xs text-muted">
+                    Each person gets the full limit. Their bots stop when it's
+                    used up. Days and months start at midnight UTC.
+                  </p>
+                </div>
+              ) : null}
+            </form>
+          </div>
+
+          <div className="flex shrink-0 flex-col gap-2 border-t border-border bg-bg px-4 py-3 sm:px-5">
             {problem ? (
               <p role="alert" className="text-sm text-danger">
                 {problem}
               </p>
             ) : null}
-            <p role="status" className="text-sm text-muted">
-              {message}
-            </p>
-            <button
-              type="submit"
-              className={`${primary} self-start`}
-              disabled={busy || shares === undefined}
-            >
-              {busy ? "Saving…" : editing ? "Save changes" : "Share brain"}
-            </button>
-          </form>
+            {message ? (
+              <p role="status" className="text-sm text-muted">
+                {message}
+              </p>
+            ) : (
+              <p role="status" className="sr-only">
+                {message}
+              </p>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="submit"
+                form={formId}
+                className={primary}
+                disabled={busy || shares === undefined}
+              >
+                {busy ? "Saving…" : editing ? "Save changes" : "Share brain"}
+              </button>
+              {loadFailed ? (
+                <button
+                  type="button"
+                  className={button}
+                  disabled={busy}
+                  onClick={reload}
+                >
+                  Try again
+                </button>
+              ) : null}
+            </div>
+          </div>
         </div>
       </div>
       {tos ? (

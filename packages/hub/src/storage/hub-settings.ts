@@ -10,7 +10,7 @@ export function hubSettingsRepo(db: Database) {
   );
   const get = (key: HubSettingKey): boolean => {
     const row = qGet.get(key);
-    return row ? row.value === 1 : key !== "sharing";
+    return row ? row.value === 1 : true;
   };
   return {
     get,

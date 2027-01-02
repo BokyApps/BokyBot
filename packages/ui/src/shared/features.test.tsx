@@ -91,9 +91,9 @@ const ALL_OFF: HubSettings = {
   runtimeSandbox: true,
 };
 
-test("out-of-the-box defaults keep routines, projects and devices on and sharing off", () => {
+test("out-of-the-box defaults keep sharing, routines, projects and devices on", () => {
   expect(DEFAULT_SETTINGS.features).toEqual({
-    sharing: false,
+    sharing: true,
     routines: true,
     projects: true,
     devices: true,

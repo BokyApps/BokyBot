@@ -128,6 +128,38 @@ export function isSubscriptionApiBaseUrl(baseUrl: string | undefined): boolean {
   return false;
 }
 
+function vercelTokenPassRiskLabel(name: string | undefined): string {
+  const trimmed = name?.trim();
+  if (!trimmed || /^vercel(\s+ai\s+gateway)?$/i.test(trimmed)) {
+    return "Vercel Token Pass";
+  }
+  if (/token\s+pass/i.test(trimmed)) {
+    return trimmed;
+  }
+  return `${trimmed} (Vercel Token Pass)`;
+}
+
+/** True when any risky brain entry represents a Vercel Token Pass subscription. */
+export function hasVercelTokenPassRisk(
+  entries: readonly TosRiskyBrainEntry[],
+): boolean {
+  return entries.some(
+    (entry) =>
+      entry.sourceKind === "subscription_api" &&
+      /vercel|token\s+pass/i.test(entry.label),
+  );
+}
+
+/** Metered pay-per-token API brain alternatives for ToS ban-risk guidance. */
+export function formatMeteredApiAlternatives(
+  entries: readonly TosRiskyBrainEntry[],
+): string {
+  if (hasVercelTokenPassRisk(entries)) {
+    return "OpenRouter, Anthropic API, OpenAI API, Gemini API, or NanoGPT";
+  }
+  return "Vercel AI Gateway (pay-as-you-go), OpenRouter, Anthropic API, OpenAI API, Gemini API, or NanoGPT";
+}
+
 /**
  * Classifies one provider for multi-user ToS account-ban risk.
  * Metered API keys (`auth: "api_key"`) and local/self-hosted keyless endpoints
@@ -167,7 +199,7 @@ export function classifyProviderTosRisk(
     return {
       slot,
       brainId: `api:${provider.id}`,
-      label: provider.name || "Vercel Token Pass",
+      label: vercelTokenPassRiskLabel(provider.name),
       sourceKind: "subscription_api",
       providerId: provider.id,
       ...(presetName ? { presetName } : {}),
@@ -354,8 +386,12 @@ export function formatRiskyBrainNames(
 /** Plain-English error message for Hub RPC rejections lacking explicit confirmation. */
 export function formatTosBanRiskMessage(data: TosBanRiskErrorData): string {
   const brains = formatRiskyBrainNames(data.riskyBrains);
+  const meteredList = formatMeteredApiAlternatives(data.riskyBrains);
+  const vercelHint = hasVercelTokenPassRisk(data.riskyBrains)
+    ? " — or turn off Token Pass on Vercel AI Gateway for pay-as-you-go —"
+    : "";
   if (data.trigger === "share_brain") {
-    return `Sharing your personal ${brains} brain with other people risks a permanent account ban for violating provider Terms of Service. Share a metered API brain (Vercel AI Gateway, OpenRouter, Anthropic API, OpenAI API, Gemini API, or NanoGPT) instead, or retry with confirmTosRisk: true.`;
+    return `Sharing your personal ${brains} brain with other people risks a permanent account ban for violating provider Terms of Service. Share a metered API brain (${meteredList})${vercelHint} instead, or retry with confirmTosRisk: true.`;
   }
   const target = data.botName ? `"${data.botName}"` : "this bot";
   const subject =
@@ -366,5 +402,5 @@ export function formatTosBanRiskMessage(data: TosBanRiskErrorData): string {
         : data.trigger === "change_brain"
           ? `Switching shared bot ${target} to ${brains}`
           : `Sharing ${target} on ${brains}`;
-  return `${subject} risks a permanent account ban for violating provider Terms of Service. Switch to a metered API brain (OpenRouter, Anthropic API, OpenAI API, Gemini API, or NanoGPT) or retry with acknowledgeTosBanRisk: true.`;
+  return `${subject} risks a permanent account ban for violating provider Terms of Service. Switch to a metered API brain (${meteredList})${vercelHint} or retry with acknowledgeTosBanRisk: true.`;
 }
