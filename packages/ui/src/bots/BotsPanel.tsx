@@ -99,6 +99,8 @@ export interface BotsPanelProps {
   userId?: UserId | undefined;
   /** Alias for `userId` kept for multi-user S3 callers and tests. */
   me?: UserId | undefined;
+  /** False while the live Hub WebSocket is still connecting; skips early failing loads. */
+  connected?: boolean;
   /**
    * The caller's own devices: a folder may only be mounted on one of them (SB-02). The
    * panel itself is given them, so it renders without a live connection (the proof does).
@@ -131,11 +133,13 @@ export interface BotsPanelProps {
  */
 export function BotsSection(props: BotsPanelProps) {
   const devices = useDevices();
-  const user = useConnection().user;
+  const connection = useConnection();
+  const user = connection.user;
   return (
     <BotsPanel
       {...props}
       userId={user?.id}
+      connected={connection.state === "live"}
       devices={devices.filter(
         (d) => d.userId === user?.id && d.revokedAt === undefined,
       )}
@@ -150,6 +154,7 @@ export function BotsPanel({
   owner,
   userId,
   me,
+  connected = true,
   devices = [],
   initialBots,
   initialMembers,
@@ -257,6 +262,9 @@ export function BotsPanel({
     try {
       const r = await client.botList();
       setBots(r.bots);
+      setMessage((cur) =>
+        cur === "Your bots couldn't be read." ? undefined : cur,
+      );
     } catch {
       setMessage("Your bots couldn't be read.");
     }
@@ -272,8 +280,9 @@ export function BotsPanel({
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: each bot.changed re-reads the list
   useEffect(() => {
+    if (!connected) return;
     void load();
-  }, [load, botsVersion]);
+  }, [load, botsVersion, connected]);
 
   /**
    * The skills the Hub has, so the owner can turn one on or off for a bot. Only the owner
