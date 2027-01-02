@@ -1722,11 +1722,18 @@ describe("SEC-20: a member can't make themselves the owner", () => {
       ["POST", "/api/auth/invites", {}],
       ["POST", "/api/auth/invites/revoke", { inviteId }],
       ["GET", "/api/auth/members", undefined],
+      ["POST", "/api/auth/members", { loginName: "intruder" }],
       [
         "POST",
         "/api/auth/members/disable",
         { userId: h.ownerPeer.userId, disabled: true },
       ],
+      [
+        "POST",
+        "/api/auth/members/reset-password",
+        { userId: h.ownerPeer.userId },
+      ],
+      ["POST", "/api/auth/members/delete", { userId: h.ownerPeer.userId }],
     ];
     for (const [method, path, body] of tries) {
       const r = await h.req(method, path, body, h.member);
@@ -1747,7 +1754,10 @@ const AUTH_POSTS = [
   "/api/auth/invites",
   "/api/auth/invites/revoke",
   "/api/auth/invite/accept",
+  "/api/auth/members",
   "/api/auth/members/disable",
+  "/api/auth/members/reset-password",
+  "/api/auth/members/delete",
   "/api/auth/reauth",
   "/api/auth/reauth/passkey",
   "/api/auth/totp/begin",

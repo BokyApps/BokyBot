@@ -1,0 +1,176 @@
+/**
+ * Mandatory first-login (and post-reset) password change screen.
+ *
+ * Rendered at the root of `boot.tsx` whenever `/api/auth/state` reports
+ * `signedIn: true` and `mustChangePassword: true`, BEFORE any HubClient WebSocket
+ * or app shell mounts. Refreshing or changing the URL always lands back here until
+ * the Hub confirms a new password and rotates the session.
+ */
+import { type FormEvent, useState } from "react";
+import { BokyLogo } from "../shared/BokyLogo.tsx";
+import { type AuthApi, authError } from "./auth-api.ts";
+
+const input =
+  "min-h-11 w-full rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg placeholder:text-muted";
+const primary =
+  "min-h-11 w-full rounded-card bg-accent px-3 py-2 text-sm font-medium text-accent-fg disabled:opacity-60";
+const secondary =
+  "min-h-11 w-full rounded-card border border-border px-3 py-2 text-sm text-fg disabled:opacity-60";
+
+export interface ForcePasswordChangeScreenProps {
+  api: AuthApi;
+  loginName: string;
+  onChanged: () => void;
+  onSignedOut: (
+    pending?: PromiseLike<unknown>,
+    retry?: () => PromiseLike<unknown>,
+  ) => void;
+}
+
+export function ForcePasswordChangeScreen({
+  api,
+  loginName,
+  onChanged,
+  onSignedOut,
+}: ForcePasswordChangeScreenProps) {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [showPasswords, setShowPasswords] = useState(false);
+  const [error, setError] = useState<string>();
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setError(undefined);
+    if (next.length < 12) {
+      setError("New password must be at least 12 characters.");
+      return;
+    }
+    if (next === current) {
+      setError(
+        "Your new password must be different from your temporary passphrase.",
+      );
+      return;
+    }
+    if (next !== confirm) {
+      setError("The two new passwords don't match.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.changePassword(current, next);
+      if (res.ok) {
+        setCurrent("");
+        setNext("");
+        setConfirm("");
+        onChanged();
+        return;
+      }
+      setError(authError(res));
+    } catch {
+      setError("Couldn't reach the Hub. Check it is running, then try again.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const signOut = () => {
+    setBusy(true);
+    const call = () => api.logout();
+    const pending = call();
+    onSignedOut(pending, call);
+  };
+
+  const fieldType = showPasswords ? "text" : "password";
+
+  return (
+    <div className="flex min-h-full items-center justify-center bg-bg p-4 text-fg">
+      <div className="w-full max-w-sm rounded-card border border-border bg-surface p-5">
+        <div className="flex items-center gap-3">
+          <BokyLogo className="size-9 shrink-0" />
+          <div className="min-w-0">
+            <h1 className="text-xl font-semibold">Change your password</h1>
+            {loginName ? (
+              <p className="truncate text-xs text-muted">
+                Signed in as {loginName}
+              </p>
+            ) : null}
+          </div>
+        </div>
+        <p className="mt-2 text-sm text-muted">
+          You signed in with a temporary passphrase. Choose a new password
+          before entering BokyBot.
+        </p>
+        <form
+          className="mt-4 flex flex-col gap-3"
+          onSubmit={(e) => void submit(e)}
+        >
+          <label className="flex flex-col gap-1 text-sm">
+            Temporary passphrase
+            <input
+              className={input}
+              type={fieldType}
+              value={current}
+              onChange={(e) => setCurrent(e.target.value)}
+              autoComplete="current-password"
+              autoCapitalize="none"
+              spellCheck={false}
+              required
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-sm">
+            New password
+            <input
+              className={input}
+              type={fieldType}
+              value={next}
+              onChange={(e) => setNext(e.target.value)}
+              autoComplete="new-password"
+              minLength={12}
+              required
+            />
+          </label>
+          <label className="flex flex-col gap-1 text-sm">
+            Confirm new password
+            <input
+              className={input}
+              type={fieldType}
+              value={confirm}
+              onChange={(e) => setConfirm(e.target.value)}
+              autoComplete="new-password"
+              minLength={12}
+              required
+            />
+          </label>
+          <div className="flex items-center justify-between gap-2 text-xs text-muted">
+            <span>At least 12 characters.</span>
+            <button
+              type="button"
+              className="min-h-9 shrink-0 rounded-card px-2 py-1 text-xs font-medium text-accent hover:bg-surface-2"
+              onClick={() => setShowPasswords((v) => !v)}
+            >
+              {showPasswords ? "Hide" : "Show"}
+            </button>
+          </div>
+          {error ? (
+            <p role="alert" className="text-sm text-danger">
+              {error}
+            </p>
+          ) : null}
+          <button type="submit" className={primary} disabled={busy}>
+            Set new password
+          </button>
+        </form>
+        <button
+          type="button"
+          className={`${secondary} mt-3`}
+          disabled={busy}
+          onClick={signOut}
+        >
+          Sign out
+        </button>
+      </div>
+    </div>
+  );
+}

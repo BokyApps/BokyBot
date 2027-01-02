@@ -398,6 +398,7 @@ const SETTINGS_TARGETS: readonly {
   title: string;
   subtitle: string;
   keywords: readonly string[];
+  ownerOnly?: boolean;
 }[] = [
   {
     section: "bots",
@@ -460,10 +461,17 @@ const SETTINGS_TARGETS: readonly {
     keywords: ["skills", "plugins", "index"],
   },
   {
-    section: "people",
-    title: "Settings: You & People",
-    subtitle: "Account, notifications, passkeys, and Hub members",
-    keywords: ["account", "profile", "users", "notifications"],
+    section: "account",
+    title: "Settings: My account",
+    subtitle: "Profile, theme, sign-in, passkeys, and notifications",
+    keywords: ["account", "profile", "password", "passkey", "notifications"],
+  },
+  {
+    section: "users",
+    title: "Settings: Users",
+    subtitle: "Create accounts, reset passphrases, and manage Hub users",
+    keywords: ["users", "people", "members", "invite", "passphrase"],
+    ownerOnly: true,
   },
   {
     section: "advanced",
@@ -799,6 +807,7 @@ export function buildPaletteCommands(
 
   // 6. Navigation & Settings (including MCP & External Apps)
   for (const target of SETTINGS_TARGETS) {
+    if (target.ownerOnly && ctx.isOwner === false) continue;
     cmds.push({
       id: `settings:${target.section}:${target.title}`,
       section: "Navigation & Settings",

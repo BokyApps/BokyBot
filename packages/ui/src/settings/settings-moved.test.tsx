@@ -42,6 +42,11 @@ function client(): HubClient {
     close: () => Promise.resolve(),
     botList: async () => ({ bots: [f.boss] }),
     registryList: async () => ({ entries: [] }),
+    request: async (method: string) => {
+      if (method === "usage.subscriptions" || method === "usage.apiBrains")
+        return { accounts: [], providers: [] };
+      throw new Error(`unmocked ${method}`);
+    },
   } as unknown as HubClient;
 }
 
@@ -55,7 +60,7 @@ function settingsPage(urls: string[] = []) {
           <DevicesTab auth={undefined} initialManageDeviceId={undefined} />
         ),
         registry: <RegistryTab auth={{ api, totp: false }} />,
-        people: (
+        account: (
           <>
             <ProfileCard />
             <ThemeControl />
@@ -83,7 +88,7 @@ async function until<T>(
 }
 
 describe("what moved into Settings", () => {
-  test("Settings offers Devices, Registry and You & people, each with its screen", async () => {
+  test("Settings offers Devices, Registry and My account, each with its screen", async () => {
     const view = rtl.render(
       <App client={client()} initialTab="settings" settings={settingsPage()} />,
     );
@@ -96,7 +101,7 @@ describe("what moved into Settings", () => {
     await rtl.act(async () => {
       rtl.fireEvent.click(q.getByRole("button", { name: "Advanced" }));
     });
-    for (const name of ["Devices", "Registry", "You & people"])
+    for (const name of ["Devices", "Registry", "My account"])
       expect(nav.getByRole("button", { name: new RegExp(name) })).toBeTruthy();
 
     // The first section is the whole Devices screen, not a link to one.
@@ -119,23 +124,23 @@ describe("what moved into Settings", () => {
     );
 
     await rtl.act(async () => {
-      rtl.fireEvent.click(nav.getByRole("button", { name: /You & people/ }));
+      rtl.fireEvent.click(nav.getByRole("button", { name: /My account/ }));
     });
-    const people = q.getByRole("region", { name: "You & people" });
-    expect(people.textContent).toContain(f.owner.displayName);
+    const account = q.getByRole("region", { name: "My account" });
+    expect(account.textContent).toContain(f.owner.displayName);
     expect(
-      rtl.within(people).getByRole("button", { name: "Your avatar" }),
+      rtl.within(account).getByRole("button", { name: "Your avatar" }),
     ).toBeTruthy();
     // Everyone who can sign in can still sign out, from the same section.
     expect(
-      rtl.within(people).getByRole("button", { name: "Sign out" }),
+      rtl.within(account).getByRole("button", { name: "Sign out" }),
     ).toBeTruthy();
     // The theme control the old shell's button used to be.
     for (const name of ["Light", "Dark", "System"])
-      expect(rtl.within(people).getByRole("button", { name })).toBeTruthy();
-    // Chat font size control sits below Theme in You & people.
+      expect(rtl.within(account).getByRole("button", { name })).toBeTruthy();
+    // Chat font size control sits below Theme in My account.
     for (const name of ["XS", "S", "M", "L", "XL"])
-      expect(rtl.within(people).getByRole("button", { name })).toBeTruthy();
+      expect(rtl.within(account).getByRole("button", { name })).toBeTruthy();
   });
 
   test("#devices lands on the Devices section", async () => {

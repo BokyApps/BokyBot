@@ -14,6 +14,7 @@ import {
   assertRecentAuth,
   createPasskeys,
   requireActiveSession,
+  requirePasswordChanged,
   requireRecentAuth,
   type StepUpState,
 } from "../accounts/index.ts";
@@ -393,6 +394,7 @@ export function wireRoutes(deps: WireRoutesDeps): (app: HubApp) => void {
   const sessionUser = (token: string | undefined) =>
     token ? accounts.sessionUser(token) : null;
   return (app: HubApp) => {
+    requirePasswordChanged(accounts)(app);
     const appCodes = new AppCodes(now);
     accountRoutes({
       accounts,

@@ -61,6 +61,7 @@ import { v157SandboxHostDevice } from "./v157_sandbox_host_device.ts";
 import { v158UpstreamModelTransparency } from "./v158_upstream_model_transparency.ts";
 import { v159GoogleColabMcpAndQuotaProject } from "./v159_google_colab_mcp_and_quota_project.ts";
 import { v160GoogleWorkspaceMcpUpgrade } from "./v160_google_workspace_mcp_upgrade.ts";
+import { v161UserMustChangePassword } from "./v161_user_must_change_password.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -127,6 +128,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v158UpstreamModelTransparency,
   v159GoogleColabMcpAndQuotaProject,
   v160GoogleWorkspaceMcpUpgrade,
+  v161UserMustChangePassword,
 ];
 
 export const MIGRATIONS: readonly Migration[] = [

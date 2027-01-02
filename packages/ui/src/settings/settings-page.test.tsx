@@ -64,7 +64,7 @@ test("one section shows at a time, a tap switches it and the address says which"
       sections={{
         bots: <p>the bots panel</p>,
         brains: <p>the brains panel</p>,
-        people: <p>the account panel</p>,
+        account: <p>the account panel</p>,
       }}
       replaceUrl={(url) => urls.push(url)}
     />,
@@ -123,14 +123,15 @@ test("Basic mode hides Registry and Features & labs until toggled to Advanced, a
 });
 
 test("a section with nothing for this user isn't offered, and a link to it opens the first one instead", () => {
-  window.location.hash = "#settings/advanced";
+  window.location.hash = "#settings/users";
   const view = rtl.render(
     <SettingsPage
       sections={{
         bots: <p>shared bots</p>,
         brains: null,
+        users: null,
         advanced: null,
-        people: <p>account</p>,
+        account: <p>account</p>,
       }}
       replaceUrl={() => {}}
     />,
@@ -142,8 +143,41 @@ test("a section with nothing for this user isn't offered, and a link to it opens
       .within(nav)
       .getAllByRole("button")
       .map((b) => b.textContent),
-  ).toEqual(["🤖Assistants", "👤Account"]);
+  ).toEqual(["🤖Assistants", "👤My account"]);
   expect(q.getByRole("region", { name: "Assistants" })).toBeTruthy();
+});
+
+test("My account replaces You & people, #settings/people redirects to #settings/account, and Users is owner-gated", () => {
+  const ids = SETTINGS_SECTIONS.map((s) => s.id);
+  expect(ids).not.toContain("people");
+  expect(ids).toContain("account");
+  expect(ids).toContain("users");
+  expect(SETTINGS_SECTIONS.find((s) => s.id === "account")).toMatchObject({
+    label: "My account",
+  });
+  expect(SETTINGS_SECTIONS.find((s) => s.id === "users")).toMatchObject({
+    label: "Users",
+  });
+  expect(settingsSectionFromHash("#settings/people")).toBe("account");
+  expect(settingsSectionFromHash("#settings/account")).toBe("account");
+  expect(settingsSectionFromHash("#settings/users")).toBe("users");
+
+  window.location.hash = "#settings/people";
+  const urls: string[] = [];
+  const view = rtl.render(
+    <SettingsPage
+      sections={{
+        account: <p>my account panel</p>,
+        users: <p>users panel</p>,
+      }}
+      replaceUrl={(url) => urls.push(url)}
+    />,
+  );
+  const q = rtl.within(view.container);
+  expect(q.getByRole("region", { name: "My account" }).textContent).toContain(
+    "my account panel",
+  );
+  expect(urls).toEqual(["#settings/account"]);
 });
 
 test("an old #settings/brains link lands on AI Accounts / Brains, and following another section's link switches to it", async () => {

@@ -1,7 +1,7 @@
 ---
 title: "Settings"
 summary: "The Settings sections, the overlay they open in, and where each control lives"
-updated: "2026-12-31"
+updated: "2027-01-02"
 sources: []
 ---
 # Settings
@@ -89,14 +89,27 @@ them: search and filter, add, show or edit after confirming it's you, revoke or 
 at once, and Emergency Purge. Secrets a run found ("Found in chats") are here too. It replaced
 the old Safety section. See [[bokybot-vault]].
 
-## You & people
+## My account
 
-Your profile, theme, account and this browser's notifications. Opening or replying to a
+Your profile, theme, chat font size, dictation settings, passkeys, two-step verification,
+password, email addresses, and this browser's notifications. Opening or replying to a
 conversation in a focused window or resolving an approval automatically clears matching browser,
-PWA, Desktop, and Android notifications across all of your signed-in devices. The owner also sees
-the people who use this Hub and can invite them. Signing out (here or everywhere) takes effect the
-moment you click it: the app closes its connection and goes straight back to the sign-in
-page, and the browser reloads, so nothing from the signed-in session is left on screen.
+PWA, Desktop, and Android notifications across all of your signed-in devices. Signing out (here
+or everywhere) takes effect the moment you click it: the app closes its connection and goes
+straight back to the sign-in page, and the browser reloads, so nothing from the signed-in
+session is left on screen.
+
+## Users
+
+Owner only (inaccessible to non-admin members). Create new user accounts with an auto-generated
+temporary 3-random-word passphrase shown once with a one-click copy button (stored only as a
+password hash, never in plaintext). Newly created users — and users whose password the owner
+resets to a fresh temporary passphrase — are forced to set a new password on their next sign-in
+before they can access any Hub APIs, chats, tools, connectors, wiki, or WebSockets; completing
+the password change clears the flag and rotates them onto a fresh session. The owner can also
+see each account's role and status (Active, Waiting for first sign-in, or Disabled), disable or
+re-enable members, delete non-owner members (with active sessions revoked immediately and the
+owner protected from self-lockout), or share single-use invite links when sharing is enabled.
 
 ## Advanced
 

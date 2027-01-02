@@ -25,31 +25,96 @@ import { SESSION_TTL_MS } from "./service.ts";
 import {
   authenticateSession,
   hasBearerAuthorization,
+  readSessionCredential,
   type SessionAuthResult,
 } from "./session-auth.ts";
 
 export * from "./app.ts";
 export * from "./cookie.ts";
 export * from "./passkeys.ts";
+export * from "./passphrase.ts";
 export * from "./service.ts";
 export * from "./session-auth.ts";
 export * from "./step-up.ts";
 export * from "./totp.ts";
 
 const NO_STORE = { "cache-control": "no-store" } as const;
+const PASSWORD_CHANGE_REQUIRED_BODY = {
+  error: "password_change_required",
+  message: "You must change your temporary password before continuing.",
+} as const;
+
 const BEARER_AUTH_POST_PATHS: ReadonlySet<string> = new Set([
   "/api/auth/logout",
   "/api/auth/reauth",
   "/api/auth/logout-everywhere",
   "/api/auth/invites",
   "/api/auth/invites/revoke",
+  "/api/auth/members",
   "/api/auth/members/disable",
+  "/api/auth/members/reset-password",
+  "/api/auth/members/delete",
   "/api/auth/totp/begin",
   "/api/auth/totp/enable",
   "/api/auth/passkey/remove",
   "/api/auth/password",
   "/api/auth/passkey/skip",
 ]);
+
+function isAllowedWhilePasswordChangeRequired(
+  method: string,
+  path: string,
+): boolean {
+  if (method === "GET" && path === "/api/auth/state") return true;
+  if (
+    method === "POST" &&
+    (path === "/api/auth/password" ||
+      path === "/api/auth/logout" ||
+      path === "/api/auth/logout-everywhere")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isProtectedHubPath(path: string): boolean {
+  return (
+    path === "/api" ||
+    path.startsWith("/api/") ||
+    path === "/desktop" ||
+    path.startsWith("/desktop/") ||
+    path === "/oauth" ||
+    path.startsWith("/oauth/")
+  );
+}
+
+/**
+ * Middleware enforcing `must_change_password = 1` across every protected HTTP route.
+ * While a signed-in user must change their temporary password, ONLY auth-state inspection,
+ * changing their password, and signing out are permitted; every other API, connector OAuth,
+ * and desktop route is blocked with `403 password_change_required`.
+ */
+export function requirePasswordChanged(accounts: Accounts) {
+  return (app: HubApp) => {
+    app.use("*", async (c, next) => {
+      const path = c.req.path;
+      if (
+        !isProtectedHubPath(path) ||
+        isAllowedWhilePasswordChangeRequired(c.req.method, path)
+      ) {
+        return next();
+      }
+      const cred = readSessionCredential(
+        c.req.header("authorization"),
+        c.req.header("cookie"),
+      );
+      if (cred.token && accounts.pendingPasswordChangeUser(cred.token)) {
+        return c.json(PASSWORD_CHANGE_REQUIRED_BODY, 403, NO_STORE);
+      }
+      return next();
+    });
+  };
+}
 const HOST_RE =
   /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;
 const NO_RP =
@@ -116,6 +181,11 @@ export function accountsAuthenticator(
         return deviceSig ? deviceSig.authenticate(role, credential, ctx) : null;
       if (ctx.method === "session") {
         if (role !== "client") return null;
+        if (accounts.pendingPasswordChangeUser(credential)) {
+          throw new RpcError(ErrorCode.Forbidden, "password change required", {
+            code: "password_change_required",
+          });
+        }
         const userId = accounts.sessionUser(credential);
         const user = userId ? users.get(userId) : null;
         if (!userId || !user || user.disabled) return null;
@@ -250,8 +320,9 @@ export function accountRoutes(options: AccountRoutesOptions) {
     c: Context<HubEnv>,
     token: string,
     status: 200 | 201 = 200,
+    extra: Record<string, unknown> = {},
   ) =>
-    c.json({ ok: true }, status, {
+    c.json({ ok: true, ...extra }, status, {
       ...NO_STORE,
       "set-cookie": sessionCookie(token, SESSION_TTL_MS / 1000, secureCookies),
     });
@@ -282,16 +353,37 @@ export function accountRoutes(options: AccountRoutesOptions) {
     return auth;
   };
 
+  const resolveAllowingPasswordChange = (
+    c: Context<HubEnv>,
+  ): SessionAuthResult =>
+    authenticateSession(
+      c.req.header("authorization"),
+      c.req.header("cookie"),
+      (token) =>
+        token
+          ? (accounts.sessionUserAllowingPasswordChange(token)?.userId ?? null)
+          : null,
+    );
+
   type SessionInfo = { token: string; userId: UserId; bearer: boolean };
-  const sessionOf = (c: Context<HubEnv>): SessionInfo | null => {
+  const sessionOf = (
+    c: Context<HubEnv>,
+    allowPendingPasswordChange = false,
+  ): SessionInfo | null => {
     if (hasBearerAuthorization(c.req.header("authorization"))) {
-      const auth = resolveBearerRouteAuth(c);
+      const auth = allowPendingPasswordChange
+        ? resolveAllowingPasswordChange(c)
+        : resolveBearerRouteAuth(c);
       return auth.ok && auth.source === "bearer"
         ? { token: auth.token, userId: auth.userId, bearer: true }
         : null;
     }
     const { sessionCookie: token } = readSessionCookie(c.req.header("cookie"));
-    const userId = token ? accounts.sessionUser(token) : null;
+    const userId = token
+      ? allowPendingPasswordChange
+        ? (accounts.sessionUserAllowingPasswordChange(token)?.userId ?? null)
+        : accounts.sessionUser(token)
+      : null;
     return token && userId ? { token, userId, bearer: false } : null;
   };
 
@@ -300,7 +392,16 @@ export function accountRoutes(options: AccountRoutesOptions) {
       fn: (c: Context<HubEnv>, s: SessionInfo) => Response | Promise<Response>,
     ) =>
     (c: Context<HubEnv>) => {
-      const s = sessionOf(c);
+      const s = sessionOf(c, false);
+      return s ? fn(c, s) : refuse(c, 401, "signed_out");
+    };
+
+  const withSessionAllowingPasswordChange =
+    (
+      fn: (c: Context<HubEnv>, s: SessionInfo) => Response | Promise<Response>,
+    ) =>
+    (c: Context<HubEnv>) => {
+      const s = sessionOf(c, true);
       return s ? fn(c, s) : refuse(c, 401, "signed_out");
     };
 
@@ -346,9 +447,28 @@ export function accountRoutes(options: AccountRoutesOptions) {
             BEARER_AUTH_POST_PATHS.has(c.req.path) &&
             hasBearerAuthorization(c.req.header("authorization"))
           ) {
-            return resolveBearerRouteAuth(c).ok
-              ? next()
-              : refuse(c, 401, "signed_out");
+            const allowPending = isAllowedWhilePasswordChangeRequired(
+              c.req.method,
+              c.req.path,
+            );
+            const auth = allowPending
+              ? resolveAllowingPasswordChange(c)
+              : resolveBearerRouteAuth(c);
+            if (!auth.ok) {
+              const cred = readSessionCredential(
+                c.req.header("authorization"),
+                undefined,
+              );
+              if (
+                !allowPending &&
+                cred.token &&
+                accounts.pendingPasswordChangeUser(cred.token)
+              ) {
+                return c.json(PASSWORD_CHANGE_REQUIRED_BODY, 403, NO_STORE);
+              }
+              return refuse(c, 401, "signed_out");
+            }
+            return next();
           }
           if (!sameOrigin(c)) {
             return refuse(
@@ -359,12 +479,21 @@ export function accountRoutes(options: AccountRoutesOptions) {
             );
           }
         }
+        if (!isAllowedWhilePasswordChangeRequired(c.req.method, c.req.path)) {
+          const cred = readSessionCredential(
+            c.req.header("authorization"),
+            c.req.header("cookie"),
+          );
+          if (cred.token && accounts.pendingPasswordChangeUser(cred.token)) {
+            return c.json(PASSWORD_CHANGE_REQUIRED_BODY, 403, NO_STORE);
+          }
+        }
         return next();
       });
     }
 
     app.get("/api/auth/state", (c) => {
-      const auth = resolveBearerRouteAuth(c);
+      const auth = resolveAllowingPasswordChange(c);
       if (auth.source === "bearer" && !auth.ok)
         return refuse(c, 401, "signed_out");
       const s = auth.ok ? { token: auth.token, userId: auth.userId } : null;
@@ -376,8 +505,10 @@ export function accountRoutes(options: AccountRoutesOptions) {
           ...(s && profile
             ? {
                 loginName: profile.loginName,
+                displayName: profile.displayName,
                 ...(profile.avatar ? { avatar: profile.avatar } : {}),
                 totp: profile.totp,
+                mustChangePassword: profile.mustChangePassword,
                 role: accounts.roleOf(s.userId) ?? "member",
                 recent: true,
               }
@@ -427,12 +558,14 @@ export function accountRoutes(options: AccountRoutesOptions) {
         userAgent: ua(c),
       });
       return r.ok
-        ? signedIn(c, r.token)
+        ? signedIn(c, r.token, 200, {
+            mustChangePassword: r.mustChangePassword,
+          })
         : refuse(c, r.code === "rate_limited" ? 429 : 401, r.code);
     });
 
     app.post("/api/auth/logout", (c) => {
-      const auth = resolveBearerRouteAuth(c);
+      const auth = resolveAllowingPasswordChange(c);
       if (auth.source === "bearer") {
         if (!auth.ok) return refuse(c, 401, "signed_out");
         accounts.endSession(auth.token);
@@ -444,7 +577,7 @@ export function accountRoutes(options: AccountRoutesOptions) {
 
     app.post(
       "/api/auth/logout-everywhere",
-      withSession((c, s) => {
+      withSessionAllowingPasswordChange((c, s) => {
         accounts.endAllSessions(s.userId);
         return signedOut(c, s.bearer);
       }),
@@ -524,6 +657,34 @@ export function accountRoutes(options: AccountRoutesOptions) {
     );
 
     app.post(
+      "/api/auth/members",
+      withOwner(async (c) => {
+        const b = await readJsonBody(c);
+        if (!b) return refuse(c, 400, "invalid", "expected a JSON object");
+        const r = await accounts.createMember({
+          loginName: str(b.loginName, 64),
+          displayName:
+            typeof b.displayName === "string"
+              ? str(b.displayName, 128)
+              : undefined,
+        });
+        if (!r.ok) {
+          const status =
+            r.code === "taken" ? 409 : r.code === "rate_limited" ? 429 : 400;
+          return refuse(c, status, r.code, r.message);
+        }
+        return c.json(
+          {
+            member: r.member,
+            temporaryPassphrase: r.temporaryPassphrase,
+          },
+          201,
+          NO_STORE,
+        );
+      }),
+    );
+
+    app.post(
       "/api/auth/members/disable",
       withOwner(async (c) => {
         const b = await readJsonBody(c);
@@ -534,6 +695,41 @@ export function accountRoutes(options: AccountRoutesOptions) {
         return ok
           ? c.json({ ok: true }, 200, NO_STORE)
           : refuse(c, 400, "invalid", "no such member, or nothing to change");
+      }),
+    );
+
+    app.post(
+      "/api/auth/members/reset-password",
+      withOwner(async (c) => {
+        const b = await readJsonBody(c);
+        if (!b) return refuse(c, 400, "invalid", "expected a JSON object");
+        const r = await accounts.resetMemberPassword(
+          str(b.userId, 64) as UserId,
+        );
+        if (!r.ok) {
+          const status =
+            r.code === "unknown" ? 404 : r.code === "rate_limited" ? 429 : 400;
+          return refuse(c, status, r.code, r.message);
+        }
+        return c.json(
+          { temporaryPassphrase: r.temporaryPassphrase },
+          200,
+          NO_STORE,
+        );
+      }),
+    );
+
+    app.post(
+      "/api/auth/members/delete",
+      withOwner(async (c) => {
+        const b = await readJsonBody(c);
+        if (!b) return refuse(c, 400, "invalid", "expected a JSON object");
+        const r = accounts.deleteMember(str(b.userId, 64) as UserId);
+        if (!r.ok) {
+          const status = r.code === "unknown" ? 404 : 400;
+          return refuse(c, status, r.code, r.message);
+        }
+        return c.json({ ok: true }, 200, NO_STORE);
       }),
     );
 
@@ -648,6 +844,14 @@ export function accountRoutes(options: AccountRoutesOptions) {
             : null;
         if (!userId || accounts.roleOf(userId) === null)
           return refuse(c, 401, "invalid");
+        if (accounts.mustChangePassword(userId)) {
+          return refuse(
+            c,
+            403,
+            "password_change_required",
+            "Sign in with your temporary password to set a new password first.",
+          );
+        }
         if (app) {
           const code = options.appCodes.issue({
             ...app,
@@ -702,7 +906,7 @@ export function accountRoutes(options: AccountRoutesOptions) {
 
     app.post(
       "/api/auth/password",
-      withSession(async (c, s) => {
+      withSessionAllowingPasswordChange(async (c, s) => {
         const b = await readJsonBody(c);
         if (!b) return refuse(c, 400, "invalid", "expected a JSON object");
         const r = await accounts.changePassword(
@@ -710,10 +914,27 @@ export function accountRoutes(options: AccountRoutesOptions) {
           str(b.current),
           str(b.next),
           ipOf(c),
+          ua(c),
         );
-        return r.ok
-          ? signedOut(c, s.bearer)
-          : refuse(c, r.code === "rate_limited" ? 429 : 400, r.code, r.message);
+        if (!r.ok) {
+          return refuse(
+            c,
+            r.code === "rate_limited" ? 429 : 400,
+            r.code,
+            r.message,
+          );
+        }
+        if (r.sessionRotated && r.token) {
+          if (s.bearer) {
+            return c.json(
+              { ok: true, token: r.token, sessionRotated: true },
+              200,
+              NO_STORE,
+            );
+          }
+          return signedIn(c, r.token, 200, { sessionRotated: true });
+        }
+        return signedOut(c, s.bearer);
       }),
     );
   };

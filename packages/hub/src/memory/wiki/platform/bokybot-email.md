@@ -71,7 +71,7 @@ credentials locally while leaving the remote mailbox and local chat topics intac
 Only **you** can, and only from an address you have verified. A From line on its own is
 easy to fake, so the Hub asks for both of these:
 
-- the sender is one of **your email addresses** in **Settings → You & people → Your email
+- the sender is one of **your email addresses** in **Settings → My account → Your email
   addresses**, confirmed with a 6-digit code (sent via your Purelymail or AgentMail bot
   address); and
 - the message itself passed **DMARC**, with an aligned **SPF** or **DKIM** pass, from the

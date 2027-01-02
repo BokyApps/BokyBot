@@ -21,7 +21,8 @@ export type SettingsSection =
   | "security"
   | "registry"
   | "vault"
-  | "people"
+  | "account"
+  | "users"
   | "advanced";
 
 export const SETTINGS_SECTIONS: readonly {
@@ -102,13 +103,17 @@ export const SETTINGS_SECTIONS: readonly {
       "Saved passwords, keys, and approvals kept privately in your vault.",
   },
   {
-    id: "people",
-    label: "You & people",
-    basicLabel: "Account",
+    id: "account",
+    label: "My account",
     icon: "👤",
+    blurb: "Your profile, theme, sign-in, and notifications.",
+  },
+  {
+    id: "users",
+    label: "Users",
+    icon: "👥",
     blurb:
-      "Your sign-in, this browser's notifications, and who else uses this Hub.",
-    basicBlurb: "Your profile, theme, notifications, and sign-in settings.",
+      "Create accounts, issue temporary passphrases, and manage Hub users.",
   },
   {
     id: "advanced",
@@ -131,6 +136,8 @@ export function settingsSectionFromHash(
   // SV-03: "Safety" is the Secret Vault now. Its old links (and the section a stored
   // fragment opened) land on the Vault; the canonical `#settings/vault` is written below.
   if (m && m[1] === "safety") return "vault";
+  // "You & people" was renamed to "My account" (`#settings/account`).
+  if (m && m[1] === "people") return "account";
   if (m && isSection(m[1])) return m[1];
   // OB-44: Devices and Registry moved into Settings; their old links (`#devices`,
   // `#tab=devices`, the same for the registry, and the stored tab that went with them)

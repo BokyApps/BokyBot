@@ -7,17 +7,20 @@ import { newId, type UserId } from "@bokybot/protocol";
 import type { Logger } from "../log.ts";
 import { addressGroup } from "../net/client-address.ts";
 import type { Vault } from "../vault/index.ts";
+import { generateTemporaryPassphrase } from "./passphrase.ts";
 import { newTotpSecret, totpUri, verifyTotp } from "./totp.ts";
 
 export const SESSION_TTL_MS = 30 * 24 * 3600_000;
 export const SESSION_IDLE_MS = 3 * 24 * 3600_000;
 export const MIN_PASSWORD = 12;
 export const MAX_PASSWORD = 1024;
+export const MAX_DISPLAY_NAME = 80;
 export const INVITE_TTL_MS = 7 * 24 * 3600_000;
 export const REAUTH_MS = 10 * 60_000;
 
 const MAX_OPEN_INVITES = 20;
 const LOGIN_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const CONTROL_CHARS = /\p{Cc}/u;
 const INVITE_TRIES = 10;
 const MAX_TRACKED = 10_000;
 const MAX_HASHING = 4;
@@ -36,12 +39,24 @@ interface AccountRow {
   totp_vault_ref: string | null;
   totp_enabled: number;
   totp_last_step: number | null;
+  must_change_password: number;
 }
 
 export type LoginFailure = "invalid" | "totp_required" | "rate_limited";
 export type LoginResult =
-  | { ok: true; token: string; userId: UserId }
+  | { ok: true; token: string; userId: UserId; mustChangePassword: boolean }
   | { ok: false; code: LoginFailure };
+
+export interface MemberSummary {
+  userId: UserId;
+  loginName: string;
+  displayName: string;
+  avatar?: string;
+  role: "owner" | "member";
+  disabled: boolean;
+  mustChangePassword: boolean;
+  createdAt: number;
+}
 
 export interface AccountsOptions {
   db: Database;
@@ -52,6 +67,7 @@ export interface AccountsOptions {
   onClaimed?: () => void;
   onMemberCreated?: (userId: UserId) => void;
   onUserDisabled?: (userId: UserId) => void;
+  onUserDeleted?: (userId: UserId) => boolean;
   onRevoke?: (digests: readonly string[]) => void;
   liveSessionDigests?: () => Iterable<string>;
 }
@@ -64,10 +80,10 @@ export function createAccounts(options: AccountsOptions) {
   const now = options.now ?? Date.now;
 
   const accountByLogin = db.query<AccountRow, [string]>(
-    "SELECT user_id, login_name, login_verifier, totp_vault_ref, totp_enabled, totp_last_step FROM accounts WHERE login_name = ?",
+    "SELECT user_id, login_name, login_verifier, totp_vault_ref, totp_enabled, totp_last_step, must_change_password FROM accounts WHERE login_name = ?",
   );
   const accountByUser = db.query<AccountRow, [string]>(
-    "SELECT user_id, login_name, login_verifier, totp_vault_ref, totp_enabled, totp_last_step FROM accounts WHERE user_id = ?",
+    "SELECT user_id, login_name, login_verifier, totp_vault_ref, totp_enabled, totp_last_step, must_change_password FROM accounts WHERE user_id = ?",
   );
   const ownerAccount = db.query<{ n: number }, [string]>(
     "SELECT count(*) AS n FROM accounts WHERE user_id = ?",
@@ -174,10 +190,10 @@ export function createAccounts(options: AccountsOptions) {
     options.onRevoke?.([digest]);
   }
 
-  function lookupSession(
+  function lookupSessionRaw(
     digest: string,
     touch: boolean,
-  ): { userId: UserId } | null {
+  ): { userId: UserId; mustChangePassword: boolean } | null {
     const row = db
       .query<
         { user_id: string; last_seen_at: number; expires_at: number },
@@ -192,22 +208,44 @@ export function createAccounts(options: AccountsOptions) {
       expireSession(digest);
       return null;
     }
+    if (isDisabled(row.user_id)) return null;
     if (touch && t - row.last_seen_at > 60_000) {
       db.query("UPDATE sessions SET last_seen_at = ? WHERE digest = ?").run(
         t,
         digest,
       );
     }
-    return { userId: row.user_id as UserId };
+    const acct = accountByUser.get(row.user_id);
+    return {
+      userId: row.user_id as UserId,
+      mustChangePassword: acct?.must_change_password === 1,
+    };
+  }
+
+  function sessionUserAllowingPasswordChange(
+    token: string,
+  ): { userId: UserId; mustChangePassword: boolean } | null {
+    if (token.length < 20 || token.length > 256) return null;
+    return lookupSessionRaw(digestOf(token), true);
   }
 
   function sessionUser(token: string): UserId | null {
-    if (token.length < 20 || token.length > 256) return null;
-    return lookupSession(digestOf(token), true)?.userId ?? null;
+    const found = sessionUserAllowingPasswordChange(token);
+    return found && !found.mustChangePassword ? found.userId : null;
+  }
+
+  function pendingPasswordChangeUser(token: string): UserId | null {
+    const found = sessionUserAllowingPasswordChange(token);
+    return found?.mustChangePassword ? found.userId : null;
+  }
+
+  function mustChangePassword(userId: UserId): boolean {
+    return accountByUser.get(userId)?.must_change_password === 1;
   }
 
   function checkSession(digest: string, opts?: { touch?: boolean }): boolean {
-    return lookupSession(digest, opts?.touch === true) !== null;
+    const found = lookupSessionRaw(digest, opts?.touch === true);
+    return found !== null && !found.mustChangePassword;
   }
 
   function endSession(token: string): void {
@@ -367,6 +405,9 @@ export function createAccounts(options: AccountsOptions) {
     startSession,
     sessionAuthTime,
     sessionUser,
+    sessionUserAllowingPasswordChange,
+    pendingPasswordChangeUser,
+    mustChangePassword,
     endSession,
     endAllSessions,
 
@@ -455,6 +496,7 @@ export function createAccounts(options: AccountsOptions) {
             ok: true,
             token: startSession(r.userId, input.userAgent),
             userId: r.userId,
+            mustChangePassword: mustChangePassword(r.userId),
           }
         : r;
     },
@@ -490,19 +532,25 @@ export function createAccounts(options: AccountsOptions) {
     attemptAllowed: ipAllowed,
     sweepSessions,
 
-    profile(
-      userId: UserId,
-    ): { loginName: string; totp: boolean; avatar?: string } | null {
+    profile(userId: UserId): {
+      loginName: string;
+      displayName: string;
+      totp: boolean;
+      mustChangePassword: boolean;
+      avatar?: string;
+    } | null {
       const row = accountByUser.get(userId);
       if (!row) return null;
       const user = db
-        .query<{ avatar: string | null }, [string]>(
-          "SELECT avatar FROM users WHERE id = ?",
+        .query<{ avatar: string | null; display_name: string }, [string]>(
+          "SELECT avatar, display_name FROM users WHERE id = ?",
         )
         .get(userId);
       return {
         loginName: row.login_name,
+        displayName: user?.display_name ?? row.login_name,
         totp: row.totp_enabled === 1,
+        mustChangePassword: row.must_change_password === 1,
         ...(user?.avatar ? { avatar: user.avatar } : {}),
       };
     },
@@ -536,8 +584,9 @@ export function createAccounts(options: AccountsOptions) {
       current: string,
       next: string,
       ip: string,
+      userAgent: string | null = null,
     ): Promise<
-      | { ok: true }
+      | { ok: true; sessionRotated: boolean; token?: string }
       | { ok: false; code: "invalid" | "rate_limited"; message: string }
     > {
       const row = accountByUser.get(userId);
@@ -565,6 +614,14 @@ export function createAccounts(options: AccountsOptions) {
         };
       }
       failures.delete(lockKey(row.login_name, ip));
+      if (next === current) {
+        return {
+          ok: false,
+          code: "invalid",
+          message:
+            "password: new password must be different from your current password",
+        };
+      }
       const weak = checkPassword(next);
       if (weak) return { ok: false, code: "invalid", message: weak };
       const verifier = await withHashSlot(() =>
@@ -573,11 +630,16 @@ export function createAccounts(options: AccountsOptions) {
       if (verifier === null) {
         return { ok: false, code: "rate_limited", message: "busy, try again" };
       }
+      const wasForced = row.must_change_password === 1;
       db.query(
-        "UPDATE accounts SET login_verifier = ?, updated_at = ? WHERE user_id = ?",
+        "UPDATE accounts SET login_verifier = ?, must_change_password = 0, updated_at = ? WHERE user_id = ?",
       ).run(verifier, now(), userId);
       endAllSessions(userId);
-      return { ok: true };
+      if (wasForced) {
+        const token = startSession(userId, userAgent);
+        return { ok: true, sessionRotated: true, token };
+      }
+      return { ok: true, sessionRotated: false };
     },
 
     createInvite(
@@ -744,31 +806,208 @@ export function createAccounts(options: AccountsOptions) {
       };
     },
 
-    listMembers() {
+    listMembers(): MemberSummary[] {
       return db
         .query<
           {
             user_id: string;
             login_name: string;
+            display_name: string;
             avatar: string | null;
             role: string;
             disabled: number;
+            must_change_password: number;
             created_at: number;
           },
           []
         >(
-          `SELECT a.user_id, a.login_name, u.avatar, u.role, u.disabled, a.created_at
+          `SELECT a.user_id, a.login_name, u.display_name, u.avatar, u.role, u.disabled,
+                  a.must_change_password, a.created_at
            FROM accounts a JOIN users u ON u.id = a.user_id ORDER BY a.created_at`,
         )
         .all()
         .map((r) => ({
           userId: r.user_id as UserId,
           loginName: r.login_name,
+          displayName: r.display_name,
           ...(r.avatar !== null ? { avatar: r.avatar } : {}),
           role: r.role === "owner" ? ("owner" as const) : ("member" as const),
           disabled: r.disabled === 1,
+          mustChangePassword: r.must_change_password === 1,
           createdAt: r.created_at,
         }));
+    },
+
+    async createMember(input: {
+      loginName: string;
+      displayName?: string | undefined;
+    }): Promise<
+      | { ok: true; member: MemberSummary; temporaryPassphrase: string }
+      | {
+          ok: false;
+          code: "invalid" | "taken" | "rate_limited";
+          message: string;
+        }
+    > {
+      const loginName = input.loginName.trim().toLowerCase();
+      if (!LOGIN_NAME.test(loginName)) {
+        return {
+          ok: false,
+          code: "invalid",
+          message: "loginName: letters, digits, dot, dash or underscore",
+        };
+      }
+      const rawDisplay = (input.displayName ?? "").trim();
+      const displayName = rawDisplay.length > 0 ? rawDisplay : loginName;
+      if (
+        displayName.length > MAX_DISPLAY_NAME ||
+        CONTROL_CHARS.test(displayName)
+      ) {
+        return {
+          ok: false,
+          code: "invalid",
+          message: `displayName: up to ${MAX_DISPLAY_NAME} printable characters`,
+        };
+      }
+      if (accountByLogin.get(loginName)) {
+        return { ok: false, code: "taken", message: "that name is taken" };
+      }
+      const temporaryPassphrase = generateTemporaryPassphrase();
+      const verifier = await withHashSlot(() =>
+        Bun.password.hash(temporaryPassphrase, { algorithm: "argon2id" }),
+      );
+      if (verifier === null) {
+        return { ok: false, code: "rate_limited", message: "busy, try again" };
+      }
+      const userId = newId("user") as UserId;
+      const at = now();
+      const outcome = db
+        .transaction(() => {
+          if (accountByLogin.get(loginName)) return "taken" as const;
+          db.query(
+            "INSERT INTO users (id, display_name, role, created_at, disabled) VALUES (?, ?, 'member', ?, 0)",
+          ).run(userId, displayName, at);
+          db.query(
+            "INSERT INTO accounts (user_id, login_name, login_verifier, totp_vault_ref, totp_enabled, totp_last_step, must_change_password, created_at, updated_at) VALUES (?, ?, ?, NULL, 0, NULL, 1, ?, ?)",
+          ).run(userId, loginName, verifier, at, at);
+          return "ok" as const;
+        })
+        .immediate();
+      if (outcome === "taken") {
+        return { ok: false, code: "taken", message: "that name is taken" };
+      }
+      logger.info("a member account was created", { userId });
+      try {
+        options.onMemberCreated?.(userId);
+      } catch (err) {
+        logger.error("setting up a new member failed", { userId, err });
+      }
+      return {
+        ok: true,
+        member: {
+          userId,
+          loginName,
+          displayName,
+          role: "member",
+          disabled: false,
+          mustChangePassword: true,
+          createdAt: at,
+        },
+        temporaryPassphrase,
+      };
+    },
+
+    async resetMemberPassword(userId: UserId): Promise<
+      | { ok: true; temporaryPassphrase: string }
+      | {
+          ok: false;
+          code: "owner_protected" | "unknown" | "rate_limited";
+          message: string;
+        }
+    > {
+      if (userId === ownerId) {
+        return {
+          ok: false,
+          code: "owner_protected",
+          message: "cannot reset the Hub owner's password here",
+        };
+      }
+      const user = db
+        .query<{ role: string }, [string]>(
+          "SELECT role FROM users WHERE id = ?",
+        )
+        .get(userId);
+      const acct = accountByUser.get(userId);
+      if (!user || !acct) {
+        return { ok: false, code: "unknown", message: "no such user" };
+      }
+      if (user.role === "owner") {
+        return {
+          ok: false,
+          code: "owner_protected",
+          message: "cannot reset the Hub owner's password here",
+        };
+      }
+      const temporaryPassphrase = generateTemporaryPassphrase();
+      const verifier = await withHashSlot(() =>
+        Bun.password.hash(temporaryPassphrase, { algorithm: "argon2id" }),
+      );
+      if (verifier === null) {
+        return { ok: false, code: "rate_limited", message: "busy, try again" };
+      }
+      db.query(
+        "UPDATE accounts SET login_verifier = ?, must_change_password = 1, updated_at = ? WHERE user_id = ?",
+      ).run(verifier, now(), userId);
+      const lockPrefix = `${acct.login_name}\u0000`;
+      for (const key of [...failures.keys()]) {
+        if (key.startsWith(lockPrefix)) failures.delete(key);
+      }
+      endAllSessions(userId);
+      logger.info("a member password was reset", { userId });
+      return { ok: true, temporaryPassphrase };
+    },
+
+    deleteMember(
+      userId: UserId,
+    ):
+      | { ok: true }
+      | { ok: false; code: "owner_protected" | "unknown"; message: string } {
+      if (userId === ownerId) {
+        return {
+          ok: false,
+          code: "owner_protected",
+          message: "cannot delete the Hub owner",
+        };
+      }
+      const user = db
+        .query<{ role: string }, [string]>(
+          "SELECT role FROM users WHERE id = ?",
+        )
+        .get(userId);
+      if (!user) {
+        return { ok: false, code: "unknown", message: "no such user" };
+      }
+      if (user.role === "owner") {
+        return {
+          ok: false,
+          code: "owner_protected",
+          message: "cannot delete the Hub owner",
+        };
+      }
+      const acct = accountByUser.get(userId);
+      endAllSessions(userId);
+      options.onUserDisabled?.(userId);
+      if (acct?.totp_vault_ref) vault.delete(userId, acct.totp_vault_ref);
+      const deleted = options.onUserDeleted
+        ? options.onUserDeleted(userId)
+        : db
+            .query("DELETE FROM users WHERE id = ? AND role != 'owner'")
+            .run(userId).changes === 1;
+      if (!deleted) {
+        return { ok: false, code: "unknown", message: "no such user" };
+      }
+      logger.info("a member was deleted", { userId });
+      return { ok: true };
     },
 
     setDisabled(userId: UserId, disabled: boolean): boolean {

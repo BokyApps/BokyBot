@@ -119,6 +119,17 @@ export function appLoginRoutes(options: AppLoginRoutesOptions) {
       const { sessionCookie: token } = readSessionCookie(
         c.req.header("cookie"),
       );
+      if (token && accounts.pendingPasswordChangeUser(token)) {
+        return c.json(
+          {
+            error: "password_change_required",
+            message:
+              "You must change your temporary password before continuing.",
+          },
+          403,
+          NO_STORE,
+        );
+      }
       const userId = token ? accounts.sessionUser(token) : null;
       if (!userId) return c.json({ error: "signed_out" }, 401, NO_STORE);
       const b = await readJsonBody(c);
@@ -172,6 +183,17 @@ export function appLoginRoutes(options: AppLoginRoutesOptions) {
       }
       if (accounts.roleOf(pending.userId) === null) {
         return c.json({ error: "signed_out" }, 401, NO_STORE);
+      }
+      if (accounts.mustChangePassword(pending.userId)) {
+        return c.json(
+          {
+            error: "password_change_required",
+            message:
+              "You must change your temporary password before continuing.",
+          },
+          403,
+          NO_STORE,
+        );
       }
       if (pending.reauth) {
         const session = authenticateSession(
@@ -435,6 +457,11 @@ async function signInWithPassword(event) {
     );
     return;
   }
+  if (r.payload?.mustChangePassword) {
+    say("You must change your temporary password first. Redirecting…");
+    location.replace("/");
+    return;
+  }
   await backToApp();
 }
 
@@ -462,6 +489,11 @@ form?.addEventListener("submit", (event) => {
   const r = await fetch("/api/auth/state", { credentials: "same-origin" });
   const s = await r.json().catch(() => ({}));
   if (s?.signedIn) {
+    if (s.mustChangePassword) {
+      say("You must change your temporary password first. Redirecting…");
+      location.replace("/");
+      return;
+    }
     await backToApp();
     return;
   }

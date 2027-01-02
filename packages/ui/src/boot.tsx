@@ -48,12 +48,13 @@ import {
 } from "./settings/auth-api";
 import { ChatFontControl } from "./settings/ChatFontControl.tsx";
 import { DictationSettings } from "./settings/DictationSettings.tsx";
+import { ForcePasswordChangeScreen } from "./settings/ForcePasswordChangeScreen.tsx";
 import { NotificationsPanel } from "./settings/NotificationsPanel.tsx";
-import { PeoplePanel } from "./settings/PeoplePanel";
 import { ProfileCard } from "./settings/ProfileCard.tsx";
 import { SecurityApprovalsSection } from "./settings/SecurityApprovalsPanel";
 import { SettingsPage } from "./settings/SettingsPage";
 import { ThemeControl } from "./settings/ThemeControl.tsx";
+import { UsersPanel } from "./settings/UsersPanel.tsx";
 import { useSignOutCoordinator } from "./settings/use-sign-out.ts";
 import { FeaturesPanel } from "./shared/features.tsx";
 import {
@@ -147,6 +148,7 @@ type Phase =
   | { kind: "setup" }
   | { kind: "signin" }
   | { kind: "invite" }
+  | { kind: "force_password_change"; loginName: string; displayName?: string }
   | {
       kind: "app";
       client?: HubClient;
@@ -166,6 +168,13 @@ type Phase =
 async function decide(auth: AuthApi): Promise<Phase> {
   const state = await auth.state();
   const url = clientUrl(location.origin);
+  if (state?.signedIn && state.mustChangePassword) {
+    return {
+      kind: "force_password_change",
+      loginName: state.loginName ?? "",
+      ...(state.displayName ? { displayName: state.displayName } : {}),
+    };
+  }
   if (state?.signedIn && url) {
     return {
       kind: "app",
@@ -351,6 +360,16 @@ function Root() {
   };
 
   if (phase.kind === "loading") return null;
+  if (phase.kind === "force_password_change") {
+    return (
+      <ForcePasswordChangeScreen
+        api={api}
+        loginName={phase.loginName}
+        onChanged={signedIn}
+        onSignedOut={onSignedOut}
+      />
+    );
+  }
   if (
     phase.kind === "setup" ||
     phase.kind === "signin" ||
@@ -538,7 +557,7 @@ function Root() {
                       />
                     </div>
                   ) : null,
-                  people: (
+                  account: (
                     <>
                       {/* OB-44: the profile card and the theme moved out of the old shell's
                           account menu and theme button. */}
@@ -561,11 +580,11 @@ function Root() {
                       {/* AA-07a: the phone app this Hub hands out, with a QR code for
                           scanning. Hidden inside the app itself. */}
                       <AndroidAppPanel />
-                      {phase.owner ? (
-                        <PeoplePanel api={api} totp={phase.totp} />
-                      ) : null}
                     </>
                   ),
+                  users: phase.owner ? (
+                    <UsersPanel api={api} totp={phase.totp} />
+                  ) : null,
                   advanced: phase.owner ? (
                     <>
                       {/* DF-65: the scope cut's switches, the owner's alone. */}

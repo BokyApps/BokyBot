@@ -545,6 +545,7 @@ export function wireAccounts(deps: WireAccountsDeps): WireAccounts {
     },
     liveSessionDigests: sessions.digests,
     onMemberCreated: seedUser,
+    onUserDeleted: (userId) => storage.users.delete(userId),
     onUserDisabled: (userId) => {
       deps.cancelAllFor(userId);
       deps.revokeExternalFor?.(userId);

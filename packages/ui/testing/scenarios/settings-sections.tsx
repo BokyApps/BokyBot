@@ -32,7 +32,7 @@ export const settingsSectionScreens: readonly Screen[] = [
             <SettingsPage
               replaceUrl={() => {}}
               sections={{
-                people: (
+                account: (
                   <>
                     <ProfileCard />
                     <ThemeControl />

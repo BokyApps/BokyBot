@@ -763,6 +763,13 @@ export class Connection {
         },
       );
     } catch (err) {
+      if (err instanceof RpcError) {
+        this.audit("auth.denied", err.message);
+        if (!this.closed) {
+          this.refuse(msg.id, err, err.message);
+        }
+        return;
+      }
       this.log.error("authenticator failed", { conn: this.id, err });
       this.audit("auth.error", "authenticator failed");
       if (!this.closed) {

@@ -14,8 +14,10 @@ export interface AuthState {
   claimed: boolean;
   signedIn: boolean;
   loginName?: string;
+  displayName?: string;
   avatar?: string;
   totp?: boolean;
+  mustChangePassword?: boolean;
   /** Signed in or re-authenticated in the last few minutes: sensitive changes are allowed. */
   recent?: boolean;
   role?: "owner" | "member";
@@ -24,9 +26,11 @@ export interface AuthState {
 export interface Member {
   userId: string;
   loginName: string;
+  displayName?: string;
   avatar?: string;
   role: "owner" | "member";
   disabled: boolean;
+  mustChangePassword?: boolean;
   createdAt: number;
 }
 
@@ -323,8 +327,23 @@ export function authApi(
     enableTotp: async (code: string) =>
       result(await post("/api/auth/totp/enable", { code })),
 
-    changePassword: async (current: string, next: string) =>
-      result(await post("/api/auth/password", { current, next })),
+    async changePassword(
+      current: string,
+      next: string,
+    ): Promise<
+      { ok: true; sessionRotated?: boolean } | Exclude<AuthResult, { ok: true }>
+    > {
+      const res = await post("/api/auth/password", { current, next });
+      if (!res.ok)
+        return result(res) as Promise<Exclude<AuthResult, { ok: true }>>;
+      const b = (await res.json().catch(() => ({}))) as {
+        sessionRotated?: boolean;
+      };
+      return {
+        ok: true,
+        ...(b.sessionRotated ? { sessionRotated: true } : {}),
+      };
+    },
 
     // ── Invites and members (H-11) ───────────────────────────────────────────
 
@@ -332,6 +351,48 @@ export function authApi(
       result(
         await post("/api/auth/invite/accept", { token, loginName, password }),
       ),
+
+    /** Create a new member account with an auto-generated 3-word temporary passphrase. */
+    async createMember(
+      loginName: string,
+      displayName?: string,
+    ): Promise<
+      | { ok: true; member: Member; temporaryPassphrase: string }
+      | Exclude<AuthResult, { ok: true }>
+    > {
+      const res = await post("/api/auth/members", {
+        loginName,
+        ...(displayName ? { displayName } : {}),
+      });
+      if (!res.ok)
+        return result(res) as Promise<Exclude<AuthResult, { ok: true }>>;
+      const b = (await res.json()) as {
+        member: Member;
+        temporaryPassphrase: string;
+      };
+      return {
+        ok: true,
+        member: b.member,
+        temporaryPassphrase: b.temporaryPassphrase,
+      };
+    },
+
+    /** Reset a member's password to a fresh temporary 3-word passphrase. */
+    async resetMemberPassword(
+      userId: string,
+    ): Promise<
+      | { ok: true; temporaryPassphrase: string }
+      | Exclude<AuthResult, { ok: true }>
+    > {
+      const res = await post("/api/auth/members/reset-password", { userId });
+      if (!res.ok)
+        return result(res) as Promise<Exclude<AuthResult, { ok: true }>>;
+      const b = (await res.json()) as { temporaryPassphrase: string };
+      return { ok: true, temporaryPassphrase: b.temporaryPassphrase };
+    },
+
+    deleteMember: async (userId: string) =>
+      result(await post("/api/auth/members/delete", { userId })),
 
     /** A new invite link (owner, step-up). The token rides in its fragment. */
     async createInvite(): Promise<
@@ -408,6 +469,10 @@ export const AUTH_ERROR: Record<string, string> = {
   bad_invite: "This invite link doesn't work any more. Ask for a new one.",
   taken: "That login name is taken. Pick another.",
   owner_only: "Only the Hub's owner can do that.",
+  owner_protected: "That action isn't allowed for the Hub owner.",
+  unknown: "That user wasn't found.",
+  password_change_required:
+    "You must change your temporary password before continuing.",
   origin: "This request didn't come from the Hub's own page.",
 };
 
