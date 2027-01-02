@@ -55,15 +55,19 @@ export function audienceOf(device: Device): UserId[] {
   return [...new Set([device.userId, ...device.sharedWith])];
 }
 
-const viewFor = (device: Device, viewer: UserId): Device =>
-  viewer === device.userId ? device : { ...device, sharedWith: [] };
-
 export function createNodeRegistry(options: NodeRegistryOptions) {
   const { devices } = options;
   const log = options.logger ?? silentLogger;
   const now = options.now ?? Date.now;
   const live = new Map<DeviceId, LiveNode>();
   const liveListeners = new Set<(node: LiveNode, device: Device) => void>();
+
+  const viewFor = (device: Device, viewer: UserId): Device =>
+    typeof devices.viewFor === "function"
+      ? devices.viewFor(viewer, device)
+      : viewer === device.userId
+        ? device
+        : { ...device, sharedWith: [] };
 
   const publish = (device: Device, make: (d: Device) => NewEvent): void => {
     const sink = options.events;

@@ -17,6 +17,7 @@ import {
   untrustedText,
 } from "./common.ts";
 import { MessageDesktops } from "./desktop.ts";
+import { DeviceShareAccess } from "./device-shares.ts";
 import {
   BotRepoAccess,
   BotRepoPermission,
@@ -459,6 +460,8 @@ export const Device = z.object({
   status: DeviceStatus,
   lastSeenAt: Timestamp.optional(),
   sharedWith: z.array(UserId).max(LIMITS.list).default([]),
+  /** Populated only when viewed by an authorized share recipient (never leaks other sharees). */
+  sharedAccess: DeviceShareAccess.optional(),
   policy: DevicePolicy.default(defaultDevicePolicy),
   /**
    * The device is for bots only (SB-05, T4.25): the owner works on it through bots, so a
@@ -952,6 +955,8 @@ export const ApprovalSettingsDevice = z.object({
   id: DeviceId,
   name: Name,
   status: DeviceStatus,
+  /** Present when this device is shared with the viewer by another Hub user. */
+  sharedAccess: DeviceShareAccess.optional(),
 });
 export type ApprovalSettingsDevice = z.infer<typeof ApprovalSettingsDevice>;
 

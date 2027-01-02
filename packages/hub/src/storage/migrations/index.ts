@@ -64,6 +64,7 @@ import { v160GoogleWorkspaceMcpUpgrade } from "./v160_google_workspace_mcp_upgra
 import { v161UserMustChangePassword } from "./v161_user_must_change_password.ts";
 import { v162VercelTokenPass } from "./v162_vercel_token_pass.ts";
 import { v163ConversationCompactions } from "./v163_conversation_compactions.ts";
+import { v164DeviceSharePermissions } from "./v164_device_share_permissions.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -133,6 +134,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v161UserMustChangePassword,
   v162VercelTokenPass,
   v163ConversationCompactions,
+  v164DeviceSharePermissions,
 ];
 
 export const MIGRATIONS: readonly Migration[] = [

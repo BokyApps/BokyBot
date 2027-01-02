@@ -383,17 +383,22 @@ describe("the approval engine", () => {
     h.storage.close();
   });
 
-  test("a device shared with the run's user runs under its owner's default, never the sandbox's Yolo", async () => {
+  test("an inherited shared-bot device runs under its owner's default, never the sandbox's Yolo; direct read-only share denies exec", async () => {
     const h = setup({ mode: "sandboxed" });
     const bob = seedTenant(h.storage, "bob");
     h.storage.approvals.delete(bob.user.id, bob.approval.id);
     h.storage.users.update(bob.user.id, { approvalMode: "paranoid" });
-    h.storage.devices.update(bob.user.id, bob.device.id, {
+    const sharedBot = h.storage.bots.update(bob.user.id, bob.bot.id, {
+      visibility: "shared",
       sharedWith: [h.alice.user.id],
+      allowedDevices: [bob.device.id],
+      sharedDevices: [bob.device.id],
     });
+    if (!sharedBot) throw new Error("sharedBot update failed");
     const controller = new AbortController();
     const waiting = h.approvals.authorize({
       ...h.shell({ deviceId: bob.device.id }),
+      bot: sharedBot,
       signal: controller.signal,
     });
     let card: Approval | undefined;
@@ -404,6 +409,12 @@ describe("the approval engine", () => {
     expect(card?.deciderId).toBe(bob.user.id);
     controller.abort();
     expect((await waiting).decision).toBe("deny");
+
+    // Direct legacy share defaults to read_only -> shell is strictly denied.
+    h.storage.devices.update(bob.user.id, bob.device.id, {
+      sharedWith: [h.alice.user.id],
+    });
+    expect(await h.outcome(h.shell({ deviceId: bob.device.id }))).toBe("deny");
     h.storage.close();
   });
 });
@@ -469,16 +480,13 @@ describe("approval.settings.get / approval.setBotDeviceMode", () => {
     h.storage.close();
   });
 
-  test("someone else's bot or device, or a revoked device, is NotFound and changes nothing", async () => {
+  test("someone else's bot or unshared device, or a revoked device, is NotFound and changes nothing", async () => {
     const h = setup();
     const u = h.alice.user.id;
     const bob = seedTenant(h.storage, "bob");
-    h.storage.devices.update(bob.user.id, bob.device.id, {
-      sharedWith: [u],
-    });
     for (const params of [
       { botId: bob.bot.id, deviceId: h.alice.device.id, mode: "yolo" },
-      // Shared with Alice, but its owner's mode decides there.
+      // Unshared device owned by Bob is invisible to Alice.
       { botId: h.alice.bot.id, deviceId: bob.device.id, mode: "yolo" },
     ]) {
       await expect(

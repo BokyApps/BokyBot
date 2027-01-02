@@ -7,6 +7,7 @@ import type {
   Bot,
   BotSandbox,
   DeviceId,
+  DeviceShare,
   ToolCallSandbox,
   UserId,
 } from "@bokybot/protocol";
@@ -15,10 +16,16 @@ import type { DispatchRewrite } from "../nodes/router.ts";
 
 export type SandboxMode = BotSandbox["mode"];
 
+export type DeviceShareConstraint = Pick<
+  DeviceShare,
+  "level" | "scope" | "allowedFolders"
+>;
+
 export type SandboxDemotion =
   | "shared_bot"
   | "not_bot_owner"
   | "not_device_owner"
+  | "device_share_folders"
   | "node_ceiling";
 
 export type SandboxResolution =
@@ -92,10 +99,15 @@ function hostDemotion(input: {
   bot: Pick<Bot, "sandbox" | "visibility" | "userId">;
   userId: UserId;
   deviceOwnerId: UserId | null;
+  deviceShare?: DeviceShareConstraint | null | undefined;
 }): SandboxDemotion | null {
   if (input.bot.visibility === "shared") return "shared_bot";
   if (input.bot.userId !== input.userId) return "not_bot_owner";
-  if (input.deviceOwnerId !== input.userId) return "not_device_owner";
+  if (input.deviceOwnerId !== input.userId) {
+    if (input.deviceShare?.scope === "whole") return null;
+    if (input.deviceShare?.scope === "folders") return "device_share_folders";
+    return "not_device_owner";
+  }
   return null;
 }
 
@@ -104,6 +116,7 @@ export function resolveSandboxMode(input: {
   userId: UserId;
   deviceOwnerId: UserId | null;
   ceiling?: SandboxMode | undefined;
+  deviceShare?: DeviceShareConstraint | null | undefined;
 }): SandboxResolution {
   const own = input.bot.sandbox.mode;
   if (own !== "host") {
@@ -113,6 +126,12 @@ export function resolveSandboxMode(input: {
     return { mode: own, demoted: false };
   }
   const reason = hostDemotion(input);
+  if (reason === "device_share_folders") {
+    if (input.ceiling === "sandboxed") {
+      return { mode: "sandboxed", demoted: true, reason: "node_ceiling" };
+    }
+    return { mode: "scoped", demoted: true, reason };
+  }
   if (reason) return { mode: "sandboxed", demoted: true, reason };
   if (input.ceiling !== undefined && input.ceiling !== "host") {
     return { mode: input.ceiling, demoted: true, reason: "node_ceiling" };
@@ -265,11 +284,61 @@ export type ConfinedFileErrorCode =
   | "path_read_only"
   | "invalid_path";
 
+/**
+ * Computes the effective folder roots for a folder-scoped device share intersected with the
+ * recipient bot's own sandbox configuration (intersection always wins).
+ */
+export function effectiveDeviceShareRoots(
+  share: DeviceShareConstraint,
+  bot: Pick<Bot, "sandbox">,
+  liveBot: Pick<Bot, "sandbox"> | undefined,
+  deviceId: DeviceId,
+): { path: string; ro: boolean }[] {
+  if (share.scope !== "folders" || !share.allowedFolders?.length) return [];
+  const shareRo = share.level === "read_only";
+  const shareRoots = share.allowedFolders.map((p) => ({
+    path: p,
+    ro: shareRo,
+  }));
+  const botNeedsScope =
+    bot.sandbox.mode === "scoped" || liveBot?.sandbox.mode === "scoped";
+  if (!botNeedsScope) {
+    return shareRoots.slice(0, MAX_MOUNTS);
+  }
+  const botRoots =
+    bot.sandbox.mode === "scoped"
+      ? effectiveScopedRoots(bot, liveBot, deviceId)
+      : liveBot
+        ? scopedRootsForDevice(liveBot, deviceId)
+        : [];
+  // If the recipient bot did not configure device-specific folder mounts for this shared device,
+  // honor the share's own strict folder confinement directly.
+  if (botRoots.length === 0) {
+    return shareRoots.slice(0, MAX_MOUNTS);
+  }
+  const intersected: { path: string; ro: boolean }[] = [];
+  const seen = new Set<string>();
+  for (const s of shareRoots) {
+    for (const b of botRoots) {
+      let chosen: string | null = null;
+      if (insideFolder(s.path, b.path)) chosen = b.path;
+      else if (insideFolder(b.path, s.path)) chosen = s.path;
+      if (!chosen) continue;
+      const key = normalizeLexical(chosen);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      intersected.push({ path: chosen, ro: s.ro || b.ro });
+    }
+  }
+  return intersected.slice(0, MAX_MOUNTS);
+}
+
 export function checkConfinedFileCall(input: {
   tool: string;
   args: Record<string, unknown>;
   mode: Exclude<SandboxMode, "host">;
   roots: readonly { path: string; ro: boolean }[];
+  strictRoots?: boolean | undefined;
 }): { code: ConfinedFileErrorCode; message: string } | null {
   if (!FILES_TOOLS.has(input.tool)) return null;
   if (
@@ -293,7 +362,15 @@ export function checkConfinedFileCall(input: {
     };
   }
   const rawPath = input.args.path;
-  if (rawPath === undefined) return null;
+  if (rawPath === undefined) {
+    if (input.strictRoots === true) {
+      return {
+        code: "path_outside_sandbox",
+        message: "path: specify a path inside the shared folders",
+      };
+    }
+    return null;
+  }
   if (typeof rawPath !== "string" || rawPath.length === 0) {
     return { code: "invalid_path", message: "path: empty or invalid" };
   }
@@ -303,12 +380,15 @@ export function checkConfinedFileCall(input: {
   const rawSlashed = rawPath.replaceAll("\\", "/");
   // Normalize container-relative `/work` or `/work/...` to scratch-relative paths so
   // Sandboxed bots can address `/work` uniformly while `..` escapes remain blocked.
+  // Never apply `/work` aliasing when `strictRoots` is enabled (no scratch folder exists).
   const slashed =
-    rawSlashed === "/work" || rawSlashed === "/work/"
-      ? "~"
-      : rawSlashed.startsWith("/work/")
-        ? rawSlashed.slice("/work/".length) || "~"
-        : rawSlashed;
+    input.strictRoots === true
+      ? rawSlashed
+      : rawSlashed === "/work" || rawSlashed === "/work/"
+        ? "~"
+        : rawSlashed.startsWith("/work/")
+          ? rawSlashed.slice("/work/".length) || "~"
+          : rawSlashed;
   if (slashed.startsWith("//") || WIN_DRIVE_REL_RE.test(rawPath)) {
     return {
       code: "path_outside_sandbox",
@@ -317,6 +397,12 @@ export function checkConfinedFileCall(input: {
   }
   const isAbsolute = slashed.startsWith("/") || WIN_ABS_RE.test(slashed);
   if (!isAbsolute) {
+    if (input.strictRoots === true) {
+      return {
+        code: "path_outside_sandbox",
+        message: "path: outside the shared folders",
+      };
+    }
     let rel = slashed;
     if (rel === "~") return null;
     if (rel.startsWith("~/")) {

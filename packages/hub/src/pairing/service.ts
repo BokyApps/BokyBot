@@ -487,6 +487,7 @@ export function createPairing(options: PairingOptions) {
             return { revoked: false };
           }
           const ts = now();
+          const audience = audienceOf(device);
           const updated = devices.update(userId, p.deviceId, {
             revokedAt: ts,
             status: "offline",
@@ -498,6 +499,14 @@ export function createPairing(options: PairingOptions) {
               ts,
               type: "device.updated",
               data: { device: updated },
+            });
+          }
+          for (const recipient of audience) {
+            if (recipient === userId) continue;
+            options.events?.publish(recipient, {
+              ts,
+              type: "device.deleted",
+              data: { deviceId: p.deviceId },
             });
           }
           log.info("a device was revoked", { deviceId: p.deviceId, userId });

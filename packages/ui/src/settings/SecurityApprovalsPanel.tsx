@@ -252,9 +252,7 @@ export function SecurityApprovalsSection(
     <SecurityApprovalsPanel
       {...props}
       userId={user?.id}
-      devices={devices.filter(
-        (d) => d.userId === user?.id && d.revokedAt === undefined,
-      )}
+      devices={devices.filter((d) => d.revokedAt === undefined)}
     />
   );
 }

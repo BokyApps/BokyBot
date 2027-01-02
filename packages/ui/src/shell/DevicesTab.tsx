@@ -18,11 +18,13 @@ import {
   DeviceSettings,
   type ShareMember,
 } from "../devices/DeviceSettings.tsx";
+import { DeviceShareModal } from "../devices/DeviceShareModal.tsx";
 import { DevicesView } from "../devices/DevicesView";
 import { InstallNodePanel } from "../devices/InstallNodePanel.tsx";
 import { Reauth } from "../settings/AccountPanel";
 import type { Member } from "../settings/auth-api";
 import { useOpenSecuritySettings } from "../settings/SecurityApprovalsPanel.tsx";
+import { useFeature } from "../shared/features.tsx";
 import { useInlineEditor } from "../shared/inline-editor.ts";
 import type { ShellAuth } from "./types.ts";
 
@@ -72,7 +74,9 @@ export function DevicesTab({
   const devices = useDevices();
   const connection = useConnection();
   const client = useHubClient();
+  const sharingEnabled = useFeature("sharing");
   const updates = useDeviceUpdates();
+  const [sharingDevice, setSharingDevice] = useState<Device>();
   const [updateError, setUpdateError] = useState(false);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new device snapshot invalidates server-side eligibility.
   useEffect(() => {
@@ -236,6 +240,9 @@ export function DevicesTab({
           busy={inFlight}
           {...(message ? { message } : {})}
           onOpenSecurity={openSecurity}
+          {...(sharingEnabled
+            ? { onOpenShare: () => setSharingDevice(open) }
+            : {})}
           onShare={(userId, shared) => {
             void run(async () => {
               await client.deviceShare({
@@ -336,6 +343,9 @@ export function DevicesTab({
         // A device shared with us follows its owner's policy (H-13), so there is nothing to
         // open on it.
         canManage={(d) => d.userId === owner?.id}
+        {...(sharingEnabled
+          ? { onShare: (d: Device) => setSharingDevice(d) }
+          : {})}
         onRename={rename}
         onManage={manage}
         editorFor={settingsFor}
@@ -400,6 +410,16 @@ export function DevicesTab({
             />
           </div>
         </section>
+      ) : null}
+      {sharingDevice ? (
+        <DeviceShareModal
+          client={client}
+          device={
+            devices.find((d) => d.id === sharingDevice.id) ?? sharingDevice
+          }
+          auth={auth}
+          onClose={() => setSharingDevice(undefined)}
+        />
       ) : null}
       {/* While the panel is open it renders the message itself, in the device's own context. */}
       {message && !open ? (

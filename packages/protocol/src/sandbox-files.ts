@@ -47,6 +47,11 @@ export const ToolCallSandbox = z.object({
    */
   isolated: z.boolean().optional(),
   /**
+   * True when `files_*` / file transfer must be confined strictly to `roots` without
+   * adding a writable per-bot scratch directory (used for folder-scoped device shares).
+   */
+  strictRoots: z.boolean().optional(),
+  /**
    * Hub's configured page origin (`https://hub.example.com`) so a sandbox desktop box
    * started via `desktop` or `browser` allows the Hub's Selkies viewer origin even when
    * the node connects over loopback behind a reverse proxy.

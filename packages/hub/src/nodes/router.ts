@@ -5,6 +5,7 @@ import {
   type DeviceId,
   ErrorCode,
   type ErrorInfo,
+  isToolAllowedByDeviceShare,
   LIMITS,
   NODE_FEATURE_SHELL_SUDO,
   newId,
@@ -19,6 +20,8 @@ import {
   type ToolResultStatus,
   type UserId,
 } from "@bokybot/protocol";
+import { insideFolder } from "../agent/sandbox.ts";
+import { isPrivilegedDiagnostics } from "../approvals/privileged.ts";
 import type { AttachmentStore } from "../attachments/store.ts";
 import {
   type InheritedDeviceScope,
@@ -578,6 +581,64 @@ export function createToolRouter(
           params.sandbox === undefined
         )
           throw new ToolRouteError("sandbox_confined");
+        // Multi-user direct device share ceiling (fail-closed defense-in-depth).
+        if (
+          req.sandboxHost !== true &&
+          !first.inherited &&
+          !again.inherited &&
+          req.userId !== again.device.userId
+        ) {
+          const share = devices.getShare(target, req.userId);
+          if (!share) throw new ToolRouteError("device_not_found");
+          if (
+            !isToolAllowedByDeviceShare(req.tool, share) ||
+            !isToolAllowedByDeviceShare(params.tool, share)
+          ) {
+            throw new ToolRouteError(
+              "sandbox_confined",
+              undefined,
+              share.level === "read_only"
+                ? "this shared device is read-only"
+                : "this tool is not allowed on a folder-scoped shared device",
+            );
+          }
+          if (
+            share.level === "read_only" &&
+            (req.risk !== "read" ||
+              isPrivilegedDiagnostics({ tool: req.tool, args: req.args }))
+          ) {
+            throw new ToolRouteError(
+              "path_read_only",
+              undefined,
+              "this shared device is read-only",
+            );
+          }
+          if (
+            rewrite?.sudo !== undefined &&
+            (share.level === "read_only" || share.scope === "folders")
+          ) {
+            throw new ToolRouteError("sandbox_confined");
+          }
+          if (share.scope === "folders") {
+            const allowedFolders = share.allowedFolders ?? [];
+            if (
+              params.sandbox === undefined ||
+              params.sandbox.strictRoots !== true ||
+              params.sandbox.roots.length === 0 ||
+              params.sandbox.roots.some(
+                (r) =>
+                  (share.level === "read_only" && !r.ro) ||
+                  !allowedFolders.some((f) => insideFolder(f, r.path)),
+              )
+            ) {
+              throw new ToolRouteError(
+                "sandbox_confined",
+                undefined,
+                "this shared device is restricted to specific folders",
+              );
+            }
+          }
+        }
         if (pending.has(params.callId) || completed.has(params.callId))
           throw new ToolRouteError("invalid_request");
         node = again.node;

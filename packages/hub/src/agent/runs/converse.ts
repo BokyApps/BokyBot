@@ -517,6 +517,7 @@ export async function executeApiConversation(
       id: h.device.id,
       ownerId: h.device.userId,
       botOnly: h.device.botOnly === true,
+      ...(h.device.sharedAccess ? { sharedAccess: h.device.sharedAccess } : {}),
     })),
     ceiling: options.sandboxCeiling,
   });

@@ -38,6 +38,7 @@ import {
   confinementFor,
   globPatternRefusal,
   inside,
+  isAbsoluteToolPath,
   normalizeSandboxWorkPath,
   type PathContext,
   protectedError,
@@ -340,13 +341,40 @@ export function registerFilesTools(
     if (call.sandbox) {
       const c = await confinementFor(call.sandbox, ctx, protectedReal);
       if ("code" in c) return { ok: false, error: c };
-      const scoped = { ...ctx, home: c.roots[0].path };
-      here = scoped;
       confinement = c;
-      effectiveInput = normalizeSandboxWorkPath(input);
-      check = (real, w = false) =>
-        protectedError(real, scoped, protectedReal, allowedReal) ??
-        confinedError(real, c, scoped, w);
+      if (c.strictRoots === true) {
+        if (!isAbsoluteToolPath(input, ctx.platform)) {
+          return {
+            ok: false,
+            error: {
+              code: "path_outside_sandbox",
+              message: "path: outside the shared folders",
+            },
+          };
+        }
+        here = ctx;
+        effectiveInput = input;
+        check = (real, w = false) =>
+          protectedError(real, ctx, protectedReal, allowedReal) ??
+          confinedError(real, c, ctx, w);
+      } else {
+        const scratchRoot = c.roots[0];
+        if (!scratchRoot) {
+          return {
+            ok: false,
+            error: {
+              code: "path_outside_sandbox",
+              message: "path: outside this bot's folders",
+            },
+          };
+        }
+        const scoped = { ...ctx, home: scratchRoot.path };
+        here = scoped;
+        effectiveInput = normalizeSandboxWorkPath(input);
+        check = (real, w = false) =>
+          protectedError(real, scoped, protectedReal, allowedReal) ??
+          confinedError(real, c, scoped, w);
+      }
     }
     const resolved = resolveToolPath(effectiveInput, here);
     if (!resolved.ok) return resolved;

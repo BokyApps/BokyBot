@@ -9,6 +9,7 @@ export * from "./computer-use.ts";
 export * from "./connectors.ts";
 export * from "./desktop.ts";
 export * from "./desktop-help.ts";
+export * from "./device-shares.ts";
 export * from "./domain.ts";
 export * from "./enroll-seal.ts";
 export * from "./events.ts";

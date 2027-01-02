@@ -2153,6 +2153,27 @@ export class HubClient {
     return this.#request("device.share", input);
   }
 
+  /** Lists shares on the caller's owned device(s) and enabled Hub recipients. */
+  deviceShareList(
+    deviceId?: DeviceId,
+  ): Promise<ResultOf<typeof ClientToHub, "device.share.list">> {
+    return this.#request("device.share.list", deviceId ? { deviceId } : {});
+  }
+
+  /** Creates or updates a device share (Read-only or Trusted, whole device or folders). */
+  deviceShareUpsert(
+    input: ParamsIn<typeof ClientToHub, "device.share.upsert">,
+  ): Promise<ResultOf<typeof ClientToHub, "device.share.upsert">> {
+    return this.#request("device.share.upsert", input);
+  }
+
+  /** Revokes one device share immediately by share id. */
+  deviceShareRemove(
+    shareId: ParamsIn<typeof ClientToHub, "device.share.remove">["shareId"],
+  ): Promise<ResultOf<typeof ClientToHub, "device.share.remove">> {
+    return this.#request("device.share.remove", { shareId });
+  }
+
   /** Saves the signed-in user's avatar and refreshes the current connection view. */
   async setAvatar(
     avatar: string,

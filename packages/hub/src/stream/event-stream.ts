@@ -439,7 +439,10 @@ export function createEventStream(options: EventStreamOptions): EventStream {
         );
       }
       if (input.type === "device.updated" && !owned) {
-        const device: Device = { ...input.data.device, sharedWith: [] };
+        const device: Device =
+          typeof storage.devices.viewFor === "function"
+            ? storage.devices.viewFor(userId, input.data.device)
+            : { ...input.data.device, sharedWith: [] };
         return { ...input, data: { device } };
       }
     }
@@ -643,7 +646,10 @@ export function createEventStream(options: EventStreamOptions): EventStream {
         deviceVisible = owned || canSeeDevice(userId, deviceId);
         if (!deviceVisible) return;
         if (payload.type === "device.updated" && !owned) {
-          const device: Device = { ...payload.data.device, sharedWith: [] };
+          const device: Device =
+            typeof storage.devices.viewFor === "function"
+              ? storage.devices.viewFor(userId, payload.data.device)
+              : { ...payload.data.device, sharedWith: [] };
           payload = { ...payload, data: { device } };
         }
       }

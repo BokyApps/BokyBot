@@ -1,5 +1,10 @@
 /** SB-09: prompt description of the bot's effective per-device access (uses `resolveSandboxMode`). */
-import type { Bot, DeviceId, UserId } from "@bokybot/protocol";
+import type {
+  Bot,
+  DeviceId,
+  DeviceShareAccess,
+  UserId,
+} from "@bokybot/protocol";
 import { sandboxMountTarget } from "@bokybot/protocol";
 import {
   resolveSandboxMode,
@@ -12,6 +17,7 @@ export interface AccessDevice {
   id: DeviceId;
   ownerId: UserId;
   botOnly: boolean;
+  sharedAccess?: DeviceShareAccess | undefined;
 }
 
 const HEAD = [
@@ -23,6 +29,7 @@ const DEMOTION: Record<SandboxDemotion, string> = {
   shared_bot: "this bot is shared",
   not_bot_owner: "the bot is not yours",
   not_device_owner: "the device belongs to someone else",
+  device_share_folders: "the share restricts access to specific folders",
   node_ceiling: "the device's own policy caps it",
 };
 
@@ -39,12 +46,36 @@ export function accessSection(input: {
 }): string {
   if (!input.devices.length) return "";
   const lines = input.devices.map((device) => {
+    const share = device.sharedAccess;
+    const shareConstraint = share
+      ? {
+          level: share.level,
+          scope: share.scope,
+          allowedFolders: share.allowedFolders ?? null,
+        }
+      : null;
     const resolved = resolveSandboxMode({
       bot: input.bot,
       userId: input.userId,
       deviceOwnerId: device.ownerId,
       ceiling: input.ceiling?.(device.id),
+      deviceShare: shareConstraint,
     });
+    if (share) {
+      if (share.scope === "folders") {
+        const folderList = (share.allowedFolders ?? [])
+          .map((f) => `\`${f}\``)
+          .join(", ");
+        const modeText =
+          share.level === "read_only"
+            ? `shared read-only, folders only (${folderList || "none"}): you may only read/list/stat/glob/grep inside those exact folders. Writes, edits, shell, terminals, GUI, and all other tools are denied.`
+            : `shared trusted, folders only (${folderList || "none"}): you may only read and edit files inside those exact folders. Shell, terminals, GUI, apps, and all other device-wide tools are denied.`;
+        return `- ${device.handle} (${share.level}, folders): ${modeText}`;
+      }
+      if (share.level === "read_only") {
+        return `- ${device.handle} (read_only): shared read-only (whole device) — you may only read/inspect files and read-only diagnostics. All writes, edits, shell, terminals, GUI, apps, and secrets are denied.`;
+      }
+    }
     const why = resolved.demoted
       ? ` (not the host: ${DEMOTION[resolved.reason]})`
       : "";

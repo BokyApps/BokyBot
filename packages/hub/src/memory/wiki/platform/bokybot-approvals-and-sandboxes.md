@@ -64,10 +64,16 @@ All approval and bot-access controls live together under **Settings → Security
   `desktop`, or `files_*`) and inside its own private Hub workspace (`/data/bots/<botId>/workspace`).
   Real paired devices still follow their normal device permissions and approval modes, and
   cross-user / shared-bot / multi-user room / email / external-app clamps remain enforced.
-- **Shared bots & member runs:** Member runs on shared bots always resolve to the stricter of
-  the user's mode and the bot owner's account default mode (`paranoid > auto > yolo`). Cross-user
-  calls on shared devices are clamped to at most **Auto** (never **Yolo**), and policy
-  tightening uses a strictly monotonic 4-level ordered gate (`auto < ask_judge < ask_human < deny`)
+- **Shared bots vs. Shared devices:** Member runs on shared bots always resolve to the stricter of
+  the user's mode and the bot owner's account default mode (`paranoid > auto > yolo`), and calls on
+  devices inherited through a shared bot are clamped to at most **Auto** (never **Yolo**) with
+  non-read actions approved by the device owner. By contrast, when a device owner explicitly shares
+  a device node directly with another Hub member (**Devices → Share**), the share ceiling always
+  wins over the recipient's bot mode (even **Yolo**): **Read-only** shares allow only read/inspect
+  tools, **Specific folders** shares strictly confine file tools to the shared folders and deny
+  shell/terminal/GUI/app/secret tools fail-closed, and **Trusted** shares let the recipient's own
+  bots operate under the recipient's own approval mode without cross-user approval forwarding.
+  Policy tightening uses a strictly monotonic 4-level ordered gate (`auto < ask_judge < ask_human < deny`)
   so tightening can never downgrade human-only approval to auto-judge.
 
 ## Auto mode: deterministic fast paths and the Approval brain

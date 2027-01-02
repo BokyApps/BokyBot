@@ -56,6 +56,8 @@ export const ID_PREFIXES = {
   // Shareable brains: one brain-sharing grant and spend ledger record.
   brainShare: "bsh",
   brainSpend: "bsp",
+  // Multi-user shared device nodes: one device-sharing grant.
+  deviceShare: "dsh",
   // Multi-user cross-user bot-to-bot collaboration rooms.
   room: "rm",
   roomMessage: "rmm",
@@ -148,6 +150,8 @@ export const BrainShareId = idSchema("brainShare");
 export type BrainShareId = z.infer<typeof BrainShareId>;
 export const BrainSpendId = idSchema("brainSpend");
 export type BrainSpendId = z.infer<typeof BrainSpendId>;
+export const DeviceShareId = idSchema("deviceShare");
+export type DeviceShareId = z.infer<typeof DeviceShareId>;
 export const RoomId = idSchema("room");
 export type RoomId = z.infer<typeof RoomId>;
 export const RoomMessageId = idSchema("roomMessage");
