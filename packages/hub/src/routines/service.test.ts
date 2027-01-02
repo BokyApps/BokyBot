@@ -756,7 +756,7 @@ describe("the routines tool (H-30)", () => {
         outsideTaint: true,
         taintSources: ["web"],
       }),
-    ).toMatchObject({ code: "refused_tainted" });
+    ).toMatchObject({ code: "forbidden" });
 
     // Outside-tainted mutating call requires direct human approval displaying bot, schedule, and full prompt.
     const req = h.routines.tool.approvalFor?.(createArgs, {
@@ -869,13 +869,282 @@ describe("the routines tool (H-30)", () => {
         approvedByUser: true,
       }),
     );
-    expect(sharedTaintedBlocked.error?.code).toBe("refused_tainted");
+    expect(sharedTaintedBlocked.error?.code).toBe("forbidden");
 
     const deleted = await h.routines.tool.run(
       { action: "delete", routineId: routine.id },
       approvedCtx,
     );
     expect(deleted.status).toBe("ok");
+    await h.agent.close();
+  });
+
+  test("any non-Boss bot manages only its own routines, fails closed on other bots/users, and shared-bot guests are refused even when untainted", async () => {
+    const h = setup();
+    const coder = h.storage.bots.create(h.owner.user.id, {
+      id: "bot_coder0000001" as never,
+      name: "Coder",
+      avatar: "preset:coder",
+      instructions: "Write code.",
+      allowedDevices: "all",
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    const sysadmin = h.storage.bots.create(h.owner.user.id, {
+      id: "bot_sysadm000001" as never,
+      name: "SysAdmin",
+      avatar: "preset:sysadmin",
+      instructions: "Manage servers.",
+      allowedDevices: "all",
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    const boss = h.storage.bots.create(h.owner.user.id, {
+      id: "bot_boss00000001" as never,
+      name: "Boss",
+      primary: true,
+      avatar: "preset:boss",
+      instructions: "Manage BokyBot.",
+      allowedDevices: "all",
+      createdAt: T0,
+      updatedAt: T0,
+    });
+
+    // 1. Coder (non-Boss) can create, list, pause, resume, update, and delete its own routine.
+    const created = await h.routines.tool.run(
+      {
+        action: "create",
+        title: "Nightly lint check",
+        prompt: "Run checks.",
+        cron: "0 2 * * *",
+        timezone: "UTC",
+      },
+      ctx(h, { bot: coder }),
+    );
+    expect(created.status).toBe("ok");
+    const coderRoutines = h.routines.repo
+      .list(h.owner.user.id)
+      .filter((r) => r.botId === coder.id);
+    expect(coderRoutines).toHaveLength(1);
+    const coderRoutine = coderRoutines[0];
+    if (!coderRoutine) throw new Error("coder routine missing");
+
+    const listedSelf = await h.routines.tool.run(
+      { action: "list" },
+      ctx(h, { bot: coder }),
+    );
+    expect(listedSelf.status).toBe("ok");
+    expect(listedSelf.output).toContain("Nightly lint check");
+
+    const paused = await h.routines.tool.run(
+      { action: "update", routineId: coderRoutine.id, enabled: false },
+      ctx(h, { bot: coder }),
+    );
+    expect(paused.status).toBe("ok");
+    expect(h.routines.repo.get(h.owner.user.id, coderRoutine.id)?.enabled).toBe(
+      false,
+    );
+
+    const resumed = await h.routines.tool.run(
+      { action: "update", routineId: coderRoutine.id, enabled: true },
+      ctx(h, { bot: coder }),
+    );
+    expect(resumed.status).toBe("ok");
+    expect(h.routines.repo.get(h.owner.user.id, coderRoutine.id)?.enabled).toBe(
+      true,
+    );
+
+    // 2. SysAdmin has a separate routine; Coder MUST fail closed trying to target SysAdmin by name, botId, or routineId.
+    const sysCreated = await h.routines.tool.run(
+      {
+        action: "create",
+        title: "Server disk watch",
+        prompt: "Check disk space.",
+        cron: "0 6 * * *",
+        timezone: "UTC",
+      },
+      ctx(h, { bot: sysadmin }),
+    );
+    expect(sysCreated.status).toBe("ok");
+    const sysRoutine = h.routines.repo
+      .list(h.owner.user.id)
+      .find((r) => r.botId === sysadmin.id);
+    if (!sysRoutine) throw new Error("sysadmin routine missing");
+
+    for (const crossCall of [
+      { action: "list", bot: "SysAdmin" },
+      { action: "list", botId: sysadmin.id },
+      {
+        action: "create",
+        bot: "SysAdmin",
+        title: "Hijack",
+        prompt: "Bad",
+        cron: "0 3 * * *",
+        timezone: "UTC",
+      },
+      {
+        action: "create",
+        botId: sysadmin.id,
+        title: "Hijack 2",
+        prompt: "Bad",
+        cron: "0 3 * * *",
+        timezone: "UTC",
+      },
+    ]) {
+      expect(
+        h.routines.tool.approvalFor?.(crossCall, {
+          userId: h.owner.user.id,
+          bot: coder,
+        }),
+      ).toMatchObject({ code: "forbidden" });
+      const res = await h.routines.tool.run(crossCall, ctx(h, { bot: coder }));
+      expect(res.status).toBe("error");
+      expect(res.error?.code).toBe("forbidden");
+    }
+
+    // Foreign routineId fails closed in BOTH approvalFor (never leaking title/prompt!) and run.
+    for (const action of ["update", "delete", "run"] as const) {
+      const payload =
+        action === "update"
+          ? { action, routineId: sysRoutine.id, enabled: false }
+          : { action, routineId: sysRoutine.id };
+      const pre = h.routines.tool.approvalFor?.(payload, {
+        userId: h.owner.user.id,
+        bot: coder,
+        tainted: true,
+        outsideTaint: true,
+        taintSources: ["web"],
+      });
+      expect(pre).toMatchObject({ code: "not_found" });
+      expect(JSON.stringify(pre)).not.toContain("Server disk watch");
+      expect(JSON.stringify(pre)).not.toContain("Check disk space.");
+      const res = await h.routines.tool.run(payload, ctx(h, { bot: coder }));
+      expect(res.status).toBe("error");
+      expect(res.error?.code).toBe("not_found");
+    }
+    expect(h.routines.repo.get(h.owner.user.id, sysRoutine.id)?.enabled).toBe(
+      true,
+    );
+
+    // Spoofed userId argument is refused fail-closed.
+    const spoofed = await h.routines.tool.run(
+      { action: "list", userId: h.other.user.id },
+      ctx(h, { bot: coder }),
+    );
+    expect(spoofed.status).toBe("error");
+    expect(spoofed.error?.code).toBe("forbidden");
+
+    // 3. Shared-bot guest is denied even when completely untainted and never offered the tool.
+    h.storage.bots.update(h.owner.user.id, coder.id, {
+      visibility: "shared",
+      sharedWith: [h.other.user.id],
+    });
+    const sharedCoder = h.storage.bots.getVisible(h.other.user.id, coder.id);
+    if (!sharedCoder) throw new Error("shared coder missing");
+    expect(h.routines.tool.offeredTo?.(h.other.user.id, sharedCoder)).toBe(
+      false,
+    );
+    expect(h.routines.tool.offeredTo?.(h.owner.user.id, coder)).toBe(true);
+    for (const guestArgs of [
+      { action: "list" },
+      {
+        action: "create",
+        title: "Guest plant",
+        prompt: "Run on owner bot",
+        cron: "0 4 * * *",
+        timezone: "UTC",
+      },
+      { action: "update", routineId: coderRoutine.id, enabled: false },
+      { action: "delete", routineId: coderRoutine.id },
+    ]) {
+      expect(
+        h.routines.tool.approvalFor?.(guestArgs, {
+          userId: h.other.user.id,
+          bot: sharedCoder,
+        }),
+      ).toMatchObject({ code: "forbidden" });
+      const res = await h.routines.tool.run(
+        guestArgs,
+        ctx(h, { userId: h.other.user.id, bot: sharedCoder }),
+      );
+      expect(res.status).toBe("error");
+      expect(res.error?.code).toBe("forbidden");
+    }
+
+    // 4. Boss retains full cross-bot routine management for the owner's bots (with approval required for cross-bot power mutations).
+    const bossListCoder = await h.routines.tool.run(
+      { action: "list", bot: "Coder" },
+      ctx(h, { bot: boss }),
+    );
+    expect(bossListCoder.status).toBe("ok");
+    expect(bossListCoder.output).toContain("Nightly lint check");
+
+    const bossCreateForSys = {
+      action: "create",
+      bot: "SysAdmin",
+      title: "Boss-created backup",
+      prompt: "Run backup.",
+      cron: "0 3 * * *",
+      timezone: "UTC",
+    };
+    const crossApproval = h.routines.tool.approvalFor?.(bossCreateForSys, {
+      userId: h.owner.user.id,
+      bot: boss,
+    });
+    expect(crossApproval).toMatchObject({ alwaysAsk: true });
+    expect((crossApproval as { summary?: string } | null)?.summary).toContain(
+      'Create routine "Boss-created backup" for SysAdmin',
+    );
+
+    const unapprovedCross = await h.routines.tool.run(
+      bossCreateForSys,
+      ctx(h, { bot: boss }),
+    );
+    expect(unapprovedCross.status).toBe("error");
+    expect(unapprovedCross.error?.code).toBe("refused_unapproved");
+
+    const approvedCross = await h.routines.tool.run(
+      bossCreateForSys,
+      ctx(h, { bot: boss, approvedByUser: true }),
+    );
+    expect(approvedCross.status).toBe("ok");
+    expect(
+      h.routines.repo
+        .list(h.owner.user.id)
+        .filter((r) => r.botId === sysadmin.id),
+    ).toHaveLength(2);
+
+    // Boss pausing another bot's routine is a narrowing change (no alwaysAsk when untainted).
+    expect(
+      h.routines.tool.approvalFor?.(
+        { action: "update", routineId: sysRoutine.id, enabled: false },
+        { userId: h.owner.user.id, bot: boss },
+      ),
+    ).toBeNull();
+    const bossPausedSys = await h.routines.tool.run(
+      { action: "update", routineId: sysRoutine.id, enabled: false },
+      ctx(h, { bot: boss }),
+    );
+    expect(bossPausedSys.status).toBe("ok");
+    expect(h.routines.repo.get(h.owner.user.id, sysRoutine.id)?.enabled).toBe(
+      false,
+    );
+
+    // Boss still cannot target another user's bot.
+    const bossOtherUser = await h.routines.tool.run(
+      { action: "list", botId: h.other.bot.id },
+      ctx(h, { bot: boss }),
+    );
+    expect(bossOtherUser.status).toBe("error");
+    expect(bossOtherUser.error?.code).toBe("not_found");
+
+    // Coder deletes its own routine cleanly.
+    const coderDeleted = await h.routines.tool.run(
+      { action: "delete", routineId: coderRoutine.id },
+      ctx(h, { bot: coder }),
+    );
+    expect(coderDeleted.status).toBe("ok");
+    expect(h.routines.repo.get(h.owner.user.id, coderRoutine.id)).toBeNull();
     await h.agent.close();
   });
 });

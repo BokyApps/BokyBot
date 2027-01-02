@@ -315,9 +315,12 @@ function settingsSection(
   }
   const name = primaryBotName?.trim() ?? "";
   const who = name ? JSON.stringify(cleanUntrusted(name)) : "the primary bot";
+  const ownRoutines = tools.has("routines")
+    ? ` You can manage your own scheduled routines directly with ${tools.name("routines")}; only ask ${who} when the user wants to manage another bot's routines.`
+    : "";
   return [
     "## BokyBot settings",
-    `Only ${who} can change BokyBot's settings (bots, brains, devices, providers and other Hub settings). If the user asks you to change one, say so and tell them to ask ${who}.`,
+    `Only ${who} can change BokyBot's settings (bots, brains, devices, providers and other Hub settings). If the user asks you to change one, say so and tell them to ask ${who}.${ownRoutines}`,
   ].join("\n");
 }
 
@@ -423,7 +426,12 @@ function proactiveSection(bot: Bot, tools: KnowledgeTools): string {
   }
   if (tools.has("routines")) {
     if (!lines.length) lines.push("## Routines");
+    const scopeNote =
+      bot.primary === true
+        ? "As the primary bot, you can also pass `bot` or `botId` to manage routines for any of the owner's bots."
+        : "You do not need to send the user to the primary bot for your own routines, and you can only manage routines for yourself.";
     lines.push(
+      `Manage your own scheduled routines directly with ${tools.name("routines")} (actions: "list", "create", "update" to edit/pause/resume, "delete", "run"). ${scopeNote}`,
       `When creating a routine with ${tools.name("routines")}, you can set deliverTo: "main_chat" to post into this conversation instead of a separate routine thread, and instruct the routine to reply with only [[SILENT]] when nothing needs attention.`,
     );
   }
@@ -555,6 +563,11 @@ function toolGuideSection(
   if (!taskContext && has("task_spawn")) {
     bullets.push(
       `- Multi-step work or anything taking >10s (research, downloads, audits, builds): ${name("task_spawn")}, then confirm briefly in 1–2 sentences.`,
+    );
+  }
+  if (has("routines")) {
+    bullets.push(
+      `- Recurring scheduled routines for yourself: ${name("routines")} (list, create, update/pause/resume, delete, or run now).`,
     );
   }
   if (bullets.length === 0) return "";

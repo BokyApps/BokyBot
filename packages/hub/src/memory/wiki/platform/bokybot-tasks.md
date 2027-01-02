@@ -37,6 +37,17 @@ Tasks live under **Working** (active, queued, waiting on approval, waiting for c
 scheduled) or **Settled** (finished with outcome `completed` or `not_completed`), alongside
 recurring **Routines** and one-off **Scheduled** tasks.
 
+## Self-scoped routines
+
+Any bot owned by the acting user can list, create, update/pause/resume, delete, and run its
+**own** recurring routines directly with the `routines` tool on attended, non-routine,
+non-delegated, non-external chats and tasks (respecting the Hub's Routines switch and the
+user's unified approval mode — routine changes never inherit a sandboxed bot's YOLO mode, and
+tainted conversations always ask the user directly). Non-primary bots fail closed on any
+attempt to access another bot's or another user's routines, and shared-bot guests cannot use
+the `routines` tool on someone else's bot. Boss retains cross-bot routine management for the
+owner's bots (via `routines` with `bot`/`botId`, or `read_settings`/`change_setting`/`change_power`).
+
 ## Task tools and lifecycle
 
 - `task_spawn` — starts a new background task in its own thread, with optional `lane`,

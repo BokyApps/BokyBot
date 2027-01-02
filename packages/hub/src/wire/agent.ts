@@ -266,6 +266,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     stream,
     send: (userId, params, origin) => agent.send(userId, params, origin),
     cancel: (userId, runId) => agent.cancel(userId, runId),
+    isOwner,
     active: () => feature("routines"),
     logger,
     now,

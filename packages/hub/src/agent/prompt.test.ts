@@ -426,6 +426,7 @@ const HUB_TOOLS = new Set([
     taskSettleDef,
     taskCancelDef,
   ].map((d) => d.spec.name),
+  "routines",
   SUBAGENT_TOOL,
   DELEGATE_TOOL,
   ORDER_TOOL,
@@ -547,6 +548,58 @@ describe("OB-51 bots know BokyBot and look in the wiki and cross-chat history fi
     expect(prompt).toContain('Only "Boss" can change BokyBot\'s settings');
     expect(prompt).toContain('tell them to ask "Boss"');
     expect(prompt).not.toContain("You change BokyBot's settings");
+  });
+
+  test("non-primary bots with routines are told they can manage their own routines directly without asking Boss, while Boss can target other bots", () => {
+    const { bot, ...rest } = botWith("Be useful.");
+    const { primary: _, ...coder } = bot;
+    const apiCoder = buildSystemPrompt({
+      ...rest,
+      bot: coder,
+      tools: [...WIKI_TOOLS, "routines"],
+      primaryBotName: "Boss",
+    });
+    expect(apiCoder).toContain(
+      "You can manage your own scheduled routines directly with routines",
+    );
+    expect(apiCoder).toContain(
+      'only ask "Boss" when the user wants to manage another bot\'s routines',
+    );
+    expect(apiCoder).toContain(
+      "You do not need to send the user to the primary bot for your own routines",
+    );
+
+    const runtimeCoder = buildRuntimeInstructions({
+      bot: coder,
+      runtime: "codex",
+      cwd: "/srv/bot",
+      roots: ["/srv/bot"],
+      capabilities: "",
+      devices: { list: "", reach: "" },
+      primaryBotName: "Boss",
+      tools: [
+        {
+          name: "mcp_hub_routines",
+          target: "routines",
+          summary: "Manage routines.",
+        },
+      ],
+    });
+    expect(runtimeCoder).toContain(
+      "You can manage your own scheduled routines directly with mcp_hub_routines",
+    );
+    expect(runtimeCoder).toContain(
+      "Manage your own scheduled routines directly with mcp_hub_routines",
+    );
+
+    const apiBoss = buildSystemPrompt({
+      ...rest,
+      bot,
+      tools: [...WIKI_TOOLS, "routines"],
+    });
+    expect(apiBoss).toContain(
+      "As the primary bot, you can also pass `bot` or `botId` to manage routines for any of the owner's bots.",
+    );
   });
 
   test("the primary bot is told it changes BokyBot's settings, and a hostile name is cleaned", () => {
@@ -807,9 +860,11 @@ describe("the default bots (H-21)", () => {
     expect(byName.get("SysAdmin")?.tools).toEqual(
       expect.arrayContaining(["shell", "device_facts"]),
     );
-    // Every bot can load a skill the user enables; without skill_read it is only a name.
-    for (const bot of byName.values())
+    // Every bot can load a skill the user enables and manage its own routines.
+    for (const bot of byName.values()) {
       expect(bot.tools).toContain("skill_read");
+      expect(bot.tools).toContain("routines");
+    }
   });
 
   test("the instructions are short enough to send with every request", () => {

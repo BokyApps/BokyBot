@@ -24,13 +24,14 @@ import {
 import type { Storage } from "../storage/index.ts";
 import { VAULT_SSH_TOOL } from "../vault-items/names.ts";
 
-/** Hub tools that modify BokyBot config; never inherit a sandboxed bot's Yolo. */
+/** Hub tools that modify BokyBot config or schedules; never inherit a sandboxed bot's Yolo. */
 export const HUB_CONFIG_CHANGE_TOOLS: ReadonlySet<string> = new Set([
   CREATE_BOT_TOOL,
   UPDATE_BOT_TOOL,
   DELETE_BOT_TOOL,
   CHANGE_SETTING_TOOL,
   CHANGE_POWER_TOOL,
+  "routines",
 ]);
 
 export type ModeStorage = Pick<Storage, "users" | "botDeviceApprovalModes">;
