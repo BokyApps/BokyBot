@@ -20,8 +20,8 @@ sources: []
   not as a raw API key.
 
 Owner-managed with ToS account-ban warnings: subscription harnesses (Antigravity, Claude
-Code, Codex, Grok, Command Code, OpenCode) and OAuth subscription providers (ChatGPT Plus/Pro,
-SuperGrok/X Premium, OpenCode Go) belong to the Hub owner. BokyBot does not disallow sharing a
+Code, Codex, Grok, Command Code, OpenCode) and subscription providers (ChatGPT Plus/Pro,
+SuperGrok/X Premium, OpenCode Go, Vercel Token Pass) belong to the Hub owner. BokyBot does not disallow sharing a
 bot that runs on one, nor does it block switching an already-shared bot onto one, but sharing a
 personal subscription across multiple users risks a permanent account ban under provider Terms
 of Service. Whenever the owner shares a bot on a ToS-risky subscription brain (or adds a new
@@ -72,14 +72,20 @@ What is read today:
 - **Antigravity** — its Gemini and Claude/GPT 5-hour and weekly quota bars, read by running
   Google's official unmodified `agy usage` CLI (the Hub never reads the sign-in token or calls
   Google directly). When its quota runs out, the chat also says so and when it resets, if Google said.
+- **Vercel Token Pass** — live 5-hour window (on the $5 Token Pass tier) and monthly allowance
+  remaining bars read from Vercel AI Gateway's `/v1/credits` endpoint using your connected
+  Vercel AI Gateway API key. BokyBot auto-detects an active Token Pass when you test your
+  Vercel brain and provides a **Token Pass** toggle on the Vercel card in Settings > Brains
+  to switch between Token Pass subscription mode (featured models only, tracked here under
+  Subscriptions) and pay-as-you-go API mode.
 
 Usage is cached for five minutes, and the refresh button is throttled. A bar that looks stuck
 usually means the subscription is off, signed out or rate-limited; check Settings > Brains.
 
 - **API brains (compact 3×4 usage grid, no health bar):** every signed-in user (owner or member)
-  sees their own enabled pay-as-you-go API brains (OpenRouter, NanoGPT, Vercel AI Gateway,
-  Anthropic API, OpenAI API, Google Gemini API, xAI API, OpenCode Zen, Ollama, and custom
-  OpenAI-compatible providers) plus active shared API brains (`from <Owner>`), aggregated
+  sees their own enabled pay-as-you-go API brains (OpenRouter, NanoGPT, pay-as-you-go Vercel
+  AI Gateway, Anthropic API, OpenAI API, Google Gemini API, xAI API, OpenCode Zen, Ollama,
+  and custom OpenAI-compatible providers) plus active shared API brains (`from <Owner>`), aggregated
   locally from SQLite via `usage.apiBrains` with zero external API calls. Each API brain displays
   **Cost** (USD, with `+` when some runs in the window are unpriced and `—` when none are priced),
   **Tokens** (input + output), and weighted **Cache** hit rate across **Day** (24h), **Week**
@@ -87,8 +93,8 @@ usually means the subscription is off, signed out or rate-limited; check Setting
   name first, then its own italic, bold `Day / Week / Month / Year` header, then its numbers,
   while brains with no runs in the past year collapse to a single `No usage` line with no header.
   A subtle hairline separates every account in the Usage panel: each subscription account
-  (sub-accounts of the same subscription included) and each API brain, idle ones too. Subscription OAuth providers
-  (ChatGPT, Grok, OpenCode Go) stay excluded from the API grid. For shared API brains, the brain
+  (sub-accounts of the same subscription included) and each API brain, idle ones too. Subscription
+  providers (ChatGPT, Grok, OpenCode Go, Vercel Token Pass) stay excluded from the API grid. For shared API brains, the brain
   owner (payer) sees combined spend, tokens, and weighted cache hit across everyone using that
   brain, while recipients see strictly their own runs (never other members' runs or private base
   URLs). Clicking **Refresh** updates both subscription quotas and local API brain usage.

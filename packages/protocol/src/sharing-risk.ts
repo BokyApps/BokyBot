@@ -17,6 +17,7 @@ import {
   type Provider,
 } from "./domain.ts";
 import { ProviderId, type UserId } from "./ids.ts";
+import { isVercelTokenPassProvider } from "./vercel-token-pass.ts";
 
 /** Structured error marker carried in `RpcError.data` when explicit ToS risk confirmation is required. */
 export const TOS_BAN_RISK_ERROR_CODE =
@@ -81,7 +82,7 @@ export const SUBSCRIPTION_TOS_LABELS: Readonly<Record<string, string>> = {
 
 export type ProviderRiskShape = Pick<
   Provider,
-  "id" | "name" | "auth" | "subscription" | "baseUrl"
+  "id" | "name" | "auth" | "subscription" | "baseUrl" | "tokenPass"
 >;
 
 export type ModelPresetRiskShape = Pick<
@@ -157,6 +158,16 @@ export function classifyProviderTosRisk(
       slot,
       brainId: `api:${provider.id}`,
       label: provider.name || "OpenCode Go",
+      sourceKind: "subscription_api",
+      providerId: provider.id,
+      ...(presetName ? { presetName } : {}),
+    };
+  }
+  if (isVercelTokenPassProvider(provider)) {
+    return {
+      slot,
+      brainId: `api:${provider.id}`,
+      label: provider.name || "Vercel Token Pass",
       sourceKind: "subscription_api",
       providerId: provider.id,
       ...(presetName ? { presetName } : {}),

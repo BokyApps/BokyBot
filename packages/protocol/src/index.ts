@@ -40,6 +40,7 @@ export * from "./signing.ts";
 export * from "./tools.ts";
 export * from "./ui-preferences.ts";
 export * from "./vault.ts";
+export * from "./vercel-token-pass.ts";
 export * from "./version.ts";
 export * from "./x-embeds.ts";
 

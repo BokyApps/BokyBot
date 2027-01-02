@@ -62,6 +62,7 @@ import { v158UpstreamModelTransparency } from "./v158_upstream_model_transparenc
 import { v159GoogleColabMcpAndQuotaProject } from "./v159_google_colab_mcp_and_quota_project.ts";
 import { v160GoogleWorkspaceMcpUpgrade } from "./v160_google_workspace_mcp_upgrade.ts";
 import { v161UserMustChangePassword } from "./v161_user_must_change_password.ts";
+import { v162VercelTokenPass } from "./v162_vercel_token_pass.ts";
 
 export type { Migration };
 export { LEGACY_MIGRATIONS };
@@ -129,6 +130,7 @@ export const V100_PLUS_MIGRATIONS: readonly Migration[] = [
   v159GoogleColabMcpAndQuotaProject,
   v160GoogleWorkspaceMcpUpgrade,
   v161UserMustChangePassword,
+  v162VercelTokenPass,
 ];
 
 export const MIGRATIONS: readonly Migration[] = [

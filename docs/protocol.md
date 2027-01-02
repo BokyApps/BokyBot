@@ -1944,7 +1944,7 @@ Every user's own, picked from the session; no parameter names another user (INV-
 ## Subscription usage (OB-28)
 
 `usage.subscriptions` (`{refresh?}` → `{subscriptions}`) is owner-only and read-only. Each
-entry has `id` (`claude-code`, `codex`, `grok`, `antigravity`, `opencode-go`, `commandcode`), `checkedAt`,
+entry has `id` (`claude-code`, `codex`, `grok`, `antigravity`, `opencode-go`, `commandcode`, `vercel-token-pass`), `checkedAt`,
 and `accounts`, one per signed-in account: `label` (its email or a name), `windows`
 (`name` such as `5-hour`, `Weekly` or `Monthly`, `usedPercent` 0–100, optional `resetsAt`)
 and `unavailable` when its usage couldn't be read just now. A subscription the owner hasn't
@@ -2083,7 +2083,7 @@ every call is priced into `brain_spend_ledger`, one row per run, and the next ca
 refused with `brain_spend_cap_exceeded` once the recorded spend reaches a cap. Calls
 already running still finish and are paid for, so spend can end slightly over a cap.
 A capped grant refuses a model with no known price (`brain_price_unknown`).
-A personal subscription (a harness sign-in, a ChatGPT or Grok sign-in, OpenCode Go) has
+A personal subscription (a harness sign-in, a ChatGPT or Grok sign-in, OpenCode Go, Vercel Token Pass) has
 no price per token, so no caps, and is shared only after the owner accepts the
 account-ban risk; that is kept on the grant and audited. A shared harness is
 listed for its recipient but isn't ready: it can't run their bots yet.

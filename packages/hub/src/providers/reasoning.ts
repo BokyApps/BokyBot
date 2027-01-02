@@ -1,10 +1,14 @@
 // DF-21: per-model reasoning effort discovery, vendored fallback, and clamping.
 import {
+  isVercelAiGatewayUrl,
   type ModelReasoning,
   REASONING_EFFORTS,
   ReasoningEffort,
+  VERCEL_AI_GATEWAY_HOST_RE,
 } from "@bokybot/protocol";
 import vendored from "./reasoning-models.json" with { type: "json" };
+
+export { isVercelAiGatewayUrl, VERCEL_AI_GATEWAY_HOST_RE };
 
 type ReasoningProvider = { kind: string; baseUrl?: string | undefined };
 type Table = Record<
@@ -131,7 +135,6 @@ function hostOf(provider: ReasoningProvider): string | undefined {
 
 const OPENROUTER_HOST_RE = /(^|\.)openrouter\.ai$/i;
 const NANOGPT_HOST_RE = /(^|\.)nano-gpt\.com$/i;
-export const VERCEL_AI_GATEWAY_HOST_RE = /(^|\.)ai-gateway\.vercel\.sh$/i;
 const OPENCODE_HOST_RE = /(^|\.)opencode\.ai$/i;
 const OPENCODE_GO_PATH_RE = /\/zen\/go(\/|$)/i;
 const OPENCODE_ZEN_PATH_RE = /\/zen\/v1(\/|$)/i;
@@ -148,11 +151,6 @@ export function isOpenRouterUrl(baseUrl: string | undefined): boolean {
 export function isNanoGptUrl(baseUrl: string | undefined): boolean {
   const u = parseUrl(baseUrl);
   return u !== undefined && NANOGPT_HOST_RE.test(u.hostname);
-}
-
-export function isVercelAiGatewayUrl(baseUrl: string | undefined): boolean {
-  const u = parseUrl(baseUrl);
-  return u !== undefined && VERCEL_AI_GATEWAY_HOST_RE.test(u.hostname);
 }
 
 export function isOpenCodeGoUrl(baseUrl: string | undefined): boolean {

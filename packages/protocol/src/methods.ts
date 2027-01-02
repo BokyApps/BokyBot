@@ -1264,6 +1264,11 @@ export const ProviderAddParams = z.object({
    * it, a private or loopback address is refused (INV-19, decisions.md 2026-10-08).
    */
   allowPrivateHost: z.boolean().default(false),
+  /**
+   * Optional Vercel AI Gateway Token Pass subscription mode (`true` to enable immediately,
+   * `false` to stay on pay-as-you-go API mode, omitted to auto-detect on `provider.test`).
+   */
+  tokenPass: z.boolean().optional(),
 });
 
 /** A pending subscription sign-in's id: unguessable, and only its starter may poll it. */
@@ -1399,6 +1404,8 @@ export const ProviderTestResult = z.object({
   reasoning: ProviderReasoning.optional(),
   /** Per-model token pricing (USD per 1M tokens), as `ProviderView.pricing`. */
   pricing: ProviderPricing.optional(),
+  /** Effective Vercel Token Pass subscription state after testing (including auto-detection). */
+  tokenPass: z.boolean().optional(),
   error: ErrorInfo.optional(),
   /** Only when a chat test was asked for. */
   chat: z
@@ -2841,6 +2848,7 @@ export const ClientToHub = {
       name: Name.optional(),
       enabled: z.boolean().optional(),
       apiKey: ApiKey.optional(),
+      tokenPass: z.boolean().optional(),
     }),
     z.object({ provider: ProviderView }),
   ),

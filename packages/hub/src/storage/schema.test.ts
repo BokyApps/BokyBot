@@ -264,6 +264,8 @@ describe("no secrets in the schema", () => {
     "external_apps.webhook_secret_enc",
     // Boolean 0/1 flag enforcing password change on first sign-in; never stores a password.
     "accounts.must_change_password",
+    // Nullable 0/1 subscription mode flag for Vercel AI Gateway Token Pass; never stores a token.
+    "providers.token_pass",
   ]);
 
   test("no column of any table can hold a raw secret", () => {
@@ -295,6 +297,7 @@ describe("no secrets in the schema", () => {
       // H-17: which subscription the tokens behind secret_ref belong to; not a secret.
       "subscription",
       "model_filter",
+      "token_pass",
     ]);
   });
 

@@ -43,10 +43,12 @@ const ORDER: readonly SubscriptionId[] = [
   "antigravity",
   "opencode-go",
   "commandcode",
+  "vercel-token-pass",
 ];
 
 export interface SubscriptionUsageService {
   list(refresh?: boolean): Promise<SubscriptionUsage[]>;
+  invalidate?(): void;
 }
 export type UsageSource = () => Promise<SubscriptionUsage | null>;
 
@@ -95,6 +97,9 @@ export function subscriptionUsage(options: {
   }
 
   return {
+    invalidate() {
+      cached = null;
+    },
     async list(refresh = false) {
       const current = (value: SubscriptionUsage[]) =>
         value.filter((s) => options.enabled(s.id));

@@ -36,8 +36,9 @@ completely isolated from the bot owner's private Vault, connectors, and Wiki.
 A brain is what a bot thinks with. There are two kinds:
 
 - **API brains.** A provider and a key: OpenAI-compatible endpoints, Anthropic, Gemini,
-  OpenRouter, NanoGPT, **Vercel AI Gateway** (first-class preset with live model discovery
-  and per-model pricing), or local Ollama. The Hub's own agent loop runs the turn. Keys stay
+  OpenRouter, NanoGPT, **Vercel AI Gateway** (first-class preset with live model discovery,
+  per-model pricing, and **Vercel Token Pass** subscription auto-detection/toggle that filters
+  to Token Pass featured models and tracks live quota under Subscriptions), or local Ollama. The Hub's own agent loop runs the turn. Keys stay
   in the Hub's vault and are never sent to a device or shown back to you. Providers that
   publish live per-model pricing (including Vercel AI Gateway, OpenRouter, NanoGPT via its
   detailed catalog, OpenCode Zen, and compatible gateways, plus any operator-configured price

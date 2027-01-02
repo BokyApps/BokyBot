@@ -299,7 +299,10 @@ export function BrainsPanel({
     setNotice(`${provider.name} is added.`);
     // Best effort: a key that cannot list models now is tested again by its card.
     void client.providerTest(provider.id).then(
-      () => announce(),
+      () => {
+        window.dispatchEvent(new window.Event("usage-changed"));
+        announce();
+      },
       () => announce(),
     );
   };

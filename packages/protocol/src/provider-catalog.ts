@@ -117,7 +117,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     id: "vercel-ai-gateway",
     label: "Vercel AI Gateway",
     description:
-      "Unified API gateway for hundreds of models with live pricing.",
+      "Unified API gateway for hundreds of models, or your Vercel Token Pass subscription.",
     auth: "api_key",
     kind: "openai-compatible",
     baseUrl: "https://ai-gateway.vercel.sh/v1",

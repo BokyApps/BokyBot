@@ -523,6 +523,12 @@ export const Provider = z.object({
    * behind `secretRef`; requests go to that subscription's fixed endpoint, not `baseUrl`.
    */
   subscription: SubscriptionName.optional(),
+  /**
+   * Set on Vercel AI Gateway providers (`ai-gateway.vercel.sh`) to run in Token Pass
+   * subscription mode (`true`: Token Pass featured models only & tracked under Subscriptions;
+   * `false`: explicitly pay-as-you-go API mode; omitted: auto-detect on `provider.test`).
+   */
+  tokenPass: z.boolean().optional(),
 });
 export type Provider = z.infer<typeof Provider>;
 

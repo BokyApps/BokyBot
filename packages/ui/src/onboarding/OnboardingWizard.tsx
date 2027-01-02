@@ -1529,6 +1529,26 @@ export function KeyForm({
             Address: {preset.baseUrl}
           </p>
         ) : null}
+        {!editing && preset.id === "vercel-ai-gateway" ? (
+          <label className="flex items-start gap-2 text-sm">
+            <input
+              type="checkbox"
+              className="mt-1"
+              checked={form.tokenPass}
+              disabled={state.sending}
+              onChange={(e) =>
+                dispatch({
+                  type: "edit",
+                  patch: { tokenPass: e.target.checked },
+                })
+              }
+            />
+            <span>
+              Use Vercel Token Pass subscription (shows featured Token Pass
+              models only; also auto-detected when tested).
+            </span>
+          </label>
+        ) : null}
         {/* Offered for every preset, but only to the owner: any address may resolve onto
             the person's own network behind a proxy or a local mirror (BUG-03), and only the
             owner may confirm a private or proxy address (decisions.md, 2026-10-12). */}

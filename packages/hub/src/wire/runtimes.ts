@@ -1,10 +1,11 @@
 /** RF-12: managed-runtime manager, harness scanner, logins, adapters, brains, and subscription usage. */
 import { join } from "node:path";
-import type {
-  BotId,
-  ManagedRuntimeId,
-  SubscriptionUsage,
-  UserId,
+import {
+  type BotId,
+  isVercelTokenPassProvider,
+  type ManagedRuntimeId,
+  type SubscriptionUsage,
+  type UserId,
 } from "@bokybot/protocol";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
 import { resolveLiveHistoryRetentionDays } from "../config/resolve.ts";
@@ -393,17 +394,37 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
     return accounts.length ? { id: "codex", checkedAt: now(), accounts } : null;
   };
 
+  const ownerUserIds = (): UserId[] => {
+    const owners = storage.users
+      .list(BOOTSTRAP_USER_ID)
+      .filter((u) => u.role === "owner" && !u.disabled)
+      .map((u) => u.id);
+    return owners.length > 0 ? owners : [BOOTSTRAP_USER_ID];
+  };
+  const hasVercelTokenPass = (): boolean =>
+    ownerUserIds().some((uid) =>
+      storage.providers
+        .list(uid)
+        .some((p) => p.enabled && isVercelTokenPassProvider(p)),
+    );
+  const vercelTokenPass = async (): Promise<SubscriptionUsage | null> => {
+    if (!hasVercelTokenPass()) return null;
+    return providers.vercelTokenPassUsage(ownerUserIds());
+  };
+
   const subscriptions = subscriptionUsage({
     enabled: (id) =>
       id === "opencode-go"
         ? enabled("opencode")
-        : id === "claude-code" ||
-            id === "codex" ||
-            id === "commandcode" ||
-            id === "grok" ||
-            id === "antigravity"
-          ? enabled(id)
-          : false,
+        : id === "vercel-token-pass"
+          ? hasVercelTokenPass()
+          : id === "claude-code" ||
+              id === "codex" ||
+              id === "commandcode" ||
+              id === "grok" ||
+              id === "antigravity"
+            ? enabled(id)
+            : false,
     sources: [
       claudeUsage,
       codexUsage,
@@ -411,6 +432,7 @@ export function wireRuntimes(deps: WireRuntimesDeps): WireRuntimes {
       antigravityUsage,
       opencodeGo,
       commandcodeUsage,
+      vercelTokenPass,
     ],
     logger,
     now,

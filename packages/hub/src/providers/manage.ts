@@ -6,10 +6,12 @@ import {
   type BrainView,
   classifyProviderTosRisk,
   curatedChatModels,
+  defaultModelFilter,
   ErrorCode,
   type ErrorInfo,
   enabledModels,
   evaluateBotTosSharingTransition,
+  filterVercelTokenPassModels,
   formatTosBanRiskMessage,
   isBotShared,
   isBrainBudgetSpent,
@@ -18,7 +20,10 @@ import {
   isDecisionModel,
   isGoogleGeminiHost,
   isTypeSafeJevModel,
+  isVercelAiGatewayUrl,
+  isVercelTokenPassProvider,
   LIMITS,
+  type ModelFilter,
   type ModelPreset,
   type ModelPresetId,
   type ModelPricing,
@@ -34,6 +39,7 @@ import {
   RpcError,
   type RunId,
   resolveDecisionsEndpoint,
+  type SubscriptionUsage,
   TOS_BAN_RISK_ERROR_CODE,
   type TosBanRiskErrorData,
   type UserId,
@@ -127,6 +133,7 @@ import type {
   LlmProvider,
   LlmReasoningProtocol,
 } from "./types.ts";
+import { fetchVercelCredits } from "./vercel-token-pass.ts";
 import { defaultFetch, readCappedText } from "./wire.ts";
 
 export interface ProviderServiceOptions {
@@ -413,6 +420,9 @@ function parseModelList(
     chars += m.length;
     return chars <= MAX_MODELS_CHARS;
   });
+  const filtered = isVercelTokenPassProvider(p)
+    ? filterVercelTokenPassModels(kept, list)
+    : kept;
   const parsedReasoning = codex
     ? codexReasoning(obj?.models)
     : p.kind === "openai-compatible"
@@ -440,7 +450,8 @@ function parseModelList(
       ? obj.last_id
       : undefined;
   return {
-    models: kept,
+    models: filtered,
+    rawModels: list,
     ...(live ? { reasoning: live } : {}),
     ...(modalities.size > 0 ? { inputModalities: modalities } : {}),
     ...(pricing && pricing.size > 0 ? { pricing } : {}),
@@ -1156,6 +1167,8 @@ export function createProviderService(options: ProviderServiceOptions) {
         : params.apiKey;
     if (params.kind === "anthropic" && !key)
       throw invalid("apiKey: an anthropic provider needs a key");
+    if (params.tokenPass === true && !isVercelAiGatewayUrl(baseUrl))
+      throw invalid("tokenPass: only supported on Vercel AI Gateway");
     const cls = await checkHost(baseUrl, {
       owner: hubOwner,
       private: hubOwner && params.allowPrivateHost === true,
@@ -1172,6 +1185,8 @@ export function createProviderService(options: ProviderServiceOptions) {
       enabled: true,
       createdAt: now(),
       ...(cls === "private" && { privateHost: true }),
+      ...(params.tokenPass !== undefined &&
+        isVercelAiGatewayUrl(baseUrl) && { tokenPass: params.tokenPass }),
     };
     validateConfig(draft, key);
     const secretRef = params.apiKey
@@ -1220,7 +1235,19 @@ export function createProviderService(options: ProviderServiceOptions) {
           "the subscription is signed out or turned off; sign in again",
         );
       }
-      const listed = await listModels(p, token, controller.signal);
+      const checkVercelCredits =
+        isVercelAiGatewayUrl(p.baseUrl) && p.auth !== "oauth" && token?.access
+          ? fetchVercelCredits(
+              apiBase(p),
+              token.access,
+              guardedFetch(p),
+              controller.signal,
+            ).catch(() => null)
+          : Promise.resolve(null);
+      const [listed, credits] = await Promise.all([
+        listModels(p, token, controller.signal),
+        checkVercelCredits,
+      ]);
       if ("error" in listed)
         return p.auth === "oauth" && listed.error.code === "bad_key"
           ? fail(
@@ -1228,24 +1255,87 @@ export function createProviderService(options: ProviderServiceOptions) {
               "the provider refused this subscription; add an API-key provider for it instead",
             )
           : { ok: false, models: [], error: listed.error };
-      const chatty = listed.models.filter(
+      const rawCatalog = "rawModels" in listed ? listed.rawModels : undefined;
+      let autoDetectedTokenPass =
+        credits?.hasTokenPass === true && p.tokenPass === undefined;
+      let effectiveProvider: Provider = autoDetectedTokenPass
+        ? { ...p, tokenPass: true }
+        : p;
+      let resolvedModels = autoDetectedTokenPass
+        ? filterVercelTokenPassModels(listed.models, rawCatalog)
+        : listed.models;
+      const chatty = resolvedModels.filter(
         (m) => isChatModel(m) && !isDecisionModel(m),
       );
       const curated = curatedChatModels(chatty);
       const probeModel =
-        chatty.find(isFreeModel) ?? curated[0] ?? chatty[0] ?? listed.models[0];
-      const probe =
+        chatty.find(isFreeModel) ??
+        curated[0] ??
+        chatty[0] ??
+        resolvedModels[0];
+      let probe =
         !params.chatModel && p.auth !== "oauth" && token && probeModel
-          ? await probeChat(p, token.access, probeModel, controller.signal)
+          ? await probeChat(
+              effectiveProvider,
+              token.access,
+              probeModel,
+              controller.signal,
+            )
           : undefined;
+      // Token Pass-scoped API keys return HTTP 403 on /v1/credits and on non-featured models.
+      // If an unset Vercel key fails the initial non-featured probe with bad_key (403), retry
+      // once against a Token Pass featured model to auto-detect Token Pass-scoped keys cleanly.
+      if (
+        !autoDetectedTokenPass &&
+        isVercelAiGatewayUrl(p.baseUrl) &&
+        p.auth !== "oauth" &&
+        p.tokenPass === undefined &&
+        credits === null &&
+        probe?.error?.code === "bad_key" &&
+        token
+      ) {
+        const tpModels = filterVercelTokenPassModels(listed.models, rawCatalog);
+        const tpProbeModel = tpModels.find((m) => m !== probeModel);
+        if (tpProbeModel) {
+          const tpProvider: Provider = { ...p, tokenPass: true };
+          const tpProbe = await probeChat(
+            tpProvider,
+            token.access,
+            tpProbeModel,
+            controller.signal,
+          );
+          if (!tpProbe.error) {
+            autoDetectedTokenPass = true;
+            effectiveProvider = tpProvider;
+            resolvedModels = tpModels;
+            probe = tpProbe;
+          }
+        }
+      }
+      // When /v1/credits already proved the key valid and confirmed Token Pass is exhausted
+      // (remaining === 0), an HTTP 403 on probeChat is monthly quota exhaustion, not a bad key.
+      const probeQuotaExhausted =
+        credits?.hasTokenPass === true &&
+        credits.remainingUsd === 0 &&
+        probe?.error?.code === "bad_key";
       if (
         probe?.error &&
+        !probeQuotaExhausted &&
         ["bad_key", "timeout", "unreachable"].includes(probe.error.code)
       )
         return { ok: false, models: [], error: probe.error };
       if (p.userId === u) {
-        storage.providers.initializeModelFilter(u, p.id, listed.models);
-        storage.providers.update(u, p.id, { models: listed.models });
+        storage.providers.initializeModelFilter(u, p.id, resolvedModels);
+        const currentFilter = storage.providers.get(u, p.id)?.modelFilter;
+        const resetFilterForTokenPass =
+          autoDetectedTokenPass && currentFilter?.mode === "only";
+        storage.providers.update(u, p.id, {
+          models: resolvedModels,
+          ...(autoDetectedTokenPass ? { tokenPass: true } : {}),
+          ...(resetFilterForTokenPass
+            ? { modelFilter: { mode: "all_except", ids: [] } }
+            : {}),
+        });
       }
       if (listed.reasoning) {
         liveReasoning.set(p.id, { at: now(), models: listed.reasoning });
@@ -1260,25 +1350,39 @@ export function createProviderService(options: ProviderServiceOptions) {
       } else {
         liveLimits.delete(p.id);
       }
-      if (listed.pricing && listed.pricing.size > 0) {
+      if (
+        !autoDetectedTokenPass &&
+        listed.pricing &&
+        listed.pricing.size > 0 &&
+        publishesPricing(effectiveProvider)
+      ) {
         livePricing.set(p.id, { at: now(), models: listed.pricing });
-      } else if (publishesPricing(p)) {
+      } else if (publishesPricing(effectiveProvider)) {
         livePricing.set(p.id, { at: now() });
       } else {
         livePricing.delete(p.id);
       }
-      const reasoning = reasoningView({ ...p, models: listed.models });
-      const pricing = pricingView({ ...p, models: listed.models });
+      if (autoDetectedTokenPass) {
+        options.onChange?.();
+      }
+      const reasoning = reasoningView({
+        ...effectiveProvider,
+        models: resolvedModels,
+      });
+      const pricing = pricingView({
+        ...effectiveProvider,
+        models: resolvedModels,
+      });
       const chat = params.chatModel
         ? isDecisionModel(params.chatModel)
           ? await decisionTest(
-              p,
+              effectiveProvider,
               token?.access,
               params.chatModel,
               controller.signal,
             )
           : await chatTest(
-              p,
+              effectiveProvider,
               token?.access,
               params.chatModel,
               controller.signal,
@@ -1287,8 +1391,11 @@ export function createProviderService(options: ProviderServiceOptions) {
       const tried = chat ?? (probe?.error ? probe : undefined);
       return {
         ok: true,
-        models: listed.models,
+        models: resolvedModels,
         modelFilter: storage.providers.get(u, p.id)?.modelFilter,
+        ...(effectiveProvider.tokenPass !== undefined && {
+          tokenPass: effectiveProvider.tokenPass,
+        }),
         ...(reasoning && { reasoning }),
         ...(pricing && { pricing }),
         ...(tried && { chat: tried }),
@@ -1417,7 +1524,7 @@ export function createProviderService(options: ProviderServiceOptions) {
     "provider.add": async (conn, params) => ({
       provider: await addProvider(conn.identity.userId, params),
     }),
-    "provider.update": (conn, params) => {
+    "provider.update": async (conn, params) => {
       const u = conn.identity.userId;
       const current = storage.providers.get(u, params.providerId);
       if (!current) throw notFound();
@@ -1425,6 +1532,9 @@ export function createProviderService(options: ProviderServiceOptions) {
         throw invalid(
           "apiKey: a subscription provider signs in; add an API-key provider for a key",
         );
+      const isVercel = isVercelAiGatewayUrl(current.baseUrl);
+      if (params.tokenPass === true && !isVercel)
+        throw invalid("tokenPass: only supported on Vercel AI Gateway");
       let secretRef = current.secretRef;
       if (params.apiKey !== undefined) {
         validateConfig(current, params.apiKey);
@@ -1437,6 +1547,8 @@ export function createProviderService(options: ProviderServiceOptions) {
           ...(params.name !== undefined && { name: params.name }),
           ...(params.modelFilter && { modelFilter: params.modelFilter }),
           ...(params.enabled !== undefined && { enabled: params.enabled }),
+          ...(params.tokenPass !== undefined &&
+            isVercel && { tokenPass: params.tokenPass }),
           ...(rekeyed && { secretRef: rekeyed, auth: "api_key" as const }),
         });
       } catch (e) {
@@ -1451,8 +1563,84 @@ export function createProviderService(options: ProviderServiceOptions) {
       liveReasoning.delete(params.providerId);
       liveModalities.delete(params.providerId);
       liveLimits.delete(params.providerId);
-      if (rekeyed || params.enabled !== undefined) {
+      const tokenPassFlipped =
+        isVercel &&
+        params.tokenPass !== undefined &&
+        (updated.tokenPass === true) !== (current.tokenPass === true);
+      if (rekeyed || params.enabled !== undefined || tokenPassFlipped) {
         livePricing.delete(params.providerId);
+      }
+      if (tokenPassFlipped) {
+        const ep = endpoint(updated);
+        let refreshed = false;
+        if (ep.enabled) {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), timeoutMs);
+          try {
+            const listed = await listModels(
+              ep,
+              await tokenFor(ep),
+              controller.signal,
+            );
+            if (!("error" in listed) && listed.models.length > 0) {
+              refreshed = true;
+              let nextFilter: ModelFilter | undefined;
+              if (!params.modelFilter) {
+                if (updated.tokenPass === true) {
+                  nextFilter = { mode: "all_except", ids: [] };
+                } else if (
+                  listed.models.length > 30 &&
+                  (!updated.modelFilter ||
+                    (updated.modelFilter.mode === "all_except" &&
+                      updated.modelFilter.ids.length === 0))
+                ) {
+                  nextFilter = defaultModelFilter(listed.models);
+                }
+              }
+              const synced = storage.providers.update(u, params.providerId, {
+                models: listed.models,
+                ...(nextFilter ? { modelFilter: nextFilter } : {}),
+              });
+              if (synced) updated = synced;
+              if (listed.reasoning && listed.reasoning.size > 0) {
+                liveReasoning.set(ep.id, {
+                  at: now(),
+                  models: listed.reasoning,
+                });
+              }
+              if (listed.inputModalities) {
+                liveModalities.set(ep.id, {
+                  at: now(),
+                  models: listed.inputModalities,
+                });
+              }
+              if (listed.limits && listed.limits.size > 0) {
+                liveLimits.set(ep.id, { at: now(), models: listed.limits });
+              }
+              if (
+                listed.pricing &&
+                listed.pricing.size > 0 &&
+                publishesPricing(ep)
+              ) {
+                livePricing.set(ep.id, { at: now(), models: listed.pricing });
+              }
+            }
+          } catch {
+            // Fall through to local filtering below.
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+        if (!refreshed && updated.tokenPass === true) {
+          const localFiltered = filterVercelTokenPassModels(updated.models);
+          const synced = storage.providers.update(u, params.providerId, {
+            ...(localFiltered.length > 0 ? { models: localFiltered } : {}),
+            ...(!params.modelFilter
+              ? { modelFilter: { mode: "all_except", ids: [] } }
+              : {}),
+          });
+          if (synced) updated = synced;
+        }
       }
       options.onChange?.();
       return {
@@ -2136,6 +2324,69 @@ export function createProviderService(options: ProviderServiceOptions) {
       return null;
     },
     capabilityFetch,
+    async vercelTokenPassUsage(
+      userIds: readonly UserId[],
+    ): Promise<SubscriptionUsage | null> {
+      const seen = new Set<ProviderId>();
+      const targets: Provider[] = [];
+      for (const uid of userIds) {
+        for (const p of storage.providers.list(uid)) {
+          if (
+            !p.enabled ||
+            p.auth !== "api_key" ||
+            !isVercelTokenPassProvider(p) ||
+            seen.has(p.id)
+          ) {
+            continue;
+          }
+          seen.add(p.id);
+          targets.push(p);
+          if (targets.length >= 16) break;
+        }
+        if (targets.length >= 16) break;
+      }
+      if (targets.length === 0) return null;
+
+      const accounts = await Promise.all(
+        targets.map(
+          async (p): Promise<SubscriptionUsage["accounts"][number]> => {
+            const label = p.name || "Vercel Token Pass";
+            const key = keyOf(p);
+            if (!key || !p.baseUrl) {
+              return { label, windows: [], unavailable: true };
+            }
+            try {
+              const credits = await fetchVercelCredits(
+                apiBase(p),
+                key,
+                guardedFetch(p),
+              );
+              if (credits.hasTokenPass && credits.windows.length > 0) {
+                return { label, windows: credits.windows };
+              }
+              logger.warn("subscription usage unavailable", {
+                subscription: "vercel-token-pass",
+                reason: credits.hasTokenPass
+                  ? "no_windows"
+                  : "no_active_token_pass",
+              });
+              return { label, windows: [], unavailable: true };
+            } catch (err) {
+              logger.warn("subscription usage unavailable", {
+                subscription: "vercel-token-pass",
+                error: err instanceof Error ? err.message : "unknown",
+              });
+              return { label, windows: [], unavailable: true };
+            }
+          },
+        ),
+      );
+      return {
+        id: "vercel-token-pass",
+        checkedAt: now(),
+        accounts,
+      };
+    },
     pricingOf(
       u: UserId,
       providerId: ProviderId,

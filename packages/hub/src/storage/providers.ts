@@ -34,6 +34,7 @@ interface ProviderRow {
   created_at: number;
   private_host: number | null;
   subscription: string | null;
+  token_pass: number | null;
 }
 
 export type NewProvider = Omit<Input<typeof Provider>, "id" | "userId"> & {
@@ -50,6 +51,7 @@ export type ProviderPatch = Patch<
   | "modelFilter"
   | "models"
   | "enabled"
+  | "tokenPass"
 >;
 const MUTABLE = [
   "scope",
@@ -61,6 +63,7 @@ const MUTABLE = [
   "models",
   "modelFilter",
   "enabled",
+  "tokenPass",
 ];
 
 export function providersRepo(db: Database) {
@@ -84,11 +87,12 @@ export function providersRepo(db: Database) {
       createdAt: r.created_at,
       privateHost: fromFlagBit(r.private_host),
       subscription: r.subscription,
+      tokenPass: r.token_pass === null ? undefined : r.token_pass === 1,
     }),
   );
 
   const qGet = db.query<ProviderRow, [string, string]>(
-    `SELECT id, user_id, kind, name, base_url, auth, secret_ref, models, enabled, created_at, private_host, subscription, model_filter FROM providers WHERE id = ? AND user_id = ?`,
+    `SELECT id, user_id, kind, name, base_url, auth, secret_ref, models, enabled, created_at, private_host, subscription, model_filter, token_pass FROM providers WHERE id = ? AND user_id = ?`,
   );
   const qGetReasoning = db.query<{ effort: string | null }, []>(
     "SELECT effort FROM reasoning_default WHERE singleton = 1",
@@ -98,8 +102,8 @@ export function providersRepo(db: Database) {
   );
   const qInsert = db.query<void, Bind[]>(
     `INSERT INTO providers
-       (id, user_id, created_at, private_host, subscription, kind, name, base_url, auth, secret_ref, models, enabled, model_filter)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, user_id, created_at, private_host, subscription, kind, name, base_url, auth, secret_ref, models, enabled, model_filter, token_pass)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const qUsedModels = db.query<
     { model: string },
@@ -126,21 +130,21 @@ export function providersRepo(db: Database) {
     "UPDATE providers SET model_filter = ? WHERE id = ? AND user_id = ? AND model_filter IS NULL",
   );
   const qList = db.query<ProviderRow, [string]>(
-    `SELECT id, user_id, kind, name, base_url, auth, secret_ref, models, enabled, created_at, private_host, subscription, model_filter FROM providers WHERE user_id = ? ORDER BY created_at, id`,
+    `SELECT id, user_id, kind, name, base_url, auth, secret_ref, models, enabled, created_at, private_host, subscription, model_filter, token_pass FROM providers WHERE user_id = ? ORDER BY created_at, id`,
   );
   const qUpdate = db.query<void, Bind[]>(
     `UPDATE providers SET kind = ?, name = ?, base_url = ?, auth = ?,
-       secret_ref = ?, models = ?, enabled = ?, model_filter = ?
+       secret_ref = ?, models = ?, enabled = ?, model_filter = ?, token_pass = ?
      WHERE id = ? AND user_id = ?`,
   );
   const qDelete = db.query<void, [string, string]>(
     "DELETE FROM providers WHERE id = ? AND user_id = ?",
   );
   const qGetUsable = db.query<ProviderRow, [string, string]>(
-    `SELECT id, user_id, kind, name, base_url, auth, secret_ref, models, enabled, created_at, private_host, subscription, model_filter FROM providers WHERE id = ? AND enabled = 1 AND user_id = ?`,
+    `SELECT id, user_id, kind, name, base_url, auth, secret_ref, models, enabled, created_at, private_host, subscription, model_filter, token_pass FROM providers WHERE id = ? AND enabled = 1 AND user_id = ?`,
   );
   const qListUsable = db.query<ProviderRow, [string, string, number]>(
-    `SELECT id, user_id, kind, name, base_url, auth, secret_ref, models, enabled, created_at, private_host, subscription, model_filter FROM providers WHERE enabled = 1 AND user_id = ?
+    `SELECT id, user_id, kind, name, base_url, auth, secret_ref, models, enabled, created_at, private_host, subscription, model_filter, token_pass FROM providers WHERE enabled = 1 AND user_id = ?
      ORDER BY user_id <> ?, created_at, id LIMIT ?`,
   );
 
@@ -153,6 +157,7 @@ export function providersRepo(db: Database) {
     json(p.models),
     bit(p.enabled),
     p.modelFilter ? json(p.modelFilter) : null,
+    p.tokenPass === undefined ? null : bit(p.tokenPass),
   ];
 
   const get = (userId: UserId, id: ProviderId): Provider | null => {

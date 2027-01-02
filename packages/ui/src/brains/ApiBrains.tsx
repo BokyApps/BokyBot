@@ -14,6 +14,8 @@ import {
   classifyProviderTosRisk,
   ErrorCode,
   isApprovalChatModel,
+  isVercelAiGatewayUrl,
+  isVercelTokenPassProvider,
   type ModelFilter,
   modelEnabled,
   PROVIDER_PRESETS,
@@ -195,6 +197,26 @@ export function ApiBrainCard({
       onComputerUse?.(r.brain);
       onChanged();
     });
+  const isVercel = isVercelAiGatewayUrl(p.baseUrl);
+  const isTokenPass = isVercelTokenPassProvider(p);
+  const setTokenPass = (next: boolean) =>
+    void guarded(
+      `tokenPass:${p.id}`,
+      next ? "turning on Token Pass" : "turning off Token Pass",
+      async () => {
+        const r = await client.providerUpdate({
+          providerId: p.id,
+          tokenPass: next,
+        });
+        setMessage(
+          next
+            ? `Token Pass is on for "${r.provider.name}" (${r.provider.models.length} featured model${r.provider.models.length === 1 ? "" : "s"}).`
+            : `Token Pass is off for "${r.provider.name}". Showing all Vercel AI Gateway models.`,
+        );
+        window.dispatchEvent(new window.Event("usage-changed"));
+        onChanged();
+      },
+    );
   const setSwarm = (allowSwarm: boolean) =>
     void guarded(
       `swarm:${p.id}`,
@@ -240,9 +262,12 @@ export function ApiBrainCard({
         : /\bHTTP (\d{3})\b/.exec(r.chat?.error?.message ?? "")?.[1];
       setMessage(
         r.ok
-          ? `"${p.name}" answered with ${r.models.length} model${r.models.length === 1 ? "" : "s"}.${chatStatus ? ` A test chat was refused (HTTP ${chatStatus}).` : ""}`
+          ? `"${p.name}" answered with ${r.models.length} model${r.models.length === 1 ? "" : "s"}.${r.tokenPass === true && !isTokenPass ? " Vercel Token Pass detected." : ""}${chatStatus ? ` A test chat was refused (HTTP ${chatStatus}).` : ""}`
           : `"${p.name}" was refused${status ? ` (HTTP ${status})` : ""}: check its key and address.`,
       );
+      if (r.ok && r.tokenPass !== p.tokenPass) {
+        window.dispatchEvent(new window.Event("usage-changed"));
+      }
       onChanged();
     });
 
@@ -284,7 +309,11 @@ export function ApiBrainCard({
       accent={isApproval || isComputerUse}
       chips={
         <>
-          <BrainChip>API</BrainChip>
+          {isTokenPass ? (
+            <BrainChip tone="ready">Token Pass</BrainChip>
+          ) : (
+            <BrainChip>API</BrainChip>
+          )}
           <BrainChip tone={state.tone}>{state.label}</BrainChip>
           {isApproval ? <BrainChip tone="approval">Approvals</BrainChip> : null}
           {isComputerUse ? (
@@ -320,6 +349,32 @@ export function ApiBrainCard({
           <p className="text-xs text-muted">
             Subscription · {subscriptionLabel(p.subscription)}
           </p>
+        ) : null}
+        {isVercel && p.mine ? (
+          <div className="flex flex-col gap-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                aria-pressed={isTokenPass}
+                className={`${button} inline-flex items-center gap-1.5 ${isTokenPass ? "border-accent font-medium text-accent" : ""}`}
+                disabled={busy !== undefined}
+                onClick={() => setTokenPass(!isTokenPass)}
+              >
+                {busy === `tokenPass:${p.id}`
+                  ? isTokenPass
+                    ? "Turning off Token Pass…"
+                    : "Turning on Token Pass…"
+                  : isTokenPass
+                    ? "Token Pass: On"
+                    : "Token Pass: Off"}
+              </button>
+            </div>
+            <p className="text-xs text-muted">
+              {isTokenPass
+                ? "Subscription mode · showing Token Pass featured models only · tracked under Usage."
+                : "Pay-as-you-go API mode · turn on Token Pass if this key uses a Vercel Token Pass subscription."}
+            </p>
+          </div>
         ) : null}
         {note ? <p className="text-xs text-muted">{note}</p> : null}
         {owner && p.enabled && enabled.length > 0 && tested !== false ? (

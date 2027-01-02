@@ -31,6 +31,8 @@ import {
   type BotBrain,
   capabilitySelectionSource,
   ErrorCode,
+  isVercelAiGatewayUrl,
+  isVercelTokenPassProvider,
   modelEnabled,
   PROVIDER_PRESETS,
   type ProviderView,
@@ -89,7 +91,9 @@ export const kindLabel = (p: ProviderView): string =>
       ? "Grok subscription (Responses API)"
       : p.subscription
         ? "Subscription (Responses API)"
-        : p.kind;
+        : isVercelTokenPassProvider(p)
+          ? "Vercel Token Pass subscription"
+          : p.kind;
 
 /** A provider's one-line state, so a disabled one and one without a key read differently. */
 export const stateOf = (p: ProviderView): string => {
@@ -548,6 +552,39 @@ export function ProvidersPanel({
                 </dl>
                 {presetOf(p)?.note ? (
                   <p className="text-xs text-muted">{presetOf(p)?.note}</p>
+                ) : null}
+                {isVercelAiGatewayUrl(p.baseUrl) && p.mine ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      aria-pressed={isVercelTokenPassProvider(p)}
+                      className={`${secondary} ${isVercelTokenPassProvider(p) ? "border-accent font-medium text-accent" : ""}`}
+                      disabled={busy !== undefined}
+                      onClick={() =>
+                        void guarded(
+                          `tokenPass:${p.id}`,
+                          isVercelTokenPassProvider(p)
+                            ? "turning off Token Pass"
+                            : "turning on Token Pass",
+                          async () => {
+                            await client.providerUpdate({
+                              providerId: p.id,
+                              tokenPass: !isVercelTokenPassProvider(p),
+                            });
+                            await load();
+                            announce();
+                            window.dispatchEvent(
+                              new window.Event("usage-changed"),
+                            );
+                          },
+                        )
+                      }
+                    >
+                      {isVercelTokenPassProvider(p)
+                        ? "Token Pass: On"
+                        : "Token Pass: Off"}
+                    </button>
+                  </div>
                 ) : null}
                 {owner ? (
                   <ProviderModels

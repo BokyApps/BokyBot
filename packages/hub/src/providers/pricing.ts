@@ -1,5 +1,8 @@
 // Per-model token pricing discovery and normalization (USD per 1M tokens).
-import type { ModelPricing } from "@bokybot/protocol";
+import {
+  isVercelTokenPassProvider,
+  type ModelPricing,
+} from "@bokybot/protocol";
 import {
   computerUsePriceOf,
   type ModelPrice,
@@ -26,6 +29,7 @@ export interface PricingProvider {
   auth?: string | undefined;
   subscription?: string | undefined;
   baseUrl?: string | undefined;
+  tokenPass?: boolean | undefined;
 }
 
 const MAX_RATE_USD_PER_MILLION = 1_000_000;
@@ -61,7 +65,8 @@ export function isSubscriptionApiProvider(provider: PricingProvider): boolean {
   return (
     provider.auth === "oauth" ||
     provider.subscription !== undefined ||
-    isOpenCodeGoUrl(provider.baseUrl)
+    isOpenCodeGoUrl(provider.baseUrl) ||
+    isVercelTokenPassProvider(provider)
   );
 }
 

@@ -150,6 +150,8 @@ export interface AddForm {
   key: string;
   /** The person says the address is on their own network (a local server). */
   onOwnNetwork: boolean;
+  /** Vercel AI Gateway Token Pass subscription mode (optional; also auto-detected on test). */
+  tokenPass: boolean;
 }
 
 /** The form's starting values for a preset. The key always starts empty. */
@@ -159,6 +161,7 @@ export function formFor(preset: ProviderPreset): AddForm {
     baseUrl: preset.baseUrl ?? "",
     key: "",
     onOwnNetwork: false,
+    tokenPass: false,
   };
 }
 
@@ -194,6 +197,9 @@ export function addParams(preset: ProviderPreset, form: AddForm) {
     // A pasted key often carries a trailing space or newline; no provider's key has one.
     ...(preset.auth === "api_key" ? { apiKey: form.key.trim() } : {}),
     ...(form.onOwnNetwork ? { allowPrivateHost: true } : {}),
+    ...(preset.id === "vercel-ai-gateway" && form.tokenPass
+      ? { tokenPass: true }
+      : {}),
   };
 }
 

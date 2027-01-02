@@ -172,6 +172,15 @@ export type {
   LlmToolDef,
 } from "./types.ts";
 export {
+  fetchVercelCredits,
+  parseVercelCredits,
+  VERCEL_CREDITS_MAX_BYTES,
+  VERCEL_CREDITS_TIMEOUT_MS,
+  VERCEL_TOKEN_PASS_PLUS_MONTHLY_GRANT_USD,
+  type VercelCreditsInfo,
+  type VercelTokenPassWindow,
+} from "./vercel-token-pass.ts";
+export {
   DEFAULT_BRIDGE_MAX_CHARS,
   DEFAULT_BRIDGE_MAX_IMAGES,
   DEFAULT_BRIDGE_PROMPT,

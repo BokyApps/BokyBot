@@ -70,6 +70,7 @@ export const SubscriptionId = z.enum([
   "antigravity",
   "opencode-go",
   "commandcode",
+  "vercel-token-pass",
 ]);
 export type SubscriptionId = z.infer<typeof SubscriptionId>;
 /** One limit window: "5-hour", "Weekly", "Monthly" and the like. */

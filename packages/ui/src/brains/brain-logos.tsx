@@ -876,6 +876,9 @@ export function harnessMark(id: HarnessId): BrainMark {
 /** The mark for a sidebar subscription usage row. */
 export function subscriptionMark(id: SubscriptionId): BrainMark {
   if (id === "opencode-go") return { icon: "opencode", name: "OpenCode Go" };
+  if (id === "vercel-token-pass") {
+    return { icon: "vercel", name: "Vercel Token Pass" };
+  }
   return harnessMark(id);
 }
 

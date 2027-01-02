@@ -80,6 +80,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   const bootRemovedRepoGrants: RemovedRepoGrant[] = [];
   let configStepUpCall: ConfigStepUpCall | undefined;
   let invalidateHarnesses: (() => void) | undefined;
+  let invalidateSubscriptions: (() => void) | undefined;
   let bridgeEvents:
     | ((userId: UserId, events: readonly Event[]) => void)
     | undefined;
@@ -192,7 +193,10 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   const prov = await wireProviders({
     ...ctx,
     boot,
-    onHarnessChange: () => invalidateHarnesses?.(),
+    onHarnessChange: () => {
+      invalidateHarnesses?.();
+      invalidateSubscriptions?.();
+    },
   });
   providers = prov.providers;
   const secretsW = wireSecrets({
@@ -248,6 +252,7 @@ export async function assembleHub(config: HubConfig, options: AssembleOptions) {
   });
   runtimes = rt;
   invalidateHarnesses = rt.harnesses.invalidate;
+  invalidateSubscriptions = rt.subscriptions.invalidate;
 
   await sweepStaleRunMedia(boot.config.dataDir, logger);
   const agentW = wireAgent({

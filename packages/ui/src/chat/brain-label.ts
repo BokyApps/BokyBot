@@ -3,12 +3,13 @@
  * `ChatView.tsx` (RF-16). A model's source is named only when the lookup can prove it;
  * unknown is absent, never a guess.
  */
-import type {
-  Bot,
-  BotBrain,
-  HarnessId,
-  ProviderView,
-  Run,
+import {
+  type Bot,
+  type BotBrain,
+  type HarnessId,
+  isVercelTokenPassProvider,
+  type ProviderView,
+  type Run,
 } from "@bokybot/protocol";
 import { HARNESS_NAMES, HARNESS_SUBSCRIPTIONS } from "../brains/BrainCards.tsx";
 import { brainOfBot } from "../brains/BrainPicker";
@@ -19,7 +20,7 @@ import { brainOfBot } from "../brains/BrainPicker";
  */
 export type BrainSourceProvider = Pick<
   ProviderView,
-  "id" | "name" | "subscription"
+  "id" | "name" | "subscription" | "baseUrl" | "tokenPass"
 >;
 
 /** OB-67: what the header needs to know where a brain's tokens come from. */
@@ -58,6 +59,7 @@ const SUBSCRIPTION_SOURCES: Record<
  */
 export function providerSource(provider: BrainSourceProvider): string {
   if (provider.subscription) return SUBSCRIPTION_SOURCES[provider.subscription];
+  if (isVercelTokenPassProvider(provider)) return "Vercel Token Pass";
   return /\bapi\b/i.test(provider.name)
     ? provider.name
     : `${provider.name} API`;

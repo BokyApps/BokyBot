@@ -46,6 +46,7 @@ export const SUBSCRIPTION_LABEL: Record<SubscriptionId, string> = {
   antigravity: "Antigravity",
   "opencode-go": "OpenCode Go",
   commandcode: "Command Code",
+  "vercel-token-pass": "Vercel Token Pass",
 };
 
 /** How often the sidebar asks again; the Hub caches for as long. */
@@ -209,6 +210,12 @@ export function brainTitle(
   a: Pick<SubscriptionUsage["accounts"][number], "label">,
 ): string {
   const name = SUBSCRIPTION_LABEL[s.id];
+  if (
+    s.id === "vercel-token-pass" &&
+    (a.label === "Vercel AI Gateway" || a.label === name)
+  ) {
+    return name;
+  }
   return a.label && a.label !== name ? `${name} – ${a.label}` : name;
 }
 
@@ -256,8 +263,8 @@ export function UsageBars({
                 const title = brainTitle(s, a);
                 return (
                   // Two slots may share a label (one login in two slots): the index tells them apart.
-                  // biome-ignore lint/suspicious/noArrayIndexKey: the Hub's order is stable per read
                   <div
+                    // biome-ignore lint/suspicious/noArrayIndexKey: the Hub's order is stable per read
                     key={`${s.id}:${i}`}
                     className="flex flex-col gap-1 py-2 first:pt-0 last:pb-0"
                   >
@@ -529,7 +536,12 @@ export function SubscriptionUsagePanel({
   useEffect(() => {
     void load(false);
     const timer = setInterval(() => void load(false), USAGE_POLL_MS);
-    return () => clearInterval(timer);
+    const onUsageChanged = () => void load(true);
+    window.addEventListener("usage-changed", onUsageChanged);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("usage-changed", onUsageChanged);
+    };
   }, [load]);
   // The closed button steps through every subscription limit, or API brains when API-only.
   const subEntries = usageEntries(subs);
