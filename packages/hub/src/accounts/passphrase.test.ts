@@ -15,6 +15,20 @@ describe("3-word temporary passphrase generator", () => {
     for (const word of PASSPHRASE_WORDLIST) {
       expect(word).toMatch(/^[a-z]{4,9}$/);
     }
+    for (const excluded of [
+      "beaver",
+      "cougar",
+      "cracker",
+      "knob",
+      "rifle",
+      "screw",
+      "shaft",
+      "swallow",
+      "tart",
+      "tramp",
+    ]) {
+      expect(unique.has(excluded)).toBe(false);
+    }
   });
 
   test("generates 3 distinct hyphen-separated English words meeting MIN_PASSWORD", () => {

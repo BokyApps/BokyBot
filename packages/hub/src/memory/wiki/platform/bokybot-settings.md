@@ -106,10 +106,13 @@ temporary 3-random-word passphrase shown once with a one-click copy button (stor
 password hash, never in plaintext). Newly created users — and users whose password the owner
 resets to a fresh temporary passphrase — are forced to set a new password on their next sign-in
 before they can access any Hub APIs, chats, tools, connectors, wiki, or WebSockets; completing
-the password change clears the flag and rotates them onto a fresh session. The owner can also
-see each account's role and status (Active, Waiting for first sign-in, or Disabled), disable or
-re-enable members, delete non-owner members (with active sessions revoked immediately and the
-owner protected from self-lockout), or share single-use invite links when sharing is enabled.
+the password change clears the flag and rotates them onto a fresh session. Resetting a member's
+password ends all active sessions, stops running tasks, disconnects paired devices, and includes
+an optional toggle to reset two-factor authentication (2FA) if they lost their authenticator app.
+The owner can also see each account's role and status (Active, Waiting for first sign-in, or
+Disabled), disable or re-enable members, delete non-owner members (removing their account,
+personal data, saved files, and active sessions while keeping the immutable audit log intact and
+protecting the owner from self-lockout), or share single-use invite links when sharing is enabled.
 
 ## Advanced
 

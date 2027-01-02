@@ -16,7 +16,13 @@
  *   and protect the Hub owner from self-lockout or deletion.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -105,6 +111,7 @@ async function hub() {
     assembled,
     server,
     origin,
+    dir,
     logs,
     ownerCookie,
     req,
@@ -489,5 +496,266 @@ describe("multi-user management & forced first-login password change", () => {
       password: created.temporaryPassphrase,
     });
     expect(loginAfter.status).toBe(401);
+  });
+
+  test("deleting an active member with audit_log rows, TOTP, and disk files succeeds cleanly, preserves audit_log, and frees loginName", async () => {
+    const h = await hub();
+    const created = (await (
+      await h.req(
+        "POST",
+        "/api/auth/members",
+        { loginName: "activeuser", displayName: "Active User" },
+        h.ownerCookie,
+      )
+    ).json()) as {
+      member: { userId: string };
+      temporaryPassphrase: string;
+    };
+    const userId = created.member.userId;
+
+    // Member signs in, sets their password, enables TOTP seed, and accrues audit_log history.
+    const firstLogin = await h.req("POST", "/api/auth/login", {
+      loginName: "activeuser",
+      password: created.temporaryPassphrase,
+    });
+    const tempCookie = h.cookieOf(firstLogin);
+    const changeRes = await h.req(
+      "POST",
+      "/api/auth/password",
+      {
+        current: created.temporaryPassphrase,
+        next: "active-user-permanent-passphrase",
+      },
+      tempCookie,
+    );
+    expect(changeRes.status).toBe(200);
+    const memberCookie = h.cookieOf(changeRes);
+
+    // Begin TOTP (stores secret in vault_entries & accounts.totp_vault_ref).
+    const totpRes = await h.req(
+      "POST",
+      "/api/auth/totp/begin",
+      {},
+      memberCookie,
+    );
+    expect(totpRes.status).toBe(200);
+
+    // Insert an append-only audit_log row referencing this user (like any tool call/approval).
+    h.assembled.storage.db
+      .query(
+        `INSERT INTO audit_log (user_id, ts, kind, status, closed_at, detail)
+         VALUES (?, ?, 'tool.call', 'ok', ?, '{}')`,
+      )
+      .run(userId, Date.now(), Date.now());
+
+    // Create per-user files on disk (wiki, ssh known_hosts, bot rules).
+    const wikiDir = join(h.dir, "wiki", userId, "pages");
+    const sshDir = join(h.dir, "ssh", userId);
+    const rulesDir = join(h.dir, "bots", "bot_shared", "rules", userId);
+    mkdirSync(wikiDir, { recursive: true });
+    mkdirSync(sshDir, { recursive: true });
+    mkdirSync(rulesDir, { recursive: true });
+    writeFileSync(join(wikiDir, "notes.md"), "# private notes");
+    writeFileSync(join(sshDir, "known_hosts"), "example.com ssh-ed25519 AAAA");
+    writeFileSync(join(rulesDir, "AGENTS.md"), "# rules");
+
+    // Delete the active member: must return 200 (never 500 FK error!).
+    const delRes = await h.req(
+      "POST",
+      "/api/auth/members/delete",
+      { userId },
+      h.ownerCookie,
+    );
+    expect(delRes.status).toBe(200);
+
+    // User is gone from listMembers() and storage.users.get(), and cannot sign in.
+    const listAfter = (await (
+      await h.req("GET", "/api/auth/members", undefined, h.ownerCookie)
+    ).json()) as { members: Array<{ userId: string }> };
+    expect(listAfter.members.some((m) => m.userId === userId)).toBe(false);
+    expect(h.assembled.storage.users.get(userId as never)).toBeNull();
+
+    // Immutable audit_log row is preserved and FK integrity is clean.
+    const auditCount = h.assembled.storage.db
+      .query<{ n: number }, [string]>(
+        "SELECT count(*) AS n FROM audit_log WHERE user_id = ?",
+      )
+      .get(userId);
+    expect(auditCount?.n).toBe(1);
+    expect(
+      h.assembled.storage.db.query("PRAGMA foreign_key_check").all(),
+    ).toEqual([]);
+
+    // Vault entries and accounts row are purged, and per-user disk directories are removed.
+    const vaultRows = h.assembled.storage.db
+      .query<{ n: number }, [string]>(
+        "SELECT count(*) AS n FROM vault_entries WHERE user_id = ?",
+      )
+      .get(userId);
+    expect(vaultRows?.n).toBe(0);
+    expect(existsSync(join(h.dir, "wiki", userId))).toBe(false);
+    expect(existsSync(sshDir)).toBe(false);
+    expect(existsSync(rulesDir)).toBe(false);
+
+    // Login name is freed and can be reused for a new user.
+    const recreate = await h.req(
+      "POST",
+      "/api/auth/members",
+      { loginName: "activeuser" },
+      h.ownerCookie,
+    );
+    expect(recreate.status).toBe(201);
+
+    // Retrying delete on the already-tombstoned user returns 404 cleanly.
+    const retryDel = await h.req(
+      "POST",
+      "/api/auth/members/delete",
+      { userId },
+      h.ownerCookie,
+    );
+    expect(retryDel.status).toBe(404);
+  });
+
+  test("resetMemberPassword supports optional clearTotp, and stale pending cookie does not lock out signing in as another user", async () => {
+    const h = await hub();
+    const created = (await (
+      await h.req(
+        "POST",
+        "/api/auth/members",
+        { loginName: "mfauser" },
+        h.ownerCookie,
+      )
+    ).json()) as {
+      member: { userId: string };
+      temporaryPassphrase: string;
+    };
+
+    // Pending user signs in and holds a pending cookie.
+    const pendingLogin = await h.req("POST", "/api/auth/login", {
+      loginName: "mfauser",
+      password: created.temporaryPassphrase,
+    });
+    const pendingCookie = h.cookieOf(pendingLogin);
+
+    // Even with a stale pending cookie attached, signing in as the owner works (no lockout).
+    const ownerRelogin = await h.req(
+      "POST",
+      "/api/auth/login",
+      { loginName: "sarel", password: OWNER_PASSWORD },
+      pendingCookie,
+    );
+    expect(ownerRelogin.status).toBe(200);
+
+    // Change password so mfauser can begin TOTP, mark TOTP enabled in DB, then reset with clearTotp: true.
+    const changeRes = await h.req(
+      "POST",
+      "/api/auth/password",
+      {
+        current: created.temporaryPassphrase,
+        next: "mfa-user-initial-permanent-passphrase",
+      },
+      pendingCookie,
+    );
+    expect(changeRes.status).toBe(200);
+    const mfaCookie = h.cookieOf(changeRes);
+    const beginTotp = await h.req(
+      "POST",
+      "/api/auth/totp/begin",
+      {},
+      mfaCookie,
+    );
+    expect(beginTotp.status).toBe(200);
+    h.assembled.storage.db
+      .query("UPDATE accounts SET totp_enabled = 1 WHERE user_id = ?")
+      .run(created.member.userId);
+
+    const resetRes = await h.req(
+      "POST",
+      "/api/auth/members/reset-password",
+      { userId: created.member.userId, clearTotp: true },
+      h.ownerCookie,
+    );
+    expect(resetRes.status).toBe(200);
+    const { temporaryPassphrase } = (await resetRes.json()) as {
+      temporaryPassphrase: string;
+    };
+
+    // Member can sign in with the temporary passphrase without TOTP and is forced to change password.
+    const afterReset = await h.req("POST", "/api/auth/login", {
+      loginName: "mfauser",
+      password: temporaryPassphrase,
+    });
+    expect(afterReset.status).toBe(200);
+    expect(
+      ((await afterReset.json()) as { mustChangePassword: boolean })
+        .mustChangePassword,
+    ).toBe(true);
+  });
+
+  test("displayName rejects Unicode bidi/format spoofing characters and concurrent password change cannot overwrite an admin reset", async () => {
+    const h = await hub();
+
+    // Bidi override U+202E must be rejected.
+    const badDisplay = await h.req(
+      "POST",
+      "/api/auth/members",
+      { loginName: "spoof", displayName: "Alice\u202Eadmin" },
+      h.ownerCookie,
+    );
+    expect(badDisplay.status).toBe(400);
+
+    // Create a member and race changePassword against resetMemberPassword.
+    const created = (await (
+      await h.req(
+        "POST",
+        "/api/auth/members",
+        { loginName: "racer" },
+        h.ownerCookie,
+      )
+    ).json()) as {
+      member: { userId: string };
+      temporaryPassphrase: string;
+    };
+    const loginRes = await h.req("POST", "/api/auth/login", {
+      loginName: "racer",
+      password: created.temporaryPassphrase,
+    });
+    const racerCookie = h.cookieOf(loginRes);
+
+    // Fire changePassword and resetMemberPassword concurrently.
+    const [changeRes, resetRes] = await Promise.all([
+      h.req(
+        "POST",
+        "/api/auth/password",
+        {
+          current: created.temporaryPassphrase,
+          next: "racer-chosen-new-passphrase",
+        },
+        racerCookie,
+      ),
+      h.req(
+        "POST",
+        "/api/auth/members/reset-password",
+        { userId: created.member.userId },
+        h.ownerCookie,
+      ),
+    ]);
+    expect(resetRes.status).toBe(200);
+    const { temporaryPassphrase: resetPhrase } = (await resetRes.json()) as {
+      temporaryPassphrase: string;
+    };
+
+    // Either changePassword lost the CAS race (409 conflict) and resetPhrase works,
+    // or changePassword committed before reset ran (200) and then reset overwrote it so resetPhrase STILL works.
+    expect([200, 409]).toContain(changeRes.status);
+    const loginWithReset = await h.req("POST", "/api/auth/login", {
+      loginName: "racer",
+      password: resetPhrase,
+    });
+    expect(loginWithReset.status).toBe(200);
+    expect(
+      ((await loginWithReset.json()) as { mustChangePassword: boolean })
+        .mustChangePassword,
+    ).toBe(true);
   });
 });

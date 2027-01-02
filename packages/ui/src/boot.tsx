@@ -359,13 +359,22 @@ function Root() {
     again();
   };
 
+  const passwordChanged = () => {
+    const rawReturn = new URLSearchParams(location.search).get("returnTo");
+    if (rawReturn?.startsWith("/app") && !rawReturn.startsWith("//")) {
+      location.replace(rawReturn);
+      return;
+    }
+    signedIn();
+  };
+
   if (phase.kind === "loading") return null;
   if (phase.kind === "force_password_change") {
     return (
       <ForcePasswordChangeScreen
         api={api}
         loginName={phase.loginName}
-        onChanged={signedIn}
+        onChanged={passwordChanged}
         onSignedOut={onSignedOut}
       />
     );

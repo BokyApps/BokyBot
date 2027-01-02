@@ -352,6 +352,12 @@ function returnToApp(code) {
 async function backToApp() {
   const r = await post("/api/auth/app/code", { state, challenge });
   if (!r.ok) {
+    if (r.status === 403 && r.payload?.error === "password_change_required") {
+      say("You must change your temporary password first. Redirecting…");
+      const returnTo = encodeURIComponent(location.pathname + location.search);
+      location.replace("/?returnTo=" + returnTo);
+      return;
+    }
     say("the Hub refused to make a sign-in code (" + r.status + ")");
     return;
   }
@@ -459,7 +465,8 @@ async function signInWithPassword(event) {
   }
   if (r.payload?.mustChangePassword) {
     say("You must change your temporary password first. Redirecting…");
-    location.replace("/");
+    const returnTo = encodeURIComponent(location.pathname + location.search);
+    location.replace("/?returnTo=" + returnTo);
     return;
   }
   await backToApp();
@@ -491,7 +498,8 @@ form?.addEventListener("submit", (event) => {
   if (s?.signedIn) {
     if (s.mustChangePassword) {
       say("You must change your temporary password first. Redirecting…");
-      location.replace("/");
+      const returnTo = encodeURIComponent(location.pathname + location.search);
+      location.replace("/?returnTo=" + returnTo);
       return;
     }
     await backToApp();

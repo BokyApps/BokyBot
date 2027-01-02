@@ -104,15 +104,27 @@ describe("ForcePasswordChangeScreen", () => {
     );
     const q = rtl.within(view.container);
 
-    // Toggle Show/Hide password visibility.
+    // Hidden username field for password managers + aria-pressed Show/Hide toggle.
+    const hiddenUser = view.container.querySelector(
+      'input[name="username"][autocomplete="username"]',
+    ) as HTMLInputElement | null;
+    expect(hiddenUser?.value).toBe("alex");
+
     const tempInput = q.getByLabelText(
       "Temporary passphrase",
     ) as HTMLInputElement;
     expect(tempInput.type).toBe("password");
+    const toggleBtn = q.getByRole("button", { name: "Show passwords" });
+    expect(toggleBtn.getAttribute("aria-pressed")).toBe("false");
     await rtl.act(async () => {
-      rtl.fireEvent.click(q.getByRole("button", { name: "Show" }));
+      rtl.fireEvent.click(toggleBtn);
     });
     expect(tempInput.type).toBe("text");
+    expect(
+      q
+        .getByRole("button", { name: "Hide passwords" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
 
     rtl.fireEvent.change(tempInput, {
       target: { value: "maple-river-cloud" },
@@ -141,5 +153,30 @@ describe("ForcePasswordChangeScreen", () => {
     });
     expect(signedOut).toBe(1);
     expect(sent.some((s) => s.url === "/api/auth/logout")).toBe(true);
+  });
+
+  test("authApi.state() preserves mustChangePassword and displayName from /api/auth/state", async () => {
+    const api = authApi({
+      fetch: (async () =>
+        new Response(
+          JSON.stringify({
+            claimed: true,
+            signedIn: true,
+            loginName: "alex",
+            displayName: "Alex Rivera",
+            role: "member",
+            totp: false,
+            mustChangePassword: true,
+            recent: true,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        )) as unknown as typeof fetch,
+    });
+    const state = await api.state();
+    expect(state?.signedIn).toBe(true);
+    expect(state?.loginName).toBe("alex");
+    expect(state?.displayName).toBe("Alex Rivera");
+    expect(state?.mustChangePassword).toBe(true);
+    expect(state?.role).toBe("member");
   });
 });

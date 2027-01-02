@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { rtl, withDom } from "@bokybot/client/testing/rtl";
-import { type AuthApi, authApi } from "./auth-api.ts";
+import { type AuthApi, authApi, type Member } from "./auth-api.ts";
 import { UsersPanel } from "./UsersPanel.tsx";
 
 withDom();
@@ -99,20 +99,26 @@ describe("UsersPanel", () => {
     expect(pendingRow.textContent).toContain("Alex Rivera");
     expect(pendingRow.textContent).toContain("Waiting for first sign-in");
     expect(
-      rtl.within(pendingRow).getByRole("button", { name: "Reset password" }),
+      rtl
+        .within(pendingRow)
+        .getByRole("button", { name: "Reset password for Alex Rivera" }),
     ).toBeTruthy();
     expect(
-      rtl.within(pendingRow).getByRole("button", { name: "Disable" }),
+      rtl
+        .within(pendingRow)
+        .getByRole("button", { name: "Disable Alex Rivera" }),
     ).toBeTruthy();
     expect(
-      rtl.within(pendingRow).getByRole("button", { name: "Delete" }),
+      rtl
+        .within(pendingRow)
+        .getByRole("button", { name: "Delete Alex Rivera" }),
     ).toBeTruthy();
 
     // Disabled member.
     const disabledRow = items[2] as HTMLElement;
     expect(disabledRow.textContent).toContain("Disabled");
     expect(
-      rtl.within(disabledRow).getByRole("button", { name: "Enable" }),
+      rtl.within(disabledRow).getByRole("button", { name: "Enable sam" }),
     ).toBeTruthy();
   });
 
@@ -236,12 +242,25 @@ describe("UsersPanel", () => {
     await settle();
     const q = rtl.within(view.container);
 
-    // Reset password requires confirmation first.
+    // Reset password requires inline confirmation inside the member's row, with optional 2FA reset.
+    const listItems = rtl
+      .within(q.getByRole("list", { name: "Hub users" }))
+      .getAllByRole("listitem");
+    const alexRow = listItems[1] as HTMLElement;
     await rtl.act(async () => {
-      rtl.fireEvent.click(q.getByRole("button", { name: "Reset password" }));
+      rtl.fireEvent.click(
+        q.getByRole("button", { name: "Reset password for Alex" }),
+      );
     });
-    const resetDialog = q.getByRole("alertdialog", {
-      name: "Confirm reset password",
+    const resetDialog = rtl.within(alexRow).getByRole("alertdialog", {
+      name: "Confirm reset password for alex",
+    });
+    await rtl.act(async () => {
+      rtl.fireEvent.click(
+        rtl
+          .within(resetDialog)
+          .getByLabelText("Also reset two-factor authentication (2FA)"),
+      );
     });
     await rtl.act(async () => {
       rtl.fireEvent.click(
@@ -252,13 +271,16 @@ describe("UsersPanel", () => {
     expect(q.getByTestId("temporary-passphrase").textContent).toBe(
       "cedar-brook-lantern",
     );
+    expect(
+      calls.find((c) => c.url === "/api/auth/members/reset-password")?.body,
+    ).toEqual({ userId: "usr_mem", clearTotp: true });
 
-    // Delete requires confirmation first.
+    // Delete requires inline confirmation inside the member's row.
     await rtl.act(async () => {
-      rtl.fireEvent.click(q.getByRole("button", { name: "Delete" }));
+      rtl.fireEvent.click(q.getByRole("button", { name: "Delete Alex" }));
     });
-    const deleteDialog = q.getByRole("alertdialog", {
-      name: "Confirm delete user",
+    const deleteDialog = rtl.within(alexRow).getByRole("alertdialog", {
+      name: "Confirm delete alex",
     });
     await rtl.act(async () => {
       rtl.fireEvent.click(
@@ -274,5 +296,77 @@ describe("UsersPanel", () => {
         .within(q.getByRole("list", { name: "Hub users" }))
         .getAllByRole("listitem"),
     ).toHaveLength(1);
+  });
+
+  test("copy passphrase shows an error instead of 'Copied' when clipboard is unavailable", async () => {
+    const members: Member[] = [
+      {
+        userId: "usr_owner",
+        loginName: "sarel",
+        displayName: "Sarel",
+        role: "owner",
+        disabled: false,
+        mustChangePassword: false,
+        createdAt: 1,
+      },
+    ];
+    const { api } = makeApi({
+      "GET /api/auth/members": () => json({ members }),
+      "GET /api/auth/invites": () => json({ invites: [] }),
+      "POST /api/auth/members": () =>
+        json(
+          {
+            member: {
+              userId: "usr_new",
+              loginName: "sam",
+              displayName: "Sam",
+              role: "member",
+              disabled: false,
+              mustChangePassword: true,
+              createdAt: 2,
+            },
+            temporaryPassphrase: "amber-cedar-river",
+          },
+          201,
+        ),
+    });
+
+    const originalClipboard = navigator.clipboard;
+    const originalExec = document.execCommand;
+    Object.defineProperty(navigator, "clipboard", {
+      value: undefined,
+      configurable: true,
+    });
+    document.execCommand = () => false;
+
+    try {
+      const view = rtl.render(<UsersPanel api={api} totp={false} />);
+      await settle();
+      const q = rtl.within(view.container);
+
+      rtl.fireEvent.change(q.getByLabelText("Login name"), {
+        target: { value: "sam" },
+      });
+      await rtl.act(async () => {
+        rtl.fireEvent.click(q.getByRole("button", { name: "Create user" }));
+      });
+      await settle();
+
+      await rtl.act(async () => {
+        rtl.fireEvent.click(q.getByRole("button", { name: "Copy passphrase" }));
+      });
+      await settle();
+
+      expect(q.queryByRole("button", { name: "Copied" })).toBeNull();
+      expect(q.getByRole("alert").textContent).toMatch(
+        /Couldn't copy automatically/i,
+      );
+    } finally {
+      Object.defineProperty(navigator, "clipboard", {
+        value: originalClipboard,
+        configurable: true,
+      });
+      document.execCommand = originalExec;
+    }
   });
 });

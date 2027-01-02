@@ -1,29 +1,30 @@
 /**
- * Mandatory first-login (and post-reset) password change screen.
+ * Full-screen mandatory password change gate shown whenever a signed-in user has
+ * `mustChangePassword = true` (newly created with a temporary 3-word passphrase or
+ * after an admin password reset).
  *
- * Rendered at the root of `boot.tsx` whenever `/api/auth/state` reports
- * `signedIn: true` and `mustChangePassword: true`, BEFORE any HubClient WebSocket
- * or app shell mounts. Refreshing or changing the URL always lands back here until
- * the Hub confirms a new password and rotates the session.
+ * Cannot be dismissed or navigated away from: the Hub rejects every non-auth API
+ * and WebSocket request with `403 password_change_required` until this form
+ * succeeds and rotates the user onto a fresh session.
  */
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useId, useState } from "react";
 import { BokyLogo } from "../shared/BokyLogo.tsx";
-import { type AuthApi, authError } from "./auth-api.ts";
+import { type AuthApi, type AuthResult, authError } from "./auth-api";
 
 const input =
   "min-h-11 w-full rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg placeholder:text-muted";
 const primary =
   "min-h-11 w-full rounded-card bg-accent px-3 py-2 text-sm font-medium text-accent-fg disabled:opacity-60";
 const secondary =
-  "min-h-11 w-full rounded-card border border-border px-3 py-2 text-sm text-fg disabled:opacity-60";
+  "min-h-11 w-full rounded-card border border-border px-3 py-2 text-sm text-fg hover:bg-surface-2 disabled:opacity-60";
 
 export interface ForcePasswordChangeScreenProps {
   api: AuthApi;
-  loginName: string;
+  loginName?: string;
   onChanged: () => void;
   onSignedOut: (
-    pending?: PromiseLike<unknown>,
-    retry?: () => PromiseLike<unknown>,
+    pending: Promise<AuthResult>,
+    retry: () => Promise<AuthResult>,
   ) => void;
 }
 
@@ -39,17 +40,23 @@ export function ForcePasswordChangeScreen({
   const [showPasswords, setShowPasswords] = useState(false);
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const hintId = useId();
+  const errorId = useId();
 
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
     setError(undefined);
+    if (!current.trim()) {
+      setError("Enter your temporary passphrase.");
+      return;
+    }
     if (next.length < 12) {
-      setError("New password must be at least 12 characters.");
+      setError("Your new password must be at least 12 characters.");
       return;
     }
     if (next === current) {
       setError(
-        "Your new password must be different from your temporary passphrase.",
+        "Choose a new password different from your temporary passphrase.",
       );
       return;
     }
@@ -83,6 +90,7 @@ export function ForcePasswordChangeScreen({
   };
 
   const fieldType = showPasswords ? "text" : "password";
+  const describedBy = error ? `${hintId} ${errorId}` : hintId;
 
   return (
     <div className="flex min-h-full items-center justify-center bg-bg p-4 text-fg">
@@ -106,6 +114,18 @@ export function ForcePasswordChangeScreen({
           className="mt-4 flex flex-col gap-3"
           onSubmit={(e) => void submit(e)}
         >
+          {loginName ? (
+            <input
+              type="text"
+              name="username"
+              value={loginName}
+              autoComplete="username"
+              readOnly
+              tabIndex={-1}
+              aria-hidden="true"
+              className="sr-only"
+            />
+          ) : null}
           <label className="flex flex-col gap-1 text-sm">
             Temporary passphrase
             <input
@@ -116,6 +136,8 @@ export function ForcePasswordChangeScreen({
               autoComplete="current-password"
               autoCapitalize="none"
               spellCheck={false}
+              aria-invalid={error ? true : undefined}
+              aria-describedby={error ? errorId : undefined}
               required
             />
           </label>
@@ -128,6 +150,8 @@ export function ForcePasswordChangeScreen({
               onChange={(e) => setNext(e.target.value)}
               autoComplete="new-password"
               minLength={12}
+              aria-invalid={error ? true : undefined}
+              aria-describedby={describedBy}
               required
             />
           </label>
@@ -140,21 +164,25 @@ export function ForcePasswordChangeScreen({
               onChange={(e) => setConfirm(e.target.value)}
               autoComplete="new-password"
               minLength={12}
+              aria-invalid={error ? true : undefined}
+              aria-describedby={describedBy}
               required
             />
           </label>
           <div className="flex items-center justify-between gap-2 text-xs text-muted">
-            <span>At least 12 characters.</span>
+            <span id={hintId}>At least 12 characters.</span>
             <button
               type="button"
               className="min-h-9 shrink-0 rounded-card px-2 py-1 text-xs font-medium text-accent hover:bg-surface-2"
+              aria-pressed={showPasswords}
+              aria-label={showPasswords ? "Hide passwords" : "Show passwords"}
               onClick={() => setShowPasswords((v) => !v)}
             >
               {showPasswords ? "Hide" : "Show"}
             </button>
           </div>
           {error ? (
-            <p role="alert" className="text-sm text-danger">
+            <p id={errorId} role="alert" className="text-sm text-danger">
               {error}
             </p>
           ) : null}

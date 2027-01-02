@@ -228,8 +228,14 @@ export function authApi(
           ...(typeof b.loginName === "string"
             ? { loginName: b.loginName }
             : {}),
+          ...(typeof b.displayName === "string"
+            ? { displayName: b.displayName }
+            : {}),
           ...(typeof b.avatar === "string" ? { avatar: b.avatar } : {}),
           ...(typeof b.totp === "boolean" ? { totp: b.totp } : {}),
+          ...(typeof b.mustChangePassword === "boolean"
+            ? { mustChangePassword: b.mustChangePassword }
+            : {}),
           ...(typeof b.recent === "boolean" ? { recent: b.recent } : {}),
           ...(b.role === "owner" || b.role === "member"
             ? { role: b.role }
@@ -380,11 +386,15 @@ export function authApi(
     /** Reset a member's password to a fresh temporary 3-word passphrase. */
     async resetMemberPassword(
       userId: string,
+      options?: { clearTotp?: boolean },
     ): Promise<
       | { ok: true; temporaryPassphrase: string }
       | Exclude<AuthResult, { ok: true }>
     > {
-      const res = await post("/api/auth/members/reset-password", { userId });
+      const res = await post("/api/auth/members/reset-password", {
+        userId,
+        ...(options?.clearTotp ? { clearTotp: true } : {}),
+      });
       if (!res.ok)
         return result(res) as Promise<Exclude<AuthResult, { ok: true }>>;
       const b = (await res.json()) as { temporaryPassphrase: string };
@@ -471,6 +481,8 @@ export const AUTH_ERROR: Record<string, string> = {
   owner_only: "Only the Hub's owner can do that.",
   owner_protected: "That action isn't allowed for the Hub owner.",
   unknown: "That user wasn't found.",
+  conflict:
+    "Your password was changed or reset while you were updating it. Sign in again.",
   password_change_required:
     "You must change your temporary password before continuing.",
   origin: "This request didn't come from the Hub's own page.",

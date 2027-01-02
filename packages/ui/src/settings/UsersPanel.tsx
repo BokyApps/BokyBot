@@ -3,11 +3,18 @@
  * - Create new member accounts with an auto-generated 3-random-word temporary passphrase
  *   (shown once with a one-click Copy button; user must change it on first sign-in).
  * - View every account's role and status (Active, Waiting for first sign-in, Disabled).
- * - Reset a member's password to a fresh temporary 3-word passphrase (revokes active sessions).
+ * - Reset a member's password to a fresh temporary 3-word passphrase (revokes active
+ *   sessions, cancels running tasks, disconnects paired nodes, and optionally resets 2FA).
  * - Disable/enable or permanently delete non-owner accounts (owner is always protected).
  * - Preserve existing single-use invite links & QR codes under the `sharing` feature flag.
  */
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import {
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { BotAvatar } from "../bots/BotAvatar.tsx";
 import { useFeature } from "../shared/features.tsx";
 import { QrCode } from "../shared/QrCode";
@@ -40,6 +47,31 @@ type ConfirmAction =
   | { kind: "reset"; member: Member }
   | { kind: "delete"; member: Member };
 
+async function writeToClipboard(value: string): Promise<void> {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(value);
+    return;
+  }
+  if (typeof document !== "undefined") {
+    const textarea = document.createElement("textarea");
+    textarea.value = value;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    textarea.style.pointerEvents = "none";
+    document.body.appendChild(textarea);
+    textarea.select();
+    let copied = false;
+    try {
+      copied = document.execCommand("copy");
+    } finally {
+      document.body.removeChild(textarea);
+    }
+    if (copied) return;
+  }
+  throw new Error("clipboard_unavailable");
+}
+
 export function UsersPanel({ api, totp }: { api: AuthApi; totp: boolean }) {
   const sharing = useFeature("sharing");
   const devices = useFeature("devices");
@@ -49,11 +81,15 @@ export function UsersPanel({ api, totp }: { api: AuthApi; totp: boolean }) {
   const [loginName, setLoginName] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [issued, setIssued] = useState<IssuedPassphrase>();
-  const [copied, setCopied] = useState(false);
+  const [copiedTarget, setCopiedTarget] = useState<"passphrase" | "link">();
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>();
+  const [clearTotpOnReset, setClearTotpOnReset] = useState(false);
   const [message, setMessage] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<() => Promise<AuthResult>>();
+  const issuedRef = useRef<HTMLDivElement>(null);
+  const confirmRef = useRef<HTMLDivElement>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const refresh = useCallback(async () => {
     setMembers(await api.members());
@@ -63,6 +99,33 @@ export function UsersPanel({ api, totp }: { api: AuthApi; totp: boolean }) {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!issued) return;
+    issuedRef.current?.focus();
+    issuedRef.current?.scrollIntoView?.({
+      behavior: "smooth",
+      block: "nearest",
+    });
+  }, [issued]);
+
+  useEffect(() => {
+    if (!confirmAction) return;
+    confirmRef.current?.focus();
+    confirmRef.current?.scrollIntoView?.({
+      behavior: "smooth",
+      block: "nearest",
+    });
+  }, [confirmAction]);
 
   const change = async (attempt: () => Promise<AuthResult>) => {
     setBusy(true);
@@ -92,7 +155,7 @@ export function UsersPanel({ api, totp }: { api: AuthApi; totp: boolean }) {
       if (!r.ok) return r;
       setLoginName("");
       setDisplayName("");
-      setCopied(false);
+      setCopiedTarget(undefined);
       setIssued({
         loginName: r.member.loginName,
         displayName: r.member.displayName ?? r.member.loginName,
@@ -103,13 +166,23 @@ export function UsersPanel({ api, totp }: { api: AuthApi; totp: boolean }) {
     });
   };
 
+  const openConfirm = (action: ConfirmAction) => {
+    setClearTotpOnReset(false);
+    setConfirmAction(action);
+  };
+
   const runConfirmed = async (action: ConfirmAction) => {
+    const resetTotp = action.kind === "reset" && clearTotpOnReset;
     setConfirmAction(undefined);
+    setClearTotpOnReset(false);
     if (action.kind === "reset") {
       await change(async () => {
-        const r = await api.resetMemberPassword(action.member.userId);
+        const r = await api.resetMemberPassword(
+          action.member.userId,
+          resetTotp ? { clearTotp: true } : undefined,
+        );
         if (!r.ok) return r;
-        setCopied(false);
+        setCopiedTarget(undefined);
         setIssued({
           loginName: action.member.loginName,
           displayName: action.member.displayName ?? action.member.loginName,
@@ -129,15 +202,25 @@ export function UsersPanel({ api, totp }: { api: AuthApi; totp: boolean }) {
     });
   };
 
-  const copyPassphrase = async (value: string) => {
+  const copyValue = async (
+    value: string,
+    target: "passphrase" | "link",
+    fallbackMessage: string,
+  ) => {
     try {
-      await navigator.clipboard?.writeText(value);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      await writeToClipboard(value);
+      setMessage(undefined);
+      setCopiedTarget(target);
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedTarget(undefined);
+      }, 2000);
     } catch {
-      setMessage(
-        "Couldn't copy automatically. Select and copy the passphrase.",
-      );
+      setCopiedTarget(undefined);
+      setMessage(fallbackMessage);
     }
   };
 
@@ -175,9 +258,11 @@ export function UsersPanel({ api, totp }: { api: AuthApi; totp: boolean }) {
 
         {issued ? (
           <div
+            ref={issuedRef}
+            tabIndex={-1}
             role="status"
             aria-live="polite"
-            className="flex flex-col gap-3 rounded-card border border-accent bg-surface p-4"
+            className="flex flex-col gap-3 rounded-card border border-accent bg-surface p-4 outline-none focus-visible:ring-2 focus-visible:ring-accent"
           >
             <div className="flex flex-col gap-1">
               <h3 className="text-sm font-semibold">
@@ -203,16 +288,22 @@ export function UsersPanel({ api, totp }: { api: AuthApi; totp: boolean }) {
               <button
                 type="button"
                 className={primary}
-                onClick={() => void copyPassphrase(issued.passphrase)}
+                onClick={() =>
+                  void copyValue(
+                    issued.passphrase,
+                    "passphrase",
+                    "Couldn't copy automatically. Select and copy the passphrase.",
+                  )
+                }
               >
-                {copied ? "Copied" : "Copy passphrase"}
+                {copiedTarget === "passphrase" ? "Copied" : "Copy passphrase"}
               </button>
               <button
                 type="button"
                 className={button}
                 onClick={() => {
                   setIssued(undefined);
-                  setCopied(false);
+                  setCopiedTarget(undefined);
                 }}
               >
                 Done
@@ -272,46 +363,6 @@ export function UsersPanel({ api, totp }: { api: AuthApi; totp: boolean }) {
           </p>
         ) : null}
 
-        {confirmAction ? (
-          <div
-            role="alertdialog"
-            aria-label={
-              confirmAction.kind === "delete"
-                ? "Confirm delete user"
-                : "Confirm reset password"
-            }
-            className="flex flex-col gap-3 rounded-card border border-danger/60 bg-surface p-4"
-          >
-            <p className="text-sm text-fg">
-              {confirmAction.kind === "delete"
-                ? `Permanently delete ${confirmAction.member.loginName}? Their account, chats, bots, and saved data will be removed and active sessions ended.`
-                : `Reset password for ${confirmAction.member.loginName}? This signs them out everywhere and generates a new temporary 3-word passphrase they must change on next sign-in.`}
-            </p>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                className={
-                  confirmAction.kind === "delete" ? dangerButton : primary
-                }
-                disabled={busy}
-                onClick={() => void runConfirmed(confirmAction)}
-              >
-                {confirmAction.kind === "delete"
-                  ? "Delete user"
-                  : "Reset password"}
-              </button>
-              <button
-                type="button"
-                className={button}
-                disabled={busy}
-                onClick={() => setConfirmAction(undefined)}
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        ) : null}
-
         <ul className="flex flex-col gap-2" aria-label="Hub users">
           {members.map((m) => {
             const name =
@@ -328,70 +379,140 @@ export function UsersPanel({ api, totp }: { api: AuthApi; totp: boolean }) {
               : m.mustChangePassword
                 ? "border-border bg-surface-2 text-fg"
                 : "border-border text-muted";
+            const rowConfirm =
+              confirmAction?.member.userId === m.userId
+                ? confirmAction
+                : undefined;
             return (
               <li
                 key={m.userId}
-                className="flex flex-col gap-3 rounded-card border border-border bg-surface px-3 py-3 text-sm sm:flex-row sm:items-center sm:justify-between"
+                className="flex flex-col gap-3 rounded-card border border-border bg-surface px-3 py-3 text-sm"
               >
-                <div className="flex min-w-0 items-center gap-3">
-                  {m.avatar ? (
-                    <BotAvatar avatar={m.avatar} className="size-8 shrink-0" />
-                  ) : null}
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                      <span className="truncate font-medium">{name}</span>
-                      {name !== m.loginName ? (
-                        <span className="truncate text-xs text-muted">
-                          @{m.loginName}
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex min-w-0 items-center gap-3">
+                    {m.avatar ? (
+                      <BotAvatar
+                        avatar={m.avatar}
+                        className="size-8 shrink-0"
+                      />
+                    ) : null}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span className="truncate font-medium">{name}</span>
+                        {name !== m.loginName ? (
+                          <span className="truncate text-xs text-muted">
+                            @{m.loginName}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
+                        <span className="rounded-full border border-border px-2 py-0.5 text-muted">
+                          {m.role === "owner" ? "Owner" : "Member"}
                         </span>
-                      ) : null}
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
-                      <span className="rounded-full border border-border px-2 py-0.5 text-muted">
-                        {m.role === "owner" ? "Owner" : "Member"}
-                      </span>
-                      <span
-                        className={`rounded-full border px-2 py-0.5 ${statusTone}`}
-                      >
-                        {statusLabel}
-                      </span>
+                        <span
+                          className={`rounded-full border px-2 py-0.5 ${statusTone}`}
+                        >
+                          {statusLabel}
+                        </span>
+                      </div>
                     </div>
                   </div>
+                  {m.role === "member" ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        className={button}
+                        disabled={busy}
+                        aria-label={`Reset password for ${name}`}
+                        onClick={() =>
+                          openConfirm({ kind: "reset", member: m })
+                        }
+                      >
+                        Reset password
+                      </button>
+                      <button
+                        type="button"
+                        className={button}
+                        disabled={busy}
+                        aria-label={`${m.disabled ? "Enable" : "Disable"} ${name}`}
+                        onClick={() =>
+                          void change(() =>
+                            api.setDisabled(m.userId, !m.disabled),
+                          )
+                        }
+                      >
+                        {m.disabled ? "Enable" : "Disable"}
+                      </button>
+                      <button
+                        type="button"
+                        className={dangerButton}
+                        disabled={busy}
+                        aria-label={`Delete ${name}`}
+                        onClick={() =>
+                          openConfirm({ kind: "delete", member: m })
+                        }
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
-                {m.role === "member" ? (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      className={button}
-                      disabled={busy}
-                      onClick={() =>
-                        setConfirmAction({ kind: "reset", member: m })
-                      }
-                    >
-                      Reset password
-                    </button>
-                    <button
-                      type="button"
-                      className={button}
-                      disabled={busy}
-                      onClick={() =>
-                        void change(() =>
-                          api.setDisabled(m.userId, !m.disabled),
-                        )
-                      }
-                    >
-                      {m.disabled ? "Enable" : "Disable"}
-                    </button>
-                    <button
-                      type="button"
-                      className={dangerButton}
-                      disabled={busy}
-                      onClick={() =>
-                        setConfirmAction({ kind: "delete", member: m })
-                      }
-                    >
-                      Delete
-                    </button>
+
+                {rowConfirm ? (
+                  <div
+                    ref={confirmRef}
+                    tabIndex={-1}
+                    role="alertdialog"
+                    aria-label={
+                      rowConfirm.kind === "delete"
+                        ? `Confirm delete ${m.loginName}`
+                        : `Confirm reset password for ${m.loginName}`
+                    }
+                    className="flex flex-col gap-3 rounded-card border border-danger/60 bg-bg p-3 outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    <p className="text-sm text-fg">
+                      {rowConfirm.kind === "delete"
+                        ? `Permanently delete ${m.loginName}? Their account, chats, bots, and saved data will be removed and active sessions ended.`
+                        : `Reset password for ${m.loginName}? This signs them out everywhere, stops active runs, and generates a new temporary 3-word passphrase they must change on next sign-in.`}
+                    </p>
+                    {rowConfirm.kind === "reset" ? (
+                      <label className="flex items-center gap-2 text-xs text-muted">
+                        <input
+                          type="checkbox"
+                          className="size-4 accent-accent"
+                          checked={clearTotpOnReset}
+                          onChange={(e) =>
+                            setClearTotpOnReset(e.target.checked)
+                          }
+                        />
+                        Also reset two-factor authentication (2FA)
+                      </label>
+                    ) : null}
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        className={
+                          rowConfirm.kind === "delete" ? dangerButton : primary
+                        }
+                        disabled={busy}
+                        onClick={() => void runConfirmed(rowConfirm)}
+                      >
+                        {rowConfirm.kind === "delete"
+                          ? "Delete user"
+                          : "Reset password"}
+                      </button>
+                      <button
+                        type="button"
+                        className={button}
+                        disabled={busy}
+                        onClick={() => {
+                          setConfirmAction(undefined);
+                          setClearTotpOnReset(false);
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
                   </div>
                 ) : null}
               </li>
@@ -422,14 +543,23 @@ export function UsersPanel({ api, totp }: { api: AuthApi; totp: boolean }) {
                 <button
                   type="button"
                   className={button}
-                  onClick={() => void navigator.clipboard?.writeText(link.link)}
+                  onClick={() =>
+                    void copyValue(
+                      link.link,
+                      "link",
+                      "Couldn't copy automatically. Select and copy the invite link.",
+                    )
+                  }
                 >
-                  Copy link
+                  {copiedTarget === "link" ? "Copied" : "Copy link"}
                 </button>
                 <button
                   type="button"
                   className={button}
-                  onClick={() => setLink(undefined)}
+                  onClick={() => {
+                    setLink(undefined);
+                    setCopiedTarget(undefined);
+                  }}
                 >
                   Done
                 </button>

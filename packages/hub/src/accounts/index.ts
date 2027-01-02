@@ -65,12 +65,21 @@ function isAllowedWhilePasswordChangeRequired(
   method: string,
   path: string,
 ): boolean {
-  if (method === "GET" && path === "/api/auth/state") return true;
+  if (
+    method === "GET" &&
+    (path === "/api/auth/state" || path === "/api/setup/state")
+  ) {
+    return true;
+  }
   if (
     method === "POST" &&
     (path === "/api/auth/password" ||
       path === "/api/auth/logout" ||
-      path === "/api/auth/logout-everywhere")
+      path === "/api/auth/logout-everywhere" ||
+      path === "/api/auth/login" ||
+      path === "/api/auth/passkey/login/options" ||
+      path === "/api/auth/passkey/login/verify" ||
+      path === "/api/auth/invite/accept")
   ) {
     return true;
   }
@@ -705,6 +714,7 @@ export function accountRoutes(options: AccountRoutesOptions) {
         if (!b) return refuse(c, 400, "invalid", "expected a JSON object");
         const r = await accounts.resetMemberPassword(
           str(b.userId, 64) as UserId,
+          { clearTotp: b.clearTotp === true },
         );
         if (!r.ok) {
           const status =
@@ -917,12 +927,9 @@ export function accountRoutes(options: AccountRoutesOptions) {
           ua(c),
         );
         if (!r.ok) {
-          return refuse(
-            c,
-            r.code === "rate_limited" ? 429 : 400,
-            r.code,
-            r.message,
-          );
+          const status =
+            r.code === "rate_limited" ? 429 : r.code === "conflict" ? 409 : 400;
+          return refuse(c, status, r.code, r.message);
         }
         if (r.sessionRotated && r.token) {
           if (s.bearer) {

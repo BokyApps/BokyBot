@@ -262,6 +262,8 @@ describe("no secrets in the schema", () => {
     "external_apps.token_hash",
     "external_apps.token_prefix",
     "external_apps.webhook_secret_enc",
+    // Boolean 0/1 flag enforcing password change on first sign-in; never stores a password.
+    "accounts.must_change_password",
   ]);
 
   test("no column of any table can hold a raw secret", () => {

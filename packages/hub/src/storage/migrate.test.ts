@@ -866,7 +866,12 @@ test("DF-25 preserves existing bots and attachments while adding unconfigured ca
     147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161,
   ]);
   expect(history().slice(0, 64)).toEqual(beforeHistory);
-  expect(db.query("SELECT * FROM users").all()).toEqual(beforeUsers);
+  expect(db.query("SELECT * FROM users").all()).toEqual(
+    (beforeUsers as Record<string, unknown>[]).map((u) => ({
+      ...u,
+      deleted_at: null,
+    })),
+  );
   expect(db.query("SELECT * FROM bots").get()).toEqual({
     ...beforeBot,
     capabilities: null,
@@ -7158,6 +7163,12 @@ describe("v161_user_must_change_password migration", () => {
       )
       .get("usr_m161");
     expect(row?.must_change_password).toBe(0);
+    const userRow = db
+      .query<{ deleted_at: number | null }, [string]>(
+        "SELECT deleted_at FROM users WHERE id = ?",
+      )
+      .get("usr_m161");
+    expect(userRow?.deleted_at).toBeNull();
 
     db.query(
       "UPDATE accounts SET must_change_password = 1 WHERE user_id = ?",

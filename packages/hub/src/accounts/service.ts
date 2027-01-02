@@ -20,7 +20,7 @@ export const REAUTH_MS = 10 * 60_000;
 
 const MAX_OPEN_INVITES = 20;
 const LOGIN_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-const CONTROL_CHARS = /\p{Cc}/u;
+const CONTROL_CHARS = /[\p{Cc}\p{Cf}]/u;
 const INVITE_TRIES = 10;
 const MAX_TRACKED = 10_000;
 const MAX_HASHING = 4;
@@ -587,7 +587,11 @@ export function createAccounts(options: AccountsOptions) {
       userAgent: string | null = null,
     ): Promise<
       | { ok: true; sessionRotated: boolean; token?: string }
-      | { ok: false; code: "invalid" | "rate_limited"; message: string }
+      | {
+          ok: false;
+          code: "invalid" | "rate_limited" | "conflict";
+          message: string;
+        }
     > {
       const row = accountByUser.get(userId);
       if (!row) {
@@ -596,11 +600,10 @@ export function createAccounts(options: AccountsOptions) {
       if (!ipAllowed(ip) || locked(row.login_name, ip)) {
         return { ok: false, code: "rate_limited", message: "too many tries" };
       }
+      const oldVerifier = row.login_verifier;
       const verified =
-        row.login_verifier !== null && current.length <= MAX_PASSWORD
-          ? await withHashSlot(() =>
-              Bun.password.verify(current, row.login_verifier ?? ""),
-            )
+        oldVerifier !== null && current.length <= MAX_PASSWORD
+          ? await withHashSlot(() => Bun.password.verify(current, oldVerifier))
           : false;
       if (verified === null) {
         return { ok: false, code: "rate_limited", message: "busy, try again" };
@@ -630,12 +633,32 @@ export function createAccounts(options: AccountsOptions) {
       if (verifier === null) {
         return { ok: false, code: "rate_limited", message: "busy, try again" };
       }
-      const wasForced = row.must_change_password === 1;
-      db.query(
-        "UPDATE accounts SET login_verifier = ?, must_change_password = 0, updated_at = ? WHERE user_id = ?",
-      ).run(verifier, now(), userId);
+      const updated = db
+        .transaction(() => {
+          const latest = accountByUser.get(userId);
+          if (!latest || latest.login_verifier !== oldVerifier) {
+            return { ok: false as const };
+          }
+          const wasForced = latest.must_change_password === 1;
+          const res = db
+            .query(
+              "UPDATE accounts SET login_verifier = ?, must_change_password = 0, updated_at = ? WHERE user_id = ? AND login_verifier = ?",
+            )
+            .run(verifier, now(), userId, oldVerifier);
+          if (res.changes !== 1) return { ok: false as const };
+          return { ok: true as const, wasForced };
+        })
+        .immediate();
+      if (!updated.ok) {
+        return {
+          ok: false,
+          code: "conflict",
+          message:
+            "your password was changed or reset while you were updating it; sign in again",
+        };
+      }
       endAllSessions(userId);
-      if (wasForced) {
+      if (updated.wasForced) {
         const token = startSession(userId, userAgent);
         return { ok: true, sessionRotated: true, token };
       }
@@ -823,7 +846,9 @@ export function createAccounts(options: AccountsOptions) {
         >(
           `SELECT a.user_id, a.login_name, u.display_name, u.avatar, u.role, u.disabled,
                   a.must_change_password, a.created_at
-           FROM accounts a JOIN users u ON u.id = a.user_id ORDER BY a.created_at`,
+           FROM accounts a JOIN users u ON u.id = a.user_id
+           WHERE u.deleted_at IS NULL
+           ORDER BY a.created_at`,
         )
         .all()
         .map((r) => ({
@@ -917,7 +942,10 @@ export function createAccounts(options: AccountsOptions) {
       };
     },
 
-    async resetMemberPassword(userId: UserId): Promise<
+    async resetMemberPassword(
+      userId: UserId,
+      opts?: { clearTotp?: boolean },
+    ): Promise<
       | { ok: true; temporaryPassphrase: string }
       | {
           ok: false;
@@ -933,12 +961,12 @@ export function createAccounts(options: AccountsOptions) {
         };
       }
       const user = db
-        .query<{ role: string }, [string]>(
-          "SELECT role FROM users WHERE id = ?",
+        .query<{ role: string; deleted_at: number | null }, [string]>(
+          "SELECT role, deleted_at FROM users WHERE id = ?",
         )
         .get(userId);
       const acct = accountByUser.get(userId);
-      if (!user || !acct) {
+      if (!user || user.deleted_at !== null || !acct) {
         return { ok: false, code: "unknown", message: "no such user" };
       }
       if (user.role === "owner") {
@@ -955,15 +983,63 @@ export function createAccounts(options: AccountsOptions) {
       if (verifier === null) {
         return { ok: false, code: "rate_limited", message: "busy, try again" };
       }
-      db.query(
-        "UPDATE accounts SET login_verifier = ?, must_change_password = 1, updated_at = ? WHERE user_id = ?",
-      ).run(verifier, now(), userId);
-      const lockPrefix = `${acct.login_name}\u0000`;
+      const clearTotp = opts?.clearTotp === true;
+      const result = db
+        .transaction(() => {
+          const currentUser = db
+            .query<{ role: string; deleted_at: number | null }, [string]>(
+              "SELECT role, deleted_at FROM users WHERE id = ?",
+            )
+            .get(userId);
+          const currentAcct = accountByUser.get(userId);
+          if (!currentUser || currentUser.deleted_at !== null || !currentAcct) {
+            return { ok: false as const, code: "unknown" as const };
+          }
+          if (currentUser.role === "owner") {
+            return { ok: false as const, code: "owner_protected" as const };
+          }
+          if (clearTotp) {
+            db.query(
+              `UPDATE accounts
+                  SET login_verifier = ?,
+                      must_change_password = 1,
+                      totp_vault_ref = NULL,
+                      totp_enabled = 0,
+                      totp_last_step = NULL,
+                      updated_at = ?
+                WHERE user_id = ?`,
+            ).run(verifier, now(), userId);
+          } else {
+            db.query(
+              "UPDATE accounts SET login_verifier = ?, must_change_password = 1, updated_at = ? WHERE user_id = ?",
+            ).run(verifier, now(), userId);
+          }
+          return {
+            ok: true as const,
+            loginName: currentAcct.login_name,
+            oldTotpRef: clearTotp ? currentAcct.totp_vault_ref : null,
+          };
+        })
+        .immediate();
+      if (!result.ok) {
+        return result.code === "owner_protected"
+          ? {
+              ok: false,
+              code: "owner_protected",
+              message: "cannot reset the Hub owner's password here",
+            }
+          : { ok: false, code: "unknown", message: "no such user" };
+      }
+      if (result.oldTotpRef) {
+        vault.delete(userId, result.oldTotpRef);
+      }
+      const lockPrefix = `${result.loginName}\u0000`;
       for (const key of [...failures.keys()]) {
         if (key.startsWith(lockPrefix)) failures.delete(key);
       }
       endAllSessions(userId);
-      logger.info("a member password was reset", { userId });
+      options.onUserDisabled?.(userId);
+      logger.info("a member password was reset", { userId, clearTotp });
       return { ok: true, temporaryPassphrase };
     },
 
@@ -980,11 +1056,11 @@ export function createAccounts(options: AccountsOptions) {
         };
       }
       const user = db
-        .query<{ role: string }, [string]>(
-          "SELECT role FROM users WHERE id = ?",
+        .query<{ role: string; deleted_at: number | null }, [string]>(
+          "SELECT role, deleted_at FROM users WHERE id = ?",
         )
         .get(userId);
-      if (!user) {
+      if (!user || user.deleted_at !== null) {
         return { ok: false, code: "unknown", message: "no such user" };
       }
       if (user.role === "owner") {
@@ -995,17 +1071,32 @@ export function createAccounts(options: AccountsOptions) {
         };
       }
       const acct = accountByUser.get(userId);
-      endAllSessions(userId);
-      options.onUserDisabled?.(userId);
-      if (acct?.totp_vault_ref) vault.delete(userId, acct.totp_vault_ref);
+      const sessionDigests = db
+        .query<{ digest: string }, [string]>(
+          "SELECT digest FROM sessions WHERE user_id = ?",
+        )
+        .all(userId)
+        .map((r) => r.digest);
       const deleted = options.onUserDeleted
         ? options.onUserDeleted(userId)
         : db
-            .query("DELETE FROM users WHERE id = ? AND role != 'owner'")
+            .query(
+              "DELETE FROM users WHERE id = ? AND role != 'owner' AND deleted_at IS NULL",
+            )
             .run(userId).changes === 1;
       if (!deleted) {
         return { ok: false, code: "unknown", message: "no such user" };
       }
+      if (acct?.login_name) {
+        const lockPrefix = `${acct.login_name}\u0000`;
+        for (const key of [...failures.keys()]) {
+          if (key.startsWith(lockPrefix)) failures.delete(key);
+        }
+      }
+      if (sessionDigests.length > 0) {
+        options.onRevoke?.(sessionDigests);
+      }
+      options.onUserDisabled?.(userId);
       logger.info("a member was deleted", { userId });
       return { ok: true };
     },
@@ -1015,7 +1106,7 @@ export function createAccounts(options: AccountsOptions) {
       const changed =
         db
           .query(
-            "UPDATE users SET disabled = ? WHERE id = ? AND role != 'owner' AND disabled != ?",
+            "UPDATE users SET disabled = ? WHERE id = ? AND role != 'owner' AND deleted_at IS NULL AND disabled != ?",
           )
           .run(disabled ? 1 : 0, userId, disabled ? 1 : 0).changes === 1;
       if (changed && disabled) {
@@ -1028,11 +1119,12 @@ export function createAccounts(options: AccountsOptions) {
 
     roleOf(userId: UserId): "owner" | "member" | null {
       const row = db
-        .query<{ role: string; disabled: number }, [string]>(
-          "SELECT role, disabled FROM users WHERE id = ?",
-        )
+        .query<
+          { role: string; disabled: number; deleted_at: number | null },
+          [string]
+        >("SELECT role, disabled, deleted_at FROM users WHERE id = ?")
         .get(userId);
-      if (!row || row.disabled === 1) return null;
+      if (!row || row.disabled === 1 || row.deleted_at !== null) return null;
       return row.role === "owner" ? "owner" : "member";
     },
 
