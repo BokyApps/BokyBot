@@ -9,7 +9,11 @@ import type {
 import { createAttachmentStore } from "../attachments/store.ts";
 import { type AuditService, createAuditService } from "../audit/index.ts";
 import { BOOTSTRAP_USER_ID } from "../auth.ts";
-import { startConversation } from "../bots/index.ts";
+import {
+  backfillMemberPrimaryBots,
+  ensureMemberPrimaryBot,
+  startConversation,
+} from "../bots/index.ts";
 import {
   type ConfigProvenance,
   DEFAULT_PUSH_SUBJECT,
@@ -227,14 +231,34 @@ export async function wireStorage(deps: WireStorageDeps): Promise<WireStorage> {
     },
   });
   const seedUser = (userId: UserId) => {
+    const ensured = ensureMemberPrimaryBot(storage, userId, now);
+    if (ensured?.created) {
+      stream.commit((emit) => {
+        emit(userId, { type: "bot.changed", data: { bot: ensured.bot } });
+        startConversation(storage, emit, userId, ensured.bot, now());
+      });
+      return;
+    }
     if (storage.conversations.list(userId).length > 0) return;
-    const bot = storage.bots.listVisible(userId)[0];
+    const bot =
+      storage.bots.getPrimary(userId) ?? storage.bots.listVisible(userId)[0];
     if (!bot) return;
     stream.commit((emit) =>
       startConversation(storage, emit, userId, bot, now()),
     );
   };
   seedUser(BOOTSTRAP_USER_ID);
+  const backfilledMembers = backfillMemberPrimaryBots(
+    storage,
+    stream,
+    BOOTSTRAP_USER_ID,
+    now,
+  );
+  if (backfilledMembers > 0) {
+    logger.info("provisioned starter primary bots for existing members", {
+      count: backfilledMembers,
+    });
+  }
   const facts = deviceFactsRepo(storage.db, now);
   const attachments = createAttachmentStore({
     dir: config.dataDir,

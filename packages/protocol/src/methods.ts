@@ -3005,8 +3005,8 @@ export const ClientToHub = {
   /**
    * The bots the caller can chat with (H-20): their own, then shared ones from other users,
    * never archived. A shared bot's `userId` is its owner, not the caller. `primaryBotId` is the
-   * caller's own Boss, the bot flagged `primary` (D-03); setup finds Boss by it, never by name
-   * or avatar.
+   * caller's own primary bot, flagged `primary` (D-03); setup and UI find the primary bot by it,
+   * never by name or avatar.
    */
   "bot.list": request(
     z.object({}),
@@ -3049,13 +3049,26 @@ export const ClientToHub = {
   /** Changes the caller's own bot; omitted fields stay. Errors as `bot.create`, plus NotFound. */
   "bot.update": request(BotFields.partial().extend({ botId: BotId }), SavedBot),
   /**
-   * Archives the caller's own bot and every conversation with it, its members' included
-   * (H-20): nothing is deleted. False for an unknown, archived or someone else's bot (alike).
-   * Conflict for the caller's `primary` bot: Boss is required (D-03).
+   * Archives or deletes the caller's own bot and every conversation with it, its members' included
+   * (H-20). False for an unknown, archived or someone else's bot (alike).
+   * Conflict for the caller's `primary` bot: set another bot as primary first (D-03).
    */
   "bot.delete": request(
     z.object({ botId: BotId }),
     z.object({ deleted: z.boolean() }),
+  ),
+  /**
+   * Transfers the caller's primary-bot designation atomically to another private, non-archived bot
+   * they own. Refuses shared bots, bots with multi-user group gateways, or foreign bots.
+   * Requires a live signed-in session (never callable by bots via config tools).
+   */
+  "bot.setPrimary": request(
+    z.object({ botId: BotId }),
+    z.object({
+      bot: Bot,
+      primaryBotId: BotId,
+      previousPrimaryBotId: BotId.optional(),
+    }),
   ),
   /**
    * OB-86: the caller's own order for their bot list, top to bottom. Any signed-in user, for

@@ -521,6 +521,15 @@ export async function executeApiConversation(
     ceiling: options.sandboxCeiling,
   });
   const primaryBotName = options.primaryBotName?.(userId)?.trim() ?? "";
+  const isOwnerUser = options.isOwner
+    ? options.isOwner(userId)
+    : storage.users.get(userId)?.role === "owner";
+  const isPrimaryForUser =
+    !state.provenance.externalApp &&
+    bot.primary === true &&
+    bot.userId === userId &&
+    bot.visibility === "personal" &&
+    (bot.sharedWith?.length ?? 0) === 0;
   const system = (options.systemPrompt ?? buildSystemPrompt)({
     bot,
     devices: devicePrompt,
@@ -538,6 +547,8 @@ export async function executeApiConversation(
     ...(pinnedWiki ? { pinnedWiki } : {}),
     tools: enabled.map((s) => s.name),
     ...(primaryBotName ? { primaryBotName } : {}),
+    isPrimaryForUser,
+    isOwner: isOwnerUser,
     ...((sandboxAvailable ?? params.access?.prepared().sandboxAvailable)
       ? { sandboxAvailable: true }
       : {}),

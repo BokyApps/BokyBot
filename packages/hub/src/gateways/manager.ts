@@ -680,6 +680,11 @@ export function createGatewayManager(options: GatewayManagerOptions) {
     listForBot(userId: UserId, botId: BotId): BotGatewayView[] {
       return store.listByUser(userId, botId).map(viewOf);
     },
+    hasGroupGateway(userId: UserId, botId: BotId): boolean {
+      return store
+        .listByUser(userId, botId)
+        .some((row) => row.chat_mode === "allowed_groups");
+    },
     promptContext(userId: UserId, bot: Bot): string {
       if (bot.userId !== userId) return "";
       const active = store

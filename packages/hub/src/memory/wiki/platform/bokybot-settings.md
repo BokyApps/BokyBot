@@ -29,7 +29,9 @@ config, collapsed into sections:
 - **Tools and Skills** — what the bot may use.
 - **Avatar**.
 
-**New bot** is on the left. Boss, the primary bot, cannot be deleted; deleting another bot
+**New bot** is on the left. Your current **Primary** bot (marked with ★ **Primary**) cannot
+be deleted or shared; click **Set as primary bot** on any other private bot you own to
+transfer the primary role first. Deleting another bot
 deletes every chat with it too, for you and every member it is shared with, and asks first.
 The Hub owner manages the bots; a member sees the ones shared with them.
 
@@ -123,13 +125,15 @@ has drafted (approve, review or reject).
 
 ## Settings from chat
 
-On the Hub owner's account, Boss, the primary bot, can create and change your bots and change
-the rest of these settings on your behalf: ask, for example, "make me a bot for the server" or
-"remove OpenCode as a usable brain". A change that narrows something follows your approval
+Each user's **primary bot** (Boss by default, or any private bot you set as primary in
+**Settings > Bots**) can create and change your own bots and settings on your behalf: ask,
+for example, "make me a bot for the server" or "remove OpenCode as a usable brain". On the
+Hub owner's account, the primary bot can also manage Hub-wide settings; on a member's
+account, it is strictly scoped to that member's own bots and personal settings and fails
+closed on Hub-wide admin controls. A change that narrows something follows your approval
 mode; one that widens power or touches a protected setting shows you an approval card, and
-Allow may ask you to confirm it's you. A bot that is not the primary says so and sends you to
-the primary bot for settings requests. Members do not manage bots; they see
-the ones shared with them.
+Allow may ask you to confirm it's you. A bot that is not the primary says so and dynamically
+names your current primary bot for settings requests.
 
 What never happens through chat: secrets and keys, sign-ins, device pairing, passkeys and the
 audit log. Those stay in the screens and in your own hands. A change that widens a bot's or a

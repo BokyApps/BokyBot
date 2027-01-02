@@ -69,6 +69,7 @@ export const STEP_UP_METHODS = [
   "bridge.update",
   "bridge.rotateToken",
   "bridge.rotateWebhookSecret",
+  "bot.setPrimary",
 ] as const;
 
 export const STRICT_STEP_UP: readonly string[] = [
@@ -102,6 +103,7 @@ export const STRICT_STEP_UP: readonly string[] = [
   "bridge.create",
   "bridge.update",
   "bridge.rotateToken",
+  "bot.setPrimary",
 ];
 
 export interface StepUpState {
@@ -295,7 +297,10 @@ export const STEP_UP_WHEN: Readonly<
   },
 };
 
-export const SESSION_ONLY_METHODS = ["device.approve"] as const;
+export const SESSION_ONLY_METHODS = [
+  "device.approve",
+  "bot.setPrimary",
+] as const;
 
 export interface RecentAuthCheck {
   recent: (sessionDigest: string) => boolean;
@@ -348,7 +353,9 @@ export function requireRecentAuth(
       ) {
         throw new RpcError(
           ErrorCode.Forbidden,
-          "sign in to the Hub to approve a device",
+          name === "device.approve"
+            ? "sign in to the Hub to approve a device"
+            : "sign in to the Hub to change your primary bot",
         );
       }
       assertRecentAuth(conn, check);

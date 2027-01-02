@@ -863,6 +863,15 @@ export async function executeRuntime(
         bots: ctx.roster,
         devices: ctx.devicePrompt,
         ...(primaryBotName ? { primaryBotName } : {}),
+        isPrimaryForUser:
+          !external &&
+          bot.primary === true &&
+          bot.userId === userId &&
+          bot.visibility === "personal" &&
+          (bot.sharedWith?.length ?? 0) === 0,
+        isOwner: options.isOwner
+          ? options.isOwner(userId)
+          : storage.users.get(userId)?.role === "owner",
         ...(ctx.taskContext ? { taskContext: ctx.taskContext } : {}),
         ...(ctx.taskBrains ? { taskBrains: ctx.taskBrains } : {}),
       }),

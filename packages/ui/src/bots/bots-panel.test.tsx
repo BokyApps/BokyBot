@@ -109,6 +109,11 @@ interface PanelOptions {
   create?: (p: Create) => Promise<{ bot: Bot; warnings?: string[] }>;
   update?: (p: Update) => Promise<{ bot: Bot; warnings?: string[] }>;
   remove?: (id: BotId) => Promise<{ deleted: boolean }>;
+  setPrimary?: (id: BotId) => Promise<{
+    bot: Bot;
+    primaryBotId: BotId;
+    previousPrimaryBotId?: BotId;
+  }>;
   request?: HubClient["request"];
   api?: ReturnType<typeof authApi>;
   store?: HubClient["store"];
@@ -119,7 +124,9 @@ function panel(o: PanelOptions = {}) {
   const created: Create[] = [];
   const updated: Update[] = [];
   const deleted: BotId[] = [];
+  const promoted: BotId[] = [];
   const skills = o.skills;
+  const setPrimary = o.setPrimary;
   const view = rtl.render(
     <BotsPanel
       client={{
@@ -136,6 +143,14 @@ function panel(o: PanelOptions = {}) {
           deleted.push(id);
           return o.remove ? await o.remove(id) : { deleted: true };
         },
+        ...(setPrimary === undefined
+          ? {}
+          : {
+              botSetPrimary: async (id: BotId) => {
+                promoted.push(id);
+                return await setPrimary(id);
+              },
+            }),
         skillCuratorStatus:
           skills === undefined
             ? never
@@ -178,7 +193,19 @@ function panel(o: PanelOptions = {}) {
     rtl.act(async () => {
       rtl.fireEvent.click(q.getByRole("button", { name: `Configure ${name}` }));
     });
-  return { view, q, created, updated, deleted, click, save, tick, pick, open };
+  return {
+    view,
+    q,
+    created,
+    updated,
+    deleted,
+    promoted,
+    click,
+    save,
+    tick,
+    pick,
+    open,
+  };
 }
 
 /** A panel whose list is already there: no effect runs in a static render. */
@@ -2542,5 +2569,159 @@ describe("Per-bot background task routing toggles in Brain section", () => {
     await p3.save();
     expect("allowSubtaskModels" in (p3.updated[0] ?? {})).toBe(false);
     expect(p3.updated[0]?.allowOtherBrains).toBe(false);
+  });
+
+  test("Primary badge and Set as primary bot button transfer primary role on private owned bots only", async () => {
+    const ownerId = f.boss.userId;
+    const otherId = "usr_member_other" as UserId;
+    const boss = bot({
+      id: "bot_boss0001" as BotId,
+      userId: ownerId,
+      name: "Boss",
+      primary: true,
+      visibility: "personal",
+      sharedWith: [],
+    });
+    const chuck = bot({
+      id: "bot_chuck001" as BotId,
+      userId: ownerId,
+      name: "Chuck",
+      primary: undefined,
+      visibility: "personal",
+      sharedWith: [],
+    });
+    const sharedOwned = bot({
+      id: "bot_share001" as BotId,
+      userId: ownerId,
+      name: "FamilyHelper",
+      primary: undefined,
+      visibility: "shared",
+      sharedWith: [otherId],
+    });
+    const foreignBot = bot({
+      id: "bot_other001" as BotId,
+      userId: otherId,
+      name: "SharedFromMember",
+      primary: undefined,
+      visibility: "shared",
+      sharedWith: [ownerId],
+    });
+
+    let currentBots: Bot[] = [boss, chuck, sharedOwned, foreignBot];
+    const p = panel({
+      userId: ownerId,
+      owner: true,
+      bots: currentBots,
+      list: async () => ({ bots: currentBots }),
+      setPrimary: async (id) => {
+        currentBots = currentBots.map((b) =>
+          b.userId !== ownerId
+            ? b
+            : b.id === id
+              ? { ...b, primary: true }
+              : { ...b, primary: undefined },
+        );
+        const promotedBot = currentBots.find((b) => b.id === id) as Bot;
+        return {
+          bot: promotedBot,
+          primaryBotId: promotedBot.id,
+          previousPrimaryBotId: boss.id,
+        };
+      },
+    });
+
+    expect(p.q.getByText("Primary")).toBeDefined();
+    const setPrimaryButtons = p.q.getAllByRole("button", {
+      name: "Set as primary bot",
+    });
+    expect(setPrimaryButtons).toHaveLength(1);
+    const firstButton = setPrimaryButtons[0];
+    expect(firstButton?.id).toBe(`bot-set-primary-${chuck.id}`);
+
+    await rtl.act(async () => {
+      if (firstButton) rtl.fireEvent.click(firstButton);
+    });
+    expect(p.q.getByText('Make "Chuck" your primary bot?')).toBeDefined();
+    expect(p.q.getByText(/"Boss" will become a regular bot/)).toBeDefined();
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(p.q.getByRole("button", { name: "Make primary" }));
+    });
+    expect(p.promoted).toEqual([chuck.id]);
+    expect(p.q.getByText('"Chuck" is now your primary bot.')).toBeDefined();
+    const nextButtons = p.q.getAllByRole("button", {
+      name: "Set as primary bot",
+    });
+    expect(nextButtons).toHaveLength(1);
+    expect(nextButtons[0]?.id).toBe(`bot-set-primary-${boss.id}`);
+  });
+
+  test("BotConfig disables sharing on the active primary bot and explains how to delete or promote", () => {
+    const boss = bot({
+      id: "bot_boss0002" as BotId,
+      name: "Boss",
+      primary: true,
+    });
+    const m: Member = {
+      userId: "usr_member_1" as UserId,
+      loginName: "maya",
+      displayName: "Maya",
+      role: "member",
+      disabled: false,
+      createdAt: 1,
+    };
+    const p = panel({
+      bots: [boss],
+      editing: boss.id,
+      open: ["sharing"],
+      members: [m],
+    });
+    expect(
+      p.q.getByText(
+        "Your primary bot can't be shared. Set another bot as primary first.",
+      ),
+    ).toBeDefined();
+    const cb = p.q.getByLabelText("maya") as HTMLInputElement;
+    expect(cb.disabled).toBe(true);
+    expect(
+      p.q.getByText(
+        "Your primary bot can't be deleted. Set another bot as primary first.",
+      ),
+    ).toBeDefined();
+  });
+
+  test("Member's own private non-primary bot shows both Set as primary bot and Share", () => {
+    const memberId = "usr_member_self" as UserId;
+    const memberBoss = bot({
+      id: "bot_mboss001" as BotId,
+      userId: memberId,
+      name: "Boss",
+      primary: true,
+      visibility: "personal",
+      sharedWith: [],
+    });
+    const memberChuck = bot({
+      id: "bot_mchuck01" as BotId,
+      userId: memberId,
+      name: "Chuck",
+      primary: undefined,
+      visibility: "personal",
+      sharedWith: [],
+    });
+    const p = panel({
+      userId: memberId,
+      owner: false,
+      bots: [memberBoss, memberChuck],
+      setPrimary: async () => ({
+        bot: { ...memberChuck, primary: true },
+        primaryBotId: memberChuck.id,
+        previousPrimaryBotId: memberBoss.id,
+      }),
+    });
+    expect(p.q.getByText("Primary")).toBeDefined();
+    expect(
+      p.q.getByRole("button", { name: "Set as primary bot" }),
+    ).toBeDefined();
+    expect(p.q.getByRole("button", { name: "Share" })).toBeDefined();
   });
 });

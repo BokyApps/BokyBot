@@ -186,6 +186,11 @@ export interface BotConfigProps {
   /** Never offered for the primary bot. */
   onDelete?: ((bot: Bot) => void) | undefined;
   deleting?: boolean;
+  /** Promotes this saved private bot to the caller's primary bot. */
+  onSetPrimary?: ((bot: Bot) => void) | undefined;
+  settingPrimary?: boolean;
+  /** Name of the caller's current primary bot, for confirmation copy. */
+  currentPrimaryName?: string | undefined;
 }
 
 /** BE-01: the email panel's slice of the client, when this build's client has it. */
@@ -223,6 +228,9 @@ export function BotConfig({
   onSave,
   onDelete,
   deleting = false,
+  onSetPrimary,
+  settingPrimary = false,
+  currentPrimaryName,
 }: BotConfigProps) {
   const sharing = useFeature("sharing");
   const openSecuritySettings = useOpenSecuritySettings();
@@ -309,6 +317,7 @@ export function BotConfig({
   );
   const [proactiveError, setProactiveError] = useState<string>();
   const [confirming, setConfirming] = useState(false);
+  const [confirmingPrimary, setConfirmingPrimary] = useState(false);
   const [tosConfirm, setTosConfirm] = useState<{
     data: TosBanRiskErrorData;
     patch: BotPatch;
@@ -583,9 +592,17 @@ export function BotConfig({
           className="size-16"
         />
         <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <h3 className={`text-lg font-semibold ${wraps}`} dir="auto">
-            {bot ? `Edit ${bot.name}` : "New bot"}
-          </h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className={`text-lg font-semibold ${wraps}`} dir="auto">
+              {bot ? `Edit ${bot.name}` : "New bot"}
+            </h3>
+            {bot?.primary ? (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-accent/40 bg-accent/15 px-2.5 py-0.5 text-xs font-semibold text-accent">
+                <span aria-hidden="true">★</span>
+                Primary
+              </span>
+            ) : null}
+          </div>
           <label className="flex flex-col gap-1 text-sm">
             <span className="text-muted">Name</span>
             <input
@@ -856,6 +873,7 @@ export function BotConfig({
                             className="size-4"
                             checked={sharedWith.includes(m.userId as UserId)}
                             disabled={
+                              bot?.primary === true ||
                               sandboxMode === "host" ||
                               (m.disabled &&
                                 !sharedWith.includes(m.userId as UserId))
@@ -875,7 +893,12 @@ export function BotConfig({
                           {m.disabled ? " (disabled)" : ""}
                         </label>
                       ))}
-                    {sandboxMode === "host" ? (
+                    {bot?.primary === true ? (
+                      <p className="text-sm text-muted">
+                        Your primary bot can't be shared. Set another bot as
+                        primary first.
+                      </p>
+                    ) : sandboxMode === "host" ? (
                       <p className="text-sm text-muted">
                         Choose Sandboxed or Folders in Security and Approvals
                         before sharing.
@@ -1010,18 +1033,62 @@ export function BotConfig({
       {bot ? (
         bot.primary ? (
           <p className="text-xs text-muted">
-            Your primary bot can't be deleted.
+            Your primary bot can't be deleted. Set another bot as primary first.
           </p>
-        ) : onDelete ? (
-          <button
-            type="button"
-            className={danger}
-            disabled={busy}
-            onClick={() => setConfirming(true)}
-          >
-            Delete
-          </button>
-        ) : null
+        ) : (
+          <div className="flex flex-col gap-2">
+            {onSetPrimary
+              ? (() => {
+                  const isSharedNow =
+                    bot.visibility === "shared" ||
+                    (bot.sharedWith?.length ?? 0) > 0 ||
+                    sharedWith.length > 0;
+                  return (
+                    <div className="flex flex-col gap-1">
+                      <button
+                        type="button"
+                        className={`${secondary} self-start`}
+                        disabled={busy || isSharedNow}
+                        onClick={() => setConfirmingPrimary(true)}
+                      >
+                        {settingPrimary ? "Updating…" : "Set as primary bot"}
+                      </button>
+                      {isSharedNow ? (
+                        <p className="text-xs text-muted">
+                          Unshare this bot before setting it as your primary
+                          bot.
+                        </p>
+                      ) : null}
+                    </div>
+                  );
+                })()
+              : null}
+            {onDelete ? (
+              <button
+                type="button"
+                className={`${danger} self-start`}
+                disabled={busy}
+                onClick={() => setConfirming(true)}
+              >
+                Delete
+              </button>
+            ) : null}
+          </div>
+        )
+      ) : null}
+      {confirmingPrimary && bot && onSetPrimary ? (
+        <SetPrimaryConfirm
+          bot={bot}
+          owner={owner}
+          currentPrimaryName={currentPrimaryName}
+          settingPrimary={settingPrimary}
+          busy={busy}
+          onConfirm={() => {
+            setConfirmingPrimary(false);
+            onSetPrimary(bot);
+          }}
+          onCancel={() => setConfirmingPrimary(false)}
+        />
       ) : null}
       {confirming && bot && onDelete ? (
         <DeleteConfirm
@@ -1045,6 +1112,62 @@ export function BotConfig({
         />
       ) : null}
     </form>
+  );
+}
+
+export function SetPrimaryConfirm({
+  bot,
+  owner,
+  currentPrimaryName,
+  settingPrimary,
+  busy,
+  onConfirm,
+  onCancel,
+}: {
+  bot: Bot;
+  owner: boolean;
+  currentPrimaryName?: string | undefined;
+  settingPrimary: boolean;
+  busy: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const prevNote =
+    currentPrimaryName && currentPrimaryName !== bot.name
+      ? `, and "${currentPrimaryName}" will become a regular bot`
+      : "";
+  return (
+    <fieldset
+      aria-label={`Set ${bot.name} as primary bot`}
+      className="flex min-w-0 flex-col gap-2 rounded-card border border-border bg-surface-2 p-3"
+    >
+      <h4 className={`font-medium ${wraps}`} dir="auto">
+        Make "{bot.name}" your primary bot?
+      </h4>
+      <p className="text-sm text-muted">
+        {owner
+          ? `"${bot.name}" will take over managing your bots and BokyBot Hub settings${prevNote}. Both bots keep their chat history, instructions, and settings.`
+          : `"${bot.name}" will take over managing your own bots and personal settings${prevNote}. Both bots keep their chat history, instructions, and settings.`}
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          className={primary}
+          disabled={busy}
+          onClick={onConfirm}
+        >
+          {settingPrimary ? "Updating…" : "Make primary"}
+        </button>
+        <button
+          type="button"
+          className={secondary}
+          disabled={busy}
+          onClick={onCancel}
+        >
+          Cancel
+        </button>
+      </div>
+    </fieldset>
   );
 }
 

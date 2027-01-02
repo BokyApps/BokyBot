@@ -639,7 +639,7 @@ describe("delete_bot (OB-01b)", () => {
     const h = setup();
     const self = await h.call(DELETE_BOT_TOOL, { bot: "Boss" });
     expect(self.status).toBe("error");
-    expect(self.output).toContain("Boss can't be deleted");
+    expect(self.output).toContain("primary bot can't be deleted");
     const made = await h.call(CREATE_BOT_TOOL, { name: "Family" });
     const id = (made.json().created as { id: BotId }).id;
     h.storage.bots.update(h.alice.user.id, id, { visibility: "shared" });

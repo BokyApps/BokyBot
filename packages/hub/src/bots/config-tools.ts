@@ -72,6 +72,53 @@ export const SETTINGS_SECTIONS = [
 ] as const;
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 
+/**
+ * Sections readable by a non-owner member's private primary bot.
+ * Hub-wide admin sections (`runtimes`, `capabilities`) remain owner-only and fail closed.
+ */
+export const MEMBER_SETTINGS_SECTIONS: ReadonlySet<SettingsSection> = new Set([
+  "settings",
+  "brains",
+  "providers",
+  "presets",
+  "bots",
+  "devices",
+  "routines",
+  "pending",
+  "usage",
+]);
+
+/**
+ * Actions permitted for a non-owner member's private primary bot.
+ * Every action not listed here is a Hub-wide admin control and fails closed for members.
+ * Underlying RPC handlers also enforce strict `userId` ownership and member sandbox caps.
+ */
+export const MEMBER_CONFIG_ACTIONS: ReadonlySet<string> = new Set([
+  "modelPreset.add",
+  "modelPreset.update",
+  "modelPreset.remove",
+  "bot.update",
+  "routine.create",
+  "routine.update",
+  "routine.delete",
+  "provider.update",
+  "provider.remove",
+  "device.setPolicy",
+  "device.share",
+  "user.setApprovalMode",
+  "approval.setBotDeviceMode",
+  "mcp.approve",
+  "mcp.setServer",
+  "memory.reject",
+]);
+
+const isPrivatePrimary = (userId: UserId, bot?: Bot): boolean =>
+  bot !== undefined &&
+  bot.primary === true &&
+  bot.userId === userId &&
+  bot.visibility === "personal" &&
+  (bot.sharedWith?.length ?? 0) === 0;
+
 type ClientMethod = keyof typeof ClientToHub;
 const SESSION_ONLY: ReadonlySet<string> = new Set<string>(SESSION_ONLY_METHODS);
 const HANDLER_STEP_UP: ReadonlySet<string> = new Set(["hub.settings.set"]);
@@ -918,8 +965,11 @@ async function snapshot(
   userId: UserId,
   section: SettingsSection | undefined,
 ): Promise<Record<string, unknown>> {
+  const owner = options.isOwner(userId);
   const out: Record<string, unknown> = {};
-  const want = (s: SettingsSection) => section === undefined || section === s;
+  const want = (s: SettingsSection) =>
+    (section === undefined || section === s) &&
+    (owner || MEMBER_SETTINGS_SECTIONS.has(s));
   const call = (m: ClientMethod, p: Record<string, unknown> = {}) =>
     options.dispatch(userId, m, p);
   const pickList = async (
@@ -933,25 +983,33 @@ async function snapshot(
       .map((item) => map(objectOf(item)));
 
   if (want("settings")) {
-    const [hub, approval, backup, reasoning] = await Promise.all([
-      call("hub.settings.get"),
-      call("brain.approval.get"),
-      call("brain.backup.get").catch(() => ({ brain: null })),
-      call("reasoning.default.get"),
-    ]);
-    const ab = objectOf(approval).brain;
-    const approvalBrain = ab == null ? null : (ab as BotBrain);
-    const bb = objectOf(backup).brain;
-    const backupBrain = bb == null ? null : (bb as BotBrain);
-    out.settings = {
-      approvalMode: options.user(userId)?.approvalMode ?? DEFAULT_APPROVAL_MODE,
-      approvalBrain: approvalBrain == null ? null : brainId(approvalBrain),
-      approvalModel: approvalBrain?.model ?? null,
-      backupBrain: backupBrain == null ? null : brainId(backupBrain),
-      backupModel: backupBrain?.model ?? null,
-      defaultReasoning: objectOf(reasoning).effort ?? null,
-      hub: hub as HubSettings,
-    };
+    if (owner) {
+      const [hub, approval, backup, reasoning] = await Promise.all([
+        call("hub.settings.get"),
+        call("brain.approval.get"),
+        call("brain.backup.get").catch(() => ({ brain: null })),
+        call("reasoning.default.get"),
+      ]);
+      const ab = objectOf(approval).brain;
+      const approvalBrain = ab == null ? null : (ab as BotBrain);
+      const bb = objectOf(backup).brain;
+      const backupBrain = bb == null ? null : (bb as BotBrain);
+      out.settings = {
+        approvalMode:
+          options.user(userId)?.approvalMode ?? DEFAULT_APPROVAL_MODE,
+        approvalBrain: approvalBrain == null ? null : brainId(approvalBrain),
+        approvalModel: approvalBrain?.model ?? null,
+        backupBrain: backupBrain == null ? null : brainId(backupBrain),
+        backupModel: backupBrain?.model ?? null,
+        defaultReasoning: objectOf(reasoning).effort ?? null,
+        hub: hub as HubSettings,
+      };
+    } else {
+      out.settings = {
+        approvalMode:
+          options.user(userId)?.approvalMode ?? DEFAULT_APPROVAL_MODE,
+      };
+    }
   }
 
   const brains: BrainView[] =
@@ -1152,37 +1210,47 @@ async function snapshot(
     }
   }
   if (want("pending")) {
-    const [memory, skills, curatorSkills] = await Promise.all([
-      pickList("memory.pending", "writes", 64, (e) => ({
-        id: String(e.id ?? ""),
-        botId: e.botId,
-        target: e.target,
-        action: e.action,
-        reason: e.reason,
-        taintSources: arrOf(e.taintSources).map(String),
-        createdAt: e.createdAt,
-      })),
-      pickList("skill.proposals", "proposals", 64, (e) => ({
-        id: String(e.id ?? ""),
-        botId: e.botId,
-        kind: e.kind,
-        name: e.name,
-        tainted: e.tainted === true,
-        createdAt: e.createdAt,
-      })),
-      pickList("skill.curatorProposals", "proposals", 64, (e) => ({
-        id: String(e.id ?? ""),
-        kind: e.kind,
-        name: e.name,
-        sources: arrOf(e.sources).map(String),
-        createdAt: e.createdAt,
-      })),
-    ]);
-    out.pending = { memory, skills, curatorSkills };
+    const memory = await pickList("memory.pending", "writes", 64, (e) => ({
+      id: String(e.id ?? ""),
+      botId: e.botId,
+      target: e.target,
+      action: e.action,
+      reason: e.reason,
+      taintSources: arrOf(e.taintSources).map(String),
+      createdAt: e.createdAt,
+    }));
+    if (owner) {
+      const [skills, curatorSkills] = await Promise.all([
+        pickList("skill.proposals", "proposals", 64, (e) => ({
+          id: String(e.id ?? ""),
+          botId: e.botId,
+          kind: e.kind,
+          name: e.name,
+          tainted: e.tainted === true,
+          createdAt: e.createdAt,
+        })),
+        pickList("skill.curatorProposals", "proposals", 64, (e) => ({
+          id: String(e.id ?? ""),
+          kind: e.kind,
+          name: e.name,
+          sources: arrOf(e.sources).map(String),
+          createdAt: e.createdAt,
+        })),
+      ]);
+      out.pending = { memory, skills, curatorSkills };
+    } else {
+      out.pending = { memory };
+    }
   }
   if (want("usage")) {
     const budgets: Record<string, unknown>[] = [];
-    for (const person of options.people(userId).slice(0, 64)) {
+    const targetPeople = owner
+      ? options.people(userId).slice(0, 64)
+      : (() => {
+          const self = options.user(userId);
+          return self ? [self] : [];
+        })();
+    for (const person of targetPeople) {
       const usage = objectOf(
         await call("usage.get", { targetUserId: person.id, days: 1 }),
       );
@@ -1204,10 +1272,7 @@ async function snapshot(
 
 export function configTools(options: ConfigToolsOptions): HubTool[] {
   const offeredTo = (userId: UserId, bot?: Bot) =>
-    options.isOwner(userId) &&
-    bot !== undefined &&
-    bot.primary === true &&
-    bot.userId === userId;
+    isPrivatePrimary(userId, bot);
   const base = { source: "hub", taints: false, offeredTo } as const;
 
   const runChange = async (
@@ -1216,7 +1281,7 @@ export function configTools(options: ConfigToolsOptions): HubTool[] {
     ctx: HubToolContext,
     power: boolean,
   ): Promise<HubToolResult> => {
-    if (!options.isOwner(ctx.userId)) return fail("not allowed");
+    if (!isPrivatePrimary(ctx.userId, ctx.bot)) return fail("not allowed");
     if (ctx.unattended) {
       return fail("a routine's run can't change the Hub's settings");
     }
@@ -1227,8 +1292,20 @@ export function configTools(options: ConfigToolsOptions): HubTool[] {
         `${found.name}: that needs a signed-in person; do it in Settings`,
       );
     }
+    const owner = options.isOwner(ctx.userId);
+    if (!owner && !MEMBER_CONFIG_ACTIONS.has(found.name)) {
+      return fail("not allowed");
+    }
     const parsed = parseParams(found.spec, objectOf(raw.params));
     if (!parsed.ok) return fail(parsed.error);
+    if (
+      !owner &&
+      (found.name === "modelPreset.add" ||
+        found.name === "modelPreset.update") &&
+      parsed.params.shared === true
+    ) {
+      return fail("not allowed");
+    }
     const verdict = verdictOf(
       found.spec,
       parsed.params,
@@ -1331,7 +1408,7 @@ export function configTools(options: ConfigToolsOptions): HubTool[] {
       config: { read: true },
       def: readSettingsDef,
       run: async (args, ctx) => {
-        if (!options.isOwner(ctx.userId)) return fail("not allowed");
+        if (!isPrivatePrimary(ctx.userId, ctx.bot)) return fail("not allowed");
         if (ctx.unattended) {
           return fail("a routine's run can't read the Hub's settings");
         }
@@ -1339,6 +1416,13 @@ export function configTools(options: ConfigToolsOptions): HubTool[] {
           typeof args.section === "string"
             ? (args.section as SettingsSection)
             : undefined;
+        if (
+          !options.isOwner(ctx.userId) &&
+          section !== undefined &&
+          !MEMBER_SETTINGS_SECTIONS.has(section)
+        ) {
+          return fail("not allowed");
+        }
         try {
           const text = JSON.stringify(
             await snapshot(options, ctx.userId, section),
@@ -1351,6 +1435,7 @@ export function configTools(options: ConfigToolsOptions): HubTool[] {
               })
             : stripInvisible(text);
           const taintOther =
+            options.isOwner(ctx.userId) &&
             section === "usage" &&
             options.people(ctx.userId).some((p) => p.id !== ctx.userId);
           return {
@@ -1372,8 +1457,7 @@ export function configTools(options: ConfigToolsOptions): HubTool[] {
       ...base,
       config: {
         change: (args, ctx) =>
-          options.isOwner(ctx.userId) &&
-          ctx.bot.userId === ctx.userId &&
+          isPrivatePrimary(ctx.userId, ctx.bot) &&
           changesOwnBot(args, ctx.userId),
       },
       def: changeSettingDef,

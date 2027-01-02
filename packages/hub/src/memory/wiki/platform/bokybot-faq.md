@@ -1,7 +1,7 @@
 ---
 title: "BokyBot FAQ"
 summary: "Short answers to the questions people and bots ask most"
-updated: "2027-01-01"
+updated: "2027-01-02"
 sources: []
 ---
 # BokyBot FAQ
@@ -22,21 +22,26 @@ chose for that bot.
 
 ## Who can change BokyBot's settings?
 
-Only the **Hub owner** (the admin account created on first visit), either in the Settings
-screens or by asking **Boss** (the primary bot). Family members use the bots shared with them
-and have their own chats, wiki and device access, but do not change Hub settings or manage
-bots.
+The **Hub owner** manages Hub-wide settings (users, runtimes, Hub switches, updates,
+capabilities) in Settings or through their primary bot. Every enabled **member** also gets
+their own starter **Boss** primary bot and can manage their own bots, brains, devices,
+routines, and personal approval settings — while staying strictly isolated from Hub-wide
+admin controls and other users' data.
 
-## Can I rename Boss?
+## Can I rename Boss or make another bot my primary bot?
 
-Yes. The primary role is stored as a flag on that bot, not by name. Rename it and give it any
-avatar, brain or personality you like; the other bots automatically refer to it by its new
-name. It cannot be deleted. See [[bokybot-boss]].
+Yes. The primary role is stored as a flag on one private bot per user, not by name. You can
+rename your primary bot, or open **Settings > Bots** and click **Set as primary bot** on any
+private (unshared) bot you own — such as Chuck — to transfer the primary role without losing
+chat history or settings. Other bots automatically refer to your new primary bot by name. Your
+active primary bot cannot be deleted or shared until you make another bot primary first. See
+[[bokybot-boss]].
 
 ## A bot said it can't change a setting. Why?
 
-Only the primary bot (Boss by default) has the tools to manage bots and Hub settings. Other
-bots are told to point you to it instead of pretending they made a change.
+Only your current **primary bot** (Boss by default, or whichever private bot you promoted) has
+the tools to manage bots and settings. Other bots dynamically name your primary bot and point
+you to it instead of pretending they made a change.
 
 ## Why does a bot ask for approval?
 

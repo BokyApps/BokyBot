@@ -293,6 +293,8 @@ export interface AgentLoopOptions {
     pinnedWiki?: string;
     tools?: readonly string[];
     primaryBotName?: string;
+    isPrimaryForUser?: boolean;
+    isOwner?: boolean;
     taskContext?: TaskExecutionContext;
     taskBrains?: string;
   }) => string;

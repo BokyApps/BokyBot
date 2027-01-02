@@ -27,6 +27,7 @@ import {
   type BotId,
   type Device,
   ErrorCode,
+  isBotShared,
   type ProviderView,
   parseTosBanRiskError,
   type SkillCuratorEntry,
@@ -53,6 +54,7 @@ import {
   BotConfig,
   type BotPatch,
   type BotSection,
+  SetPrimaryConfirm,
   type ToolCatalogEntry,
 } from "./BotConfig.tsx";
 import type { BotReposClient } from "./BotRepos.tsx";
@@ -84,7 +86,7 @@ export interface BotsPanelProps {
     "botList" | "botCreate" | "botUpdate" | "botDelete" | "skillCuratorStatus"
   > &
     ModelPickerClient &
-    Partial<Pick<HubClient, "request" | "store">> &
+    Partial<Pick<HubClient, "botSetPrimary" | "request" | "store">> &
     Partial<BotEmailPanelClient> &
     Partial<BotGatewaysPanelClient> &
     Partial<BotReposClient>;
@@ -216,6 +218,7 @@ export function BotsPanel({
   // Multi-user S3: the member's own bot whose sharing controls are open, and the people
   // they may share it with.
   const [sharingId, setSharingId] = useState<BotId>();
+  const [primaryTargetId, setPrimaryTargetId] = useState<BotId>();
   const [people, setPeople] = useState<readonly SharePerson[]>();
   const [peopleError, setPeopleError] = useState(false);
   const [shareTos, setShareTos] = useState<{
@@ -335,6 +338,44 @@ export function BotsPanel({
       editor.close();
       await load();
     });
+
+  const canSetPrimary =
+    typeof client.botSetPrimary === "function" ||
+    typeof client.request === "function";
+
+  const currentPrimaryName = bots?.find(
+    (b) => isMine(b) && b.primary === true,
+  )?.name;
+
+  const setPrimaryEligible = (b: Bot): boolean =>
+    canSetPrimary && isMine(b) && b.primary !== true && !isBotShared(b);
+
+  const closePrimaryConfirm = () => {
+    const id = primaryTargetId;
+    setPrimaryTargetId(undefined);
+    if (id !== undefined) {
+      document.getElementById(`bot-set-primary-${id}`)?.focus();
+    }
+  };
+
+  const makePrimary = (b: Bot) =>
+    guarded(
+      `primary:${b.id}`,
+      async () => {
+        if (typeof client.botSetPrimary === "function") {
+          await client.botSetPrimary(b.id);
+        } else if (typeof client.request === "function") {
+          await client.request("bot.setPrimary", { botId: b.id });
+        } else {
+          return;
+        }
+        setPrimaryTargetId(undefined);
+        editor.close();
+        await load();
+        setMessage(`"${b.name}" is now your primary bot.`);
+      },
+      `Make "${b.name}" your primary bot`,
+    );
 
   /** Open one bot's config (or a new bot's), and refresh the skills it may choose from. */
   const openConfig = (id: string, opener?: HTMLElement) => {
@@ -520,6 +561,13 @@ export function BotsPanel({
             onSave={save}
             onDelete={(b: Bot) => void remove(b)}
             deleting={busy === `delete:${editing}`}
+            {...(canSetPrimary
+              ? {
+                  onSetPrimary: (b: Bot) => void makePrimary(b),
+                  settingPrimary: busy === `primary:${editing}`,
+                  currentPrimaryName,
+                }
+              : {})}
           />
         </div>
       ) : (
@@ -584,6 +632,16 @@ export function BotsPanel({
                       onCancel={closeSharing}
                       onSave={(patch) => saveSharing(b.id, patch)}
                     />
+                  ) : primaryTargetId === b.id ? (
+                    <SetPrimaryConfirm
+                      bot={b}
+                      owner={owner}
+                      currentPrimaryName={currentPrimaryName}
+                      settingPrimary={busy === `primary:${b.id}`}
+                      busy={busy !== undefined}
+                      onConfirm={() => void makePrimary(b)}
+                      onCancel={closePrimaryConfirm}
+                    />
                   ) : (
                     <BotCard
                       bot={b}
@@ -592,6 +650,12 @@ export function BotsPanel({
                       canEdit={isMine(b)}
                       onOpen={(opener) => openConfig(b.id, opener)}
                       onShare={shareable(b) ? () => openSharing(b) : undefined}
+                      onSetPrimary={
+                        setPrimaryEligible(b)
+                          ? () => setPrimaryTargetId(b.id)
+                          : undefined
+                      }
+                      settingPrimary={busy === `primary:${b.id}`}
                     />
                   )}
                 </li>
@@ -663,6 +727,12 @@ function why(e: unknown, what: string): string {
     return "That bot is gone. Refresh.";
   }
   if (code === ErrorCode.Conflict) {
+    if (what === "primary") {
+      return "Unshare this bot and disable any group chat gateways before setting it as your primary bot.";
+    }
+    if (what === "delete") {
+      return "Your primary bot can't be deleted. Set another bot as primary first.";
+    }
     return `Too many bots already (${what}).`;
   }
   return `That didn't work (${what}).`;

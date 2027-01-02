@@ -138,7 +138,7 @@ export const updateBotDef = defineTool({
 export const deleteBotDef = defineTool({
   name: DELETE_BOT_TOOL,
   description:
-    "Delete one of the user's personal bots and all its chats outright. Cannot delete Boss, yourself, or a shared bot.",
+    "Delete one of the user's personal bots and all its chats outright. Cannot delete your primary bot, yourself, or a shared bot.",
   params: z.object({ bot: botRef }),
   targetable: false,
   risk: "destructive",
@@ -376,9 +376,16 @@ function pickStrings<
   return out;
 }
 
+const isPrivatePrimary = (userId: UserId, bot?: Bot): boolean =>
+  bot !== undefined &&
+  bot.primary === true &&
+  bot.userId === userId &&
+  bot.visibility === "personal" &&
+  (bot.sharedWith?.length ?? 0) === 0;
+
 export function botTools(options: BotToolsOptions): HubTool[] {
   const offeredTo = (userId: UserId, bot?: Bot) =>
-    options.isOwner(userId) && (bot === undefined || bot.userId === userId);
+    isPrivatePrimary(userId, bot);
   const base = { source: "hub", taints: false, offeredTo } as const;
   const runGuarded = async (
     ctx: HubToolContext,
@@ -386,7 +393,7 @@ export function botTools(options: BotToolsOptions): HubTool[] {
     work: () => Promise<HubToolResult>,
   ): Promise<HubToolResult> => {
     try {
-      if (!options.isOwner(ctx.userId)) return fail("not allowed");
+      if (!isPrivatePrimary(ctx.userId, ctx.bot)) return fail("not allowed");
       if (write && ctx.unattended) {
         return fail("a routine's run can't change the user's bots");
       }
@@ -397,7 +404,7 @@ export function botTools(options: BotToolsOptions): HubTool[] {
     }
   };
   const ownChange = (ctx: Pick<HubToolContext, "userId" | "bot">) =>
-    options.isOwner(ctx.userId) && ctx.bot.userId === ctx.userId;
+    isPrivatePrimary(ctx.userId, ctx.bot);
 
   return [
     {

@@ -1,79 +1,85 @@
 ---
 title: "Boss, the primary bot"
-summary: "What makes Boss special, what it may change, and why other bots send settings requests to it"
-updated: "2026-11-13"
+summary: "Per-user primary bots, switching primary bots in Settings, owner vs. member tool scope, and how other bots reference your primary bot"
+updated: "2027-01-02"
 sources: []
 ---
 # Boss, the primary bot
 
-## One primary bot
+## One primary bot per user
 
-The Hub owner's account has one **primary** bot. It is created with the starter bots, is
-called **Boss** by default, and cannot be deleted. The owner can rename it and change its
-avatar, instructions, personality and brain: the power is the **primary flag** stored by the
-Hub, not the name. Two bots may share a name, and a bot merely called "Boss" gains nothing.
+Every enabled user account on a BokyBot Hub has one **primary** bot. New member accounts
+created in **Settings > Users** or via an invite automatically receive a private, sandboxed
+starter **Boss** bot marked as their primary bot (and existing members without one are
+backfilled cleanly). The Hub owner's primary bot is created during initial setup.
 
-## What Boss can do
+The primary role is stored as the **primary flag** on that bot — never by name. You can
+rename your primary bot, change its avatar, instructions, personality, or brain, or **transfer
+the primary role** to any other private (unshared) bot you own in **Settings > Bots** using
+**Set as primary bot**. Switching primary bot atomically moves primary management powers from
+the old primary bot to the newly chosen bot without losing either bot's chat history, persona,
+workspace, or settings.
 
-- **Create, read, edit and delete the owner's bots.** On the Hub owner's account, ask "make
-  me a server admin bot" or "put Coder on Codex". Boss picks a brain when you name none and
-  says what it picked. It can change a bot's name, instructions, personality, avatar, brain,
-  model and reasoning, and narrow its tools, skills or devices. When you asked in a chat you
-  started with Boss, that change runs straight away, even if Boss just looked up your brains
-  or settings first. It asks you first when it read something from outside that chat (a web
-  page, a file, a device, an MCP tool or another person), when the change widens power
-  (sharing a bot, `change_power`, a "confirm it's you" setting), when you chose a stricter
-  approval mode, or when a routine rather than you asked. Deleting a bot always asks.
-- **Talk to your other bots.** Boss can always use `order` to ask another bot to act in its
-  own chat with you, and `list_bots` to see who is reachable. With `delegate`, a bot hands a
-  task to another and waits for the report.
-- **Change BokyBot's settings for the owner.** On the Hub owner's account, Boss reads the
-  settings with `read_settings` and changes them with `change_setting` or `change_power`:
-  brains (turn one on or off, the Approval brain), bots' tools, devices, sandbox and sharing,
-  providers (rename, turn on or off, remove), device policies, the approval mode, routines,
-  budgets, MCP servers and the other Hub settings. Ask, for example, "remove
-  OpenCode as a usable brain". The tools run inside the Hub, so Boss's own sandbox doesn't
-  matter. Members do not manage bots or Hub settings.
-- **Keep working on your devices.** Boss has the general tools, and can delegate to Coder,
-  Researcher, SysAdmin or a bot you made.
+To prevent privilege escalation and accidental lockout:
 
-## What Boss may not do
+- Your active primary bot **cannot be shared** with other users or attached to multi-user
+  group messaging gateways.
+- A shared bot, a bot owned by someone else, or a bot on a multi-user group gateway **cannot**
+  be set as your primary bot until unshared / switched to DM-only.
+- Your active primary bot **cannot be deleted** directly — set another bot as primary first.
+- Changing your primary bot always requires an explicit signed-in user action in Settings
+  (`bot.setPrimary`); no bot can silently promote itself.
 
-- It never widens power on its own. A change that narrows something (a brain off, a tool
-  removed) follows your approval mode. A change that widens power or touches a protected
-  setting (a brain on, a bot's devices or sandbox, a device policy, the approval mode, the
-  Approval brain) always shows you an approval card, never the approval model. Tapping
-  Allow while you are signed in is enough; you are only asked to sign in again if your
-  session has ended.
-- It can't approve staged memories or drafted skills: do those in Memory and Settings.
-- It never handles secrets or keys, sign-ins, device pairing, passkeys or the audit log
-  through chat. Those stay in the screens and in your hands.
-- It cannot delete itself or another user's bot, and it acts only for the user who owns the
-  run.
+## What your primary bot can do
 
-## Other bots know this
+- **Create, read, edit and delete your own bots.** Ask in chat, for example "make me a server
+  admin bot" or "put Coder on Codex". Your primary bot picks a brain when you name none and
+  says what it picked. When you asked in your own chat with it, changes to your own bots run
+  straight away even after looking up your brains or settings; reading outside content (a web
+  page, file, device, MCP tool, or another person), widening power, or deleting a bot still
+  asks for approval first.
+- **Talk to your other bots.** Your primary bot can use `order` to ask another bot to act in
+  its own chat with you, and `list_bots` to see who is reachable.
+- **Manage settings within your account's role:**
+  - **Hub owner's primary bot:** Reads and changes both personal and Hub-wide settings with
+    `read_settings`, `change_setting` (narrowing only), and `change_power` (widening or
+    protected settings; always asks on an approval card), plus capability recipes.
+  - **Member's primary bot:** Strictly scoped to that member's **own account** (their own
+    bots, personal approval mode, own providers/presets, own devices, own routines, and own
+    pending memory). Every Hub-wide admin setting, runtime toggle, user budget, capability
+    recipe, and other users' bots/brains/devices fail closed.
+- **Keep working on your devices.** Your primary bot keeps its normal tools and can delegate
+  or hand off to your other bots.
 
-Every bot's instructions name the primary bot from storage. A non-primary bot asked to change
-BokyBot's settings answers that **only Boss** (or whatever the primary bot is called) can do
-that, and tells you to ask it. It does not pretend it made the change. The name is read fresh
-for each run, so renaming Boss updates what the other bots say without a restart.
+## What your primary bot may not do
+
+- It never widens power on its own. Widening or protected settings (`change_power`) always
+  show an approval card to a human.
+- It never receives primary/management tools when running for another user, in a shared
+  context, on a routine, in a delegation, or on an external/room/gateway run.
+- It can't approve staged memories or drafted skills, and it never handles secrets, keys,
+  sign-ins, device pairing, passkeys, or the audit log through chat.
+- It cannot delete itself, delete the active primary bot, or touch another user's bots.
+
+## Other bots know who your primary bot is
+
+Every bot's instructions read the acting user's current primary bot name from storage on each
+run. A non-primary bot asked to change BokyBot's settings dynamically names your current
+primary bot (for example **"Chuck"** instead of **"Boss"**) and points you to it without
+needing a restart.
 
 ## For a bot reading this
 
-If you are the primary bot: your other bots point settings requests to you. Create and change
-the owner's bots with your bot tools, and read and change the rest of BokyBot's settings with
-`read_settings`, `change_setting` (narrowing only) and `change_power` (anything widening or
-protected; it asks the user). A change to one of the owner's own bots that you make in their
-own chat with you runs without a card when everything you read first was BokyBot's own
-configuration; after a web page, a file, a device, an MCP tool, a skill, memory or another
-person's text, say it needs their approval. Sharing, `change_power`, step-up settings and
-`delete_bot` always ask. Send the user to Settings for secrets, keys, sign-ins, pairing and
-passkeys. Never claim a change you did not make: a `change_power` call is only done once the
-user allowed it.
+If you are the user's primary bot: other bots point settings requests to you. Use your bot
+tools (`list_brains`, `read_bot`, `create_bot`, `update_bot`, `delete_bot`) and settings tools
+(`read_settings`, `change_setting`, `change_power`) within your user's role — Hub-wide admin
+controls are only available on the Hub owner's account, while member primary bots manage only
+that member's own bots and personal settings. Never claim a change you did not make: a
+`change_power` call is only applied after the user approves it. Send the user to Settings for
+secrets, keys, sign-ins, pairing, passkeys, and switching their primary bot.
 
-If you are not the primary bot: you cannot change BokyBot's settings. Say that only the
-primary bot can, name it, and point the user to it. Keep doing the work you are allowed to do
-with your own tools.
+If you are not the primary bot: you cannot change BokyBot's settings. Say that only the user's
+primary bot can, name it from your instructions, and point the user to it.
 
 ## Related
 

@@ -59,6 +59,11 @@ export interface BotCardProps {
    * primary bot) gets a Share button that opens the sharing controls.
    */
   onShare?: ((opener: HTMLElement) => void) | undefined;
+  /**
+   * Owned, private, non-primary bots can be promoted to the caller's primary bot.
+   */
+  onSetPrimary?: ((opener: HTMLElement) => void) | undefined;
+  settingPrimary?: boolean;
 }
 
 export function BotCard({
@@ -68,6 +73,8 @@ export function BotCard({
   canEdit,
   onOpen,
   onShare,
+  onSetPrimary,
+  settingPrimary = false,
 }: BotCardProps) {
   const personality = bot.personality;
   const disabled =
@@ -103,11 +110,19 @@ export function BotCard({
         />
         <span className="flex min-w-0 flex-1 flex-col gap-2 md:flex-row md:gap-6">
           <span className="flex min-w-0 flex-col gap-1 md:flex-1">
-            <span
-              className={`text-lg font-semibold text-fg ${wraps}`}
-              dir="auto"
-            >
-              {bot.name}
+            <span className="flex flex-wrap items-center gap-2">
+              <span
+                className={`text-lg font-semibold text-fg ${wraps}`}
+                dir="auto"
+              >
+                {bot.name}
+              </span>
+              {bot.primary === true && canEdit ? (
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-accent/40 bg-accent/15 px-2.5 py-0.5 text-xs font-semibold text-accent">
+                  <span aria-hidden="true">★</span>
+                  Primary
+                </span>
+              ) : null}
             </span>
             <span className="flex min-w-0 flex-col gap-0.5 text-sm text-muted">
               <span className={wraps}>
@@ -201,6 +216,54 @@ export function BotCard({
         ) : null}
       </div>
     );
+
+  if (onSetPrimary || onShare) {
+    return (
+      <div className="flex flex-col rounded-card border border-border bg-surface transition-colors hover:border-accent/60">
+        <button
+          type="button"
+          id={`bot-edit-${bot.id}`}
+          aria-label={`Configure ${bot.name}`}
+          onClick={(e) => onOpen(e.currentTarget)}
+          className="flex w-full cursor-pointer flex-col gap-2 rounded-t-card p-4 text-left transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+        >
+          {body}
+        </button>
+        <div className="flex flex-wrap items-center gap-2 border-t border-border/70 px-4 py-2.5">
+          {onSetPrimary ? (
+            <button
+              type="button"
+              id={`bot-set-primary-${bot.id}`}
+              disabled={settingPrimary}
+              onClick={(e) => onSetPrimary(e.currentTarget)}
+              className="min-h-10 rounded-card border border-border bg-bg px-3 py-1.5 text-sm font-medium text-fg transition-colors hover:border-accent hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-60"
+            >
+              {settingPrimary ? "Updating…" : "Set as primary bot"}
+            </button>
+          ) : null}
+          {onShare ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                id={`bot-share-${bot.id}`}
+                className="min-h-10 rounded-card border border-border bg-bg px-3 py-1.5 text-sm font-medium text-fg transition-colors hover:border-accent hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                onClick={(e) => onShare(e.currentTarget)}
+              >
+                Share
+              </button>
+              <span className="text-sm text-muted">
+                {isBotShared(bot)
+                  ? `Shared with ${bot.sharedWith?.length ?? 0} ${
+                      bot.sharedWith?.length === 1 ? "person" : "people"
+                    }`
+                  : "Only you use this bot"}
+              </span>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <button
