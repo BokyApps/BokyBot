@@ -1013,7 +1013,9 @@ export function createToolExecutionPipeline(
       depth === 0 &&
       run.trigger === "user" &&
       bot.primary === true &&
-      bot.userId === userId
+      bot.userId === userId &&
+      bot.visibility === "personal" &&
+      (bot.sharedWith?.length ?? 0) === 0
     ) {
       try {
         if (hubTool.config.change(valid.args, { userId, bot })) {

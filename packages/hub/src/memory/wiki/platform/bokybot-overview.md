@@ -52,8 +52,9 @@ like several bots.
   browser automation, and Computer Use under unified **Paranoid / Auto / Yolo** approvals.
 - Keep durable knowledge in a per-user **Knowledge Wiki** (with auto-loaded **Pinned Pages**)
   plus built-in SQLite FTS5 **Cross-Chat History**.
-- Let **Boss**, on the owner's account, create and change bots and BokyBot settings from chat
-  (widening changes ask you first).
+- Let each user's **primary bot** (**Boss** by default, or any private bot you promote via
+  **Set as primary bot**) manage their own bots and settings from chat (Hub-wide admin
+  settings stay strictly on the Hub owner's primary bot, and widening changes ask you first).
 - Update cleanly via a slim decoupled Hub image with pre-flight migration checks, rollback
   snapshots, and SHA-256-verified node binary releases.
 

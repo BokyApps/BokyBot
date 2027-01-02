@@ -178,6 +178,8 @@ export interface BotManagerOptions {
     current: readonly BotRepoAccess[],
     removed: readonly BotRepoAccess[],
   ) => void;
+  /** True when the bot has any messaging gateway configured for multi-user group chats. */
+  hasGroupGateway?: (userId: UserId, botId: BotId) => boolean;
   now?: () => number;
 }
 
@@ -553,6 +555,11 @@ export function createBotManager(options: BotManagerOptions): {
     }
     if (willShare && !(f.sharedWith ?? current?.sharedWith)?.length) {
       throw invalid("sharedWith: choose who can use this bot");
+    }
+    if (willShare && current?.primary === true) {
+      throw invalid(
+        "sharedWith: your primary bot can't be shared; set another bot as primary first",
+      );
     }
     if (willShare && usesLentBrain(userId, f, current)) {
       throw sharedBrainOnSharedBot();
@@ -1026,7 +1033,7 @@ export function createBotManager(options: BotManagerOptions): {
     list: (userId) => storage.bots.list(userId),
 
     create: async (userId, creator, profile, by) => {
-      ownerOnly(userId);
+      ownBots(userId);
       if (creator.userId !== userId || creator.archivedAt !== undefined) {
         throw notFound();
       }
@@ -1154,7 +1161,7 @@ export function createBotManager(options: BotManagerOptions): {
     },
 
     update: async (userId, botId, profile, by) => {
-      ownerOnly(userId);
+      ownBots(userId);
       const current = storage.bots.get(userId, botId);
       if (!current || current.archivedAt !== undefined) throw notFound();
       if (current.visibility === "shared") {
@@ -1254,10 +1261,14 @@ export function createBotManager(options: BotManagerOptions): {
     },
 
     delete(userId, botId, by) {
-      ownerOnly(userId);
+      ownBots(userId);
       const current = storage.bots.get(userId, botId);
       if (!current || current.archivedAt !== undefined) throw notFound();
-      if (current.primary) throw invalid("bot: Boss can't be deleted");
+      if (current.primary) {
+        throw invalid(
+          "bot: your primary bot can't be deleted; set another bot as primary first",
+        );
+      }
       if (current.id === by.botId)
         throw invalid("bot: a bot can't delete itself");
       if (current.visibility === "shared") {
@@ -2022,10 +2033,71 @@ export function createBotManager(options: BotManagerOptions): {
             return { deleted: false };
           }
           if (current.primary) {
-            throw new RpcError(ErrorCode.Conflict, "Boss can't be deleted");
+            throw new RpcError(
+              ErrorCode.Conflict,
+              "Your primary bot can't be deleted. Set another bot as primary first.",
+            );
           }
           deleteBot(userId, current);
           return { deleted: true };
+        },
+
+        "bot.setPrimary": (conn: ClientConnection, p) => {
+          const userId = conn.identity.userId;
+          ownBots(userId);
+          stepUp(conn);
+          const botId = p.botId as BotId;
+          const target = storage.bots.get(userId, botId);
+          if (!target || target.archivedAt !== undefined) throw notFound();
+          if (
+            target.visibility === "shared" ||
+            (target.sharedWith?.length ?? 0) > 0
+          ) {
+            throw new RpcError(
+              ErrorCode.Conflict,
+              "Unshare this bot before setting it as your primary bot.",
+            );
+          }
+          if (options.hasGroupGateway?.(userId, target.id)) {
+            throw new RpcError(
+              ErrorCode.Conflict,
+              "Disable multi-user group gateways on this bot before setting it as your primary bot.",
+            );
+          }
+          const result = stream.commit((emit) => {
+            const swapped = storage.bots.setPrimary(userId, target.id);
+            if (!swapped) throw notFound();
+            const changedPrimary =
+              swapped.previous !== null || target.primary !== true;
+            if (changedPrimary) {
+              for (const b of storage.bots.list(userId)) {
+                storage.runtimeSessions.dropForBot(b.id);
+              }
+              if (swapped.previous) changed(emit, swapped.previous);
+              changed(emit, swapped.current);
+              auditDone(userId, swapped.current.updatedAt, {
+                kind: "bot.primary_changed",
+                botId: swapped.current.id,
+                detail: {
+                  ...(swapped.previous
+                    ? { fromBotId: swapped.previous.id }
+                    : {}),
+                  toBotId: swapped.current.id,
+                },
+                summary: swapped.previous
+                  ? `Changed primary bot from "${swapped.previous.name}" to "${swapped.current.name}"`
+                  : `Set "${swapped.current.name}" as primary bot`,
+              });
+            }
+            return {
+              bot: swapped.current,
+              primaryBotId: swapped.current.id,
+              ...(swapped.previous
+                ? { previousPrimaryBotId: swapped.previous.id }
+                : {}),
+            };
+          });
+          return result;
         },
 
         "bot.memberConversations": (conn: ClientConnection, p) => {

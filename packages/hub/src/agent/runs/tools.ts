@@ -226,13 +226,15 @@ export function prepareRunTools(params: {
     runHubTools.set(permissionTool.def.spec.name, permissionTool);
   }
 
-  const isPrimaryOwnerChat =
-    !delegation &&
-    !unattended &&
-    !fromRoutine &&
+  const isPrivatePrimary =
     bot.primary === true &&
     bot.userId === userId &&
-    storage.users.get(userId)?.role === "owner";
+    bot.visibility === "personal" &&
+    (bot.sharedWith?.length ?? 0) === 0;
+  const isPrivatePrimaryChat =
+    !delegation && !unattended && !fromRoutine && !external && isPrivatePrimary;
+  const isPrimaryOwnerChat =
+    isPrivatePrimaryChat && storage.users.get(userId)?.role === "owner";
 
   const permitted = (name: string): boolean => {
     if (external) {
@@ -245,9 +247,13 @@ export function prepareRunTools(params: {
         return false;
       }
     }
-    // Hub settings and recipes: the Hub owner's primary bot only, whatever a bot's tool list says.
-    if (BOSS_CONFIG_TOOLS.has(name) || BOSS_RECIPE_TOOLS.has(name)) {
+    // Recipes stay Hub-owner primary only; personal settings and bot authoring are available
+    // to any enabled user's own private primary bot (with member-scoped fail-closed guards).
+    if (BOSS_RECIPE_TOOLS.has(name)) {
       return isPrimaryOwnerChat;
+    }
+    if (BOSS_CONFIG_TOOLS.has(name) || BOT_AUTHORING_TOOLS.has(name)) {
+      return isPrivatePrimaryChat;
     }
     if (runtimeBrain && (name === SUBAGENT_TOOL || name === HANDOFF_TOOL)) {
       return false;
@@ -303,13 +309,13 @@ export function prepareRunTools(params: {
     addSpec(catalogue.get("routines"));
   }
 
-  // OB-01/DF-15/OB-52/OB-78c: primary flag grants order, authoring, config, and recipe tools.
-  if (bot.primary === true) {
+  // OB-01/DF-15/OB-52/OB-78c: private primary flag grants order, authoring, config, and owner recipe tools.
+  if (isPrivatePrimary) {
     if (permitted(ORDER_TOOL) && !enabledNames.has(ORDER_TOOL)) {
       enabledNames.add(ORDER_TOOL);
       enabled.push(orderDef.spec);
     }
-    if (!unattended && !delegation) {
+    if (!unattended && !delegation && !external) {
       for (const name of BOT_AUTHORING_TOOLS) addSpec(catalogue.get(name));
       for (const name of BOSS_CONFIG_TOOLS) addSpec(catalogue.get(name));
       for (const name of BOSS_RECIPE_TOOLS)

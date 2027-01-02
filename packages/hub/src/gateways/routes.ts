@@ -284,7 +284,7 @@ export interface GatewayRpcDeps {
   isStarted: () => boolean;
   ownerMayUsePrivate: (userId: UserId) => boolean;
   ownGateway: (userId: UserId, id: BotGatewayId) => GatewayRow;
-  ownBot: (userId: UserId, botId: BotId) => void;
+  ownBot: (userId: UserId, botId: BotId) => { primary?: boolean | undefined };
   checkGatewayGroupTosRisk?: (
     userId: UserId,
     botId: BotId,
@@ -321,7 +321,13 @@ export function createGatewayRpcMethods(
 
     "gateway.create": (conn, params) => {
       const userId = conn.identity.userId;
-      deps.ownBot(userId, params.botId);
+      const bot = deps.ownBot(userId, params.botId);
+      if (bot.primary === true && params.chatMode === "allowed_groups") {
+        throw new RpcError(
+          ErrorCode.Conflict,
+          "Your primary bot can't be used in multi-user group gateways. Set another bot as primary first.",
+        );
+      }
       deps.checkPrivateHost(userId, params.allowPrivateHost);
       if (store.countByBot(userId, params.botId) >= GATEWAY_MAX_PER_BOT) {
         throw new RpcError(
@@ -394,6 +400,15 @@ export function createGatewayRpcMethods(
         params,
         now(),
       );
+      if (next.chat_mode === "allowed_groups") {
+        const bot = deps.ownBot(userId, cur.bot_id);
+        if (bot.primary === true) {
+          throw new RpcError(
+            ErrorCode.Conflict,
+            "Your primary bot can't be used in multi-user group gateways. Set another bot as primary first.",
+          );
+        }
+      }
       if (next.chat_mode === "allowed_groups") {
         const beforeGroups = new Set(
           parseGatewayGroups(cur.allowed_groups_json).map((g) => g.chatId),

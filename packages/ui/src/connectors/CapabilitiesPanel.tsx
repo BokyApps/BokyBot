@@ -37,7 +37,9 @@ export type CapabilitiesClient = Pick<
   | "recipeApprove"
   | "subscribeEvents"
 > &
-  Partial<Pick<HubClient, "capabilityWebSearchOverrideSet">>;
+  Partial<
+    Pick<HubClient, "capabilityWebSearchOverrideSet" | "botList" | "store">
+  >;
 
 /**
  * OB-75: one row's Test, shown under that row. The person asked "I clicked one and it
@@ -212,6 +214,7 @@ export function CapabilityFields({
   inherit = false,
   disabled = false,
   showOptions = false,
+  bossName = "Boss",
   webSearchOverrideNative = false,
   onWebSearchOverrideChange,
 }: {
@@ -232,6 +235,7 @@ export function CapabilityFields({
   disabled?: boolean;
   /** OB-78d proof: a listbox (`size`) so a still screenshot can show every option. */
   showOptions?: boolean;
+  bossName?: string;
   webSearchOverrideNative?: boolean;
   onWebSearchOverrideChange?: (next: boolean) => void;
 }) {
@@ -251,6 +255,7 @@ export function CapabilityFields({
             disabled={disabled}
             ttsConfigured={ttsConfigured}
             showOptions={showOptions}
+            bossName={bossName}
             {...(slot === "web_search"
               ? {
                   webSearchOverrideNative,
@@ -293,6 +298,7 @@ function CapabilityRow({
   inherit,
   disabled,
   showOptions,
+  bossName = "Boss",
   webSearchOverrideNative = false,
   onWebSearchOverrideChange,
 }: {
@@ -311,6 +317,7 @@ function CapabilityRow({
   inherit: boolean;
   disabled: boolean;
   showOptions: boolean;
+  bossName?: string;
   webSearchOverrideNative?: boolean;
   onWebSearchOverrideChange?: (next: boolean) => void;
 }) {
@@ -554,7 +561,7 @@ function CapabilityRow({
               </optgroup>
             ) : null}
             {setupKeys.length > 0 ? (
-              <optgroup label="Set up another vault key with Boss">
+              <optgroup label={`Set up another vault key with ${bossName}`}>
                 {setupKeys.map((key) => (
                   <option key={key.itemId} value={setupValue(key.itemId)}>
                     {key.serviceName}
@@ -622,7 +629,7 @@ function CapabilityRow({
               setPendingSetupKeyId("");
             }}
           >
-            Set up {pendingSetupKey.serviceName} with Boss…
+            Set up {pendingSetupKey.serviceName} with {bossName}…
           </button>
         </div>
       ) : null}
@@ -765,6 +772,7 @@ export function CapabilitiesPanel({
   upload = defaultUpload,
   askBoss = requestBossChat,
   showOptions = false,
+  primaryBotName,
 }: {
   client: CapabilitiesClient;
   initial?: Catalogue;
@@ -774,11 +782,45 @@ export function CapabilitiesPanel({
   initialRecipes?: readonly RecipeView[];
   /** OB-75: the speech-to-text file upload; the chat's route unless injected. */
   upload?: CapabilityTestUpload;
-  /** OB-78d: opens Boss with a drafted message; injected in tests, real in the app. */
+  /** OB-78d: opens the primary bot with a drafted message; injected in tests, real in the app. */
   askBoss?: (text: string) => void;
   /** OB-78d proof: render each source select as a listbox so all options are visible. */
   showOptions?: boolean;
+  /** Optional explicit primary bot name override; defaults to the live primary bot or "Boss". */
+  primaryBotName?: string;
 }) {
+  const [resolvedPrimaryName, setResolvedPrimaryName] = useState<string>(
+    primaryBotName?.trim() || "Boss",
+  );
+  useEffect(() => {
+    if (primaryBotName?.trim()) {
+      setResolvedPrimaryName(primaryBotName.trim());
+      return;
+    }
+    if (typeof client.botList !== "function") return;
+    let alive = true;
+    const readPrimary = () => {
+      void client.botList?.().then(
+        (r) => {
+          if (!alive) return;
+          const primary =
+            r.bots.find((b) => b.id === r.primaryBotId) ??
+            r.bots.find((b) => b.primary);
+          if (primary?.name?.trim()) {
+            setResolvedPrimaryName(primary.name.trim());
+          }
+        },
+        () => {},
+      );
+    };
+    readPrimary();
+    const unsub = client.store?.subscribe(readPrimary);
+    return () => {
+      alive = false;
+      unsub?.();
+    };
+  }, [client, primaryBotName]);
+  const bossName = primaryBotName?.trim() || resolvedPrimaryName || "Boss";
   const [catalogue, setCatalogue] = useState(initial);
   const [value, setValue] = useState<CapabilitySelections>(
     initial?.allSelections ?? initial?.selections ?? {},
@@ -1059,7 +1101,7 @@ export function CapabilitiesPanel({
           className="rounded border border-line px-3 py-2 text-sm"
           onClick={() => askBoss("Set up a new service for a capability: ")}
         >
-          Ask Boss to add a service…
+          Ask {bossName} to add a service…
         </button>
       </div>
       <p className="text-sm text-muted">
@@ -1085,6 +1127,7 @@ export function CapabilitiesPanel({
             testResults={tests}
             ttsConfigured={value.tts !== undefined}
             showOptions={showOptions}
+            bossName={bossName}
             webSearchOverrideNative={webSearchOverrideNative}
             {...(client.capabilityWebSearchOverrideSet
               ? {
@@ -1113,7 +1156,7 @@ export function CapabilitiesPanel({
             Save capabilities
           </button>
           <p className="text-xs text-muted">
-            Built-in services work out of the box; Boss can add more.
+            Built-in services work out of the box; {bossName} can add more.
           </p>
           {recipesError ? (
             <p role="alert" className="text-sm text-danger">
@@ -1126,6 +1169,7 @@ export function CapabilitiesPanel({
               vaultKeys={catalogue.vaultKeys ?? []}
               client={client}
               askBoss={askBoss}
+              bossName={bossName}
               onUpdated={(recipe) =>
                 setRecipes((current) =>
                   current?.map((r) => (r.id === recipe.id ? recipe : r)),
@@ -1207,6 +1251,7 @@ function RecipesList({
   vaultKeys,
   client,
   askBoss,
+  bossName = "Boss",
   onUpdated,
   onRemoved,
 }: {
@@ -1214,6 +1259,7 @@ function RecipesList({
   vaultKeys: readonly CapabilityVaultKey[];
   client: Pick<CapabilitiesClient, "recipeDelete" | "recipeApprove">;
   askBoss: (text: string) => void;
+  bossName?: string;
   onUpdated: (recipe: RecipeView) => void;
   onRemoved: (id: string) => void;
 }) {
@@ -1259,7 +1305,7 @@ function RecipesList({
   return (
     <details open className="flex min-w-0 flex-col gap-2">
       <summary className="cursor-pointer text-sm font-semibold">
-        Recipes Boss made
+        Recipes {bossName} made
       </summary>
       <p className="text-xs text-muted">
         These run with your vault keys and appear under API (from Vault) above.
@@ -1319,7 +1365,7 @@ function RecipesList({
                 {recipe.status === "broken" ? (
                   <button
                     type="button"
-                    aria-label={`Ask Boss to fix ${recipe.name}`}
+                    aria-label={`Ask ${bossName} to fix ${recipe.name}`}
                     className="rounded border border-line px-3 py-1 text-sm"
                     onClick={() =>
                       askBoss(
@@ -1327,7 +1373,7 @@ function RecipesList({
                       )
                     }
                   >
-                    Ask Boss to fix
+                    Ask {bossName} to fix
                   </button>
                 ) : null}
                 <button

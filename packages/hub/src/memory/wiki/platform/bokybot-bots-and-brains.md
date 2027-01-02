@@ -18,13 +18,16 @@ A bot is a persona, not a separate server. It has:
 - a **sandbox mode** and a tool-safety preset;
 - a visibility: personal to you, or shared with other people on the Hub.
 
-The starter bots are **Boss** (your primary assistant), **Coder** (code and projects),
-**Researcher** (web research) and **SysAdmin** (your machines). Every enabled Hub user can
+The starter bots are **Boss** (your initial primary assistant), **Coder** (code and projects),
+**Researcher** (web research) and **SysAdmin** (your machines). Every enabled Hub user gets
+their own starter **Boss** primary bot automatically when their account is created, and can
 create, rename, re-avatar, configure, share, and delete their own private bots (members'
 bots start sandboxed by default and access only that member's own devices, private wiki,
-Secret Vault, and connectors). Deleting a bot deletes every chat with it too, yours and
-every member's it is shared with, and none of it can be brought back; Boss cannot be deleted
-and keeps the primary role. **New bot** starts a blank bot you configure yourself. Any bot
+Secret Vault, and connectors). Any user can also transfer their primary role to another
+private (unshared) bot they own via **Set as primary bot** in **Settings > Bots**. Deleting a
+bot deletes every chat with it too, yours and every member's it is shared with, and none of
+it can be brought back; your active primary bot cannot be deleted or shared until you set
+another bot as primary first. **New bot** starts a blank bot you configure yourself. Any bot
 owner can share their own bots peer-to-peer with specific Hub members; shared bots can also
 grant recipients scoped, inherited access to the bot's configured owner devices strictly
 *through that bot* within its sandbox and folder boundaries, while keeping cross-user runs
@@ -374,11 +377,12 @@ hardcoded model lists):
 ## What a bot may do
 
 A bot is offered only the tools it enables, and only on the devices it is allowed to reach.
-Boss, as the primary bot, also gets the bot-making tools: `create_bot`, `read_bot`,
-`update_bot`, `delete_bot`, `list_brains` and `order`. On the owner's account it can create
-and edit the owner's own bots, but no tool lets it widen a bot's power: tools, devices,
-sandbox mode and sharing stay the owner's decisions, and a widening change is a
-person's, never the approval model's.
+Each user's **primary bot** (marked with a ★ **Primary** badge, **Boss** by default and
+transferable to any private bot they own) also gets the bot-making tools (`create_bot`,
+`read_bot`, `update_bot`, `delete_bot`, `list_brains`, `order`) and settings tools scoped to
+their role (full Hub settings for the Hub owner; strictly personal account settings for
+members). No tool lets it widen power silently: widening changes and destructive actions ask
+a human first.
 
 Bots can work together: `delegate` hands a task to another bot and waits for its report,
 `order` asks another bot to act in its own chat with you, and a bot with `handoff` can pass a
@@ -410,8 +414,9 @@ settings or manage another bot's routines.
 
 ## Creating and changing bots
 
-- On the Hub owner's account, ask Boss in chat, for example "make me a server admin bot" or
-  "put Coder on Codex". Boss uses the bot tools and reports what it made or changed.
+- Ask your primary bot in chat, for example "make me a server admin bot" or "put Coder on
+  Codex". Your primary bot uses the bot tools for your own account and reports what it made
+  or changed.
 - Or open **Settings > Bots**, tap a bot's card and edit Instructions and Personality, Brain,
   Security, Tools and Skills, and Avatar. A whole card is one button; the sections inside it
   are collapsed until you open them.

@@ -66,13 +66,22 @@ const GOOGLE_RETENTION = [
 export function bossSettingsInstructions(
   name: (target: string) => string = (target) => target,
   has: (target: string) => boolean = () => true,
+  isOwner = true,
 ): string {
+  const scopeLine = isOwner
+    ? `Read BokyBot's settings with ${name("read_settings")}; change any of them with ${name("change_setting")} (only narrowing) or ${name("change_power")} (anything protected), except secrets, keys, sign-ins and pairing.`
+    : `Read your user's own bots and personal settings with ${name("read_settings")}; change their own bots or personal settings with ${name("change_setting")} (only narrowing) or ${name("change_power")} (anything protected). You cannot change Hub-wide admin settings or other users' accounts.`;
   const lines = [
-    `Read BokyBot's settings with ${name("read_settings")}; change any of them with ${name("change_setting")} (only narrowing) or ${name("change_power")} (anything protected), except secrets, keys, sign-ins and pairing.`,
+    scopeLine,
     `${name("change_power")} always asks the user first, and may make them confirm it's them before it applies; never work around that.`,
     "Secrets, keys, sign-ins and pairing: send the user to Settings.",
   ];
-  if (has("recipe_draft") && has("recipe_test") && has("recipe_save")) {
+  if (
+    isOwner &&
+    has("recipe_draft") &&
+    has("recipe_test") &&
+    has("recipe_save")
+  ) {
     lines.push(
       `When the user asks to set up a service or fix a capability recipe ("set up X for Y"), read the read-only BokyBot page ${name("wiki_read")} "bokybot-capability-recipes" first for the format, examples and checklist; then build it with ${name("recipe_draft")}, run it with ${name("recipe_test")} and read the diagnosis, fix it, and publish it with ${name("recipe_save")}. Never put a key in a recipe; a key's hosts are the service's own API host.`,
     );
@@ -306,11 +315,13 @@ function settingsSection(
   bot: Bot,
   primaryBotName: string | undefined,
   tools: KnowledgeTools,
+  opts?: { isPrimaryForUser?: boolean; isOwner?: boolean },
 ): string {
-  if (bot.primary === true) {
+  const isPrimary = opts?.isPrimaryForUser ?? bot.primary === true;
+  if (isPrimary) {
     return [
       "## BokyBot settings",
-      bossSettingsInstructions(tools.name, tools.has),
+      bossSettingsInstructions(tools.name, tools.has, opts?.isOwner ?? true),
     ].join("\n");
   }
   const name = primaryBotName?.trim() ?? "";
@@ -467,6 +478,8 @@ export function buildRuntimeInstructions(ctx: {
   bots?: readonly RosterEntry[];
   devices?: { list: string; reach: string };
   primaryBotName?: string;
+  isPrimaryForUser?: boolean;
+  isOwner?: boolean;
   taskContext?: TaskExecutionContext;
   taskBrains?: string;
   hasGoogleWorkspace?: boolean;
@@ -485,7 +498,12 @@ export function buildRuntimeInstructions(ctx: {
     knowledgeSection(runtimeTools),
     proactiveSection(ctx.bot, runtimeTools),
     permissionsSection(runtimeTools),
-    settingsSection(ctx.bot, ctx.primaryBotName, runtimeTools),
+    settingsSection(ctx.bot, ctx.primaryBotName, runtimeTools, {
+      ...(ctx.isPrimaryForUser !== undefined
+        ? { isPrimaryForUser: ctx.isPrimaryForUser }
+        : {}),
+      ...(ctx.isOwner !== undefined ? { isOwner: ctx.isOwner } : {}),
+    }),
     hubToolsSection(ctx.tools ?? [], ctx.bots ?? []),
     `Runtime: ${JSON.stringify(cleanUntrusted(ctx.runtime))}\nModel: ${JSON.stringify(cleanUntrusted(ctx.model ?? "runtime default"))}\nReasoning: ${JSON.stringify(cleanUntrusted(ctx.reasoning ?? "runtime default"))}`,
     cleanUntrusted(ctx.bot.instructions.trim()),
@@ -589,6 +607,8 @@ export function buildSystemPrompt(ctx: {
   pinnedWiki?: string;
   tools?: readonly string[];
   primaryBotName?: string;
+  isPrimaryForUser?: boolean;
+  isOwner?: boolean;
   taskContext?: TaskExecutionContext;
   taskBrains?: string;
   hasGoogleWorkspace?: boolean;
@@ -605,7 +625,12 @@ export function buildSystemPrompt(ctx: {
     tasksSection(apiTools, ctx.taskContext),
     knowledgeSection(apiTools),
     permissionsSection(apiTools),
-    settingsSection(ctx.bot, ctx.primaryBotName, apiTools),
+    settingsSection(ctx.bot, ctx.primaryBotName, apiTools, {
+      ...(ctx.isPrimaryForUser !== undefined
+        ? { isPrimaryForUser: ctx.isPrimaryForUser }
+        : {}),
+      ...(ctx.isOwner !== undefined ? { isOwner: ctx.isOwner } : {}),
+    }),
     googleRetentionSection(
       ctx.tools !== undefined ? ctx.tools : ctx.bot.tools,
       ctx.hasGoogleWorkspace,

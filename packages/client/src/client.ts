@@ -2542,12 +2542,21 @@ export class HubClient {
   }
 
   /**
-   * Removes one of the caller's own bots and archives every conversation with it, members'
-   * included. Hub owner only; no recent sign-in is asked for (no `bot.*` method is in the
-   * Hub's `STEP_UP_METHODS`).
+   * Removes one of the caller's own bots and deletes every conversation with it, members'
+   * included. Refuses the caller's current primary bot until another bot is set as primary.
    */
   botDelete(botId: BotId): Promise<ResultOf<typeof ClientToHub, "bot.delete">> {
     return this.#request("bot.delete", { botId });
+  }
+
+  /**
+   * Transfers the caller's primary-bot designation to another private bot they own.
+   * Requires an active signed-in session.
+   */
+  botSetPrimary(
+    botId: BotId,
+  ): Promise<ResultOf<typeof ClientToHub, "bot.setPrimary">> {
+    return this.#request("bot.setPrimary", { botId });
   }
 
   /** Picks the model one of the caller's bots runs on. Bot owner only. */

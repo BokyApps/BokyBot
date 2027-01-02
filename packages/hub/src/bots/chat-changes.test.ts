@@ -507,7 +507,7 @@ describe("OB-68: only the owner's own chat run gets the exemption", () => {
     });
   });
 
-  test("a member's run is not offered update_bot and changes nothing", async () => {
+  test("a member's primary bot cannot touch the owner's bots, and a member's non-primary bot is not offered update_bot", async () => {
     const h = setup([
       reply({
         toolCalls: [
@@ -516,16 +516,44 @@ describe("OB-68: only the owner's own chat run gets the exemption", () => {
       }),
       reply({ text: "done" }),
     ]);
+    // Member's own primary bot gets update_bot for their own account, but fails closed on Alice's Coder.
     const { run } = await h.ask(h.bob);
     expect(run.status).toBe("succeeded");
     expect(h.storage.approvals.list(h.bob.user.id)).toHaveLength(0);
-    expect(h.llm.requests[0]?.tools?.map((t) => t.name) ?? []).not.toContain(
+    expect(h.storage.bots.get(h.alice.user.id, h.coder.id)?.name).toBe("Coder");
+
+    // Member's non-primary bot is not offered update_bot at all.
+    const h2 = setup([reply({ text: "done" })]);
+    const secBot = h2.storage.bots.create(h2.bob.user.id, {
+      id: newId("bot"),
+      name: "BobHelper",
+      avatar: "preset:default",
+      instructions: "Help Bob.",
+      tools: ["files_list"],
+      skills: [],
+      allowedDevices: [],
+      visibility: "personal",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const secConv = h2.storage.conversations.create(h2.bob.user.id, {
+      id: newId("conversation"),
+      botId: secBot.id,
+      title: "BobHelper",
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    await h2.ask({
+      ...h2.bob,
+      bot: secBot,
+      conversation: secConv,
+    });
+    expect(h2.llm.requests[0]?.tools?.map((t) => t.name) ?? []).not.toContain(
       "update_bot",
     );
-    expect(h.storage.bots.get(h.alice.user.id, h.coder.id)?.name).toBe("Coder");
   });
 
-  test("a routine's run is refused even when update_bot is frozen into its tools", async () => {
+  test("a routine's run is never offered update_bot and changes nothing even when frozen into its tools", async () => {
     const h = setup([
       reply({
         toolCalls: [
@@ -534,8 +562,8 @@ describe("OB-68: only the owner's own chat run gets the exemption", () => {
       }),
       reply({ text: "done" }),
     ]);
-    // A routine freezes the bot's stored tools; store it so the run really reaches the
-    // tool's own unattended guard rather than an "unknown tool" refusal.
+    // Even if update_bot is stored in the bot's tools and passed to a routine run,
+    // prepareRunTools strips authoring tools on unattended/routine runs fail-closed.
     h.storage.bots.update(h.alice.user.id, h.alice.bot.id, {
       tools: ["files_list", "web_fetch", "update_bot"],
     });
@@ -544,12 +572,10 @@ describe("OB-68: only the owner's own chat run gets the exemption", () => {
       tools: ["update_bot", "files_list", "web_fetch"],
     });
     expect(run.status).toBe("succeeded");
+    expect(h.llm.requests[0]?.tools?.map((t) => t.name) ?? []).not.toContain(
+      "update_bot",
+    );
     expect(h.storage.bots.get(h.alice.user.id, h.coder.id)?.name).toBe("Coder");
     expect(h.storage.approvals.list(h.alice.user.id)).toHaveLength(0);
-    expect(
-      h.storage.traceSteps
-        .listForRun(h.alice.user.id, run.id)
-        .some((s) => s.kind === "tool_result" && s.status === "error"),
-    ).toBe(true);
   });
 });

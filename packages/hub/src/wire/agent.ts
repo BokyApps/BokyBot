@@ -1183,6 +1183,7 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
     gitAccounts: { get: (userId, id) => gitRepos.getAccount(userId, id) },
     onBotReposChange: (userId, botId, current, removed) =>
       gitRepos.onBotReposChange(userId, botId, current, removed),
+    hasGroupGateway: (userId, botId) => gateways.hasGroupGateway(userId, botId),
     now,
   });
 

@@ -236,6 +236,15 @@ export function botsRepo(
   const qDelete = db.query<void, [string, string]>(
     "DELETE FROM bots WHERE id = ? AND user_id = ?",
   );
+  const qPrimary = db.query<BotRow, [string]>(
+    `SELECT id, user_id, name, avatar, instructions, personality, model, model_preset_id, tools, skills, allowed_devices, repos, visibility, shared_with, created_at, updated_at, archived_at, owner_read_since, shared_memory, safety_preset, sandbox, sandbox_migrated, untrusted_model_ack, is_primary, reasoning_effort, capabilities, brain, backup_brain, proactive, shared_devices, allow_subtask_models, allow_other_brains FROM bots WHERE user_id = ? AND is_primary = 1 AND archived_at IS NULL LIMIT 1`,
+  );
+  const qClearPrimary = db.query<void, [number, string]>(
+    "UPDATE bots SET is_primary = NULL, updated_at = ? WHERE user_id = ? AND is_primary = 1",
+  );
+  const qMarkPrimary = db.query<void, [number, string, string]>(
+    "UPDATE bots SET is_primary = 1, updated_at = ? WHERE id = ? AND user_id = ? AND archived_at IS NULL",
+  );
   const qOrder = db.query<{ bot_id: string }, [string]>(
     "SELECT bot_id FROM bot_order WHERE user_id = ? ORDER BY position",
   );
@@ -380,6 +389,39 @@ export function botsRepo(
 
     delete(userId: UserId, id: BotId): boolean {
       return qDelete.run(id, userId).changes > 0;
+    },
+
+    getPrimary(userId: UserId): Bot | null {
+      const row = qPrimary.get(userId);
+      return row ? fromRow(row) : null;
+    },
+
+    /**
+     * Atomically transfers the per-user primary designation (`is_primary = 1`) to `id`.
+     * Clears the previous primary row first so the unique partial index `idx_bots_primary`
+     * is never violated. Returns `null` if `id` does not exist, belongs to another user,
+     * or is archived.
+     */
+    setPrimary(
+      userId: UserId,
+      id: BotId,
+    ): { previous: Bot | null; current: Bot } | null {
+      return atomically(db, () => {
+        const target = get(userId, id);
+        if (!target || target.archivedAt !== undefined) return null;
+        const prevRow = qPrimary.get(userId);
+        const prevId = prevRow ? (prevRow.id as BotId) : null;
+        if (prevId === id) {
+          return { previous: null, current: target };
+        }
+        const at = now();
+        qClearPrimary.run(at, userId);
+        qMarkPrimary.run(at, id, userId);
+        const previous = prevId ? get(userId, prevId) : null;
+        const current = get(userId, id);
+        if (!current) return null;
+        return { previous, current };
+      });
     },
 
     order(userId: UserId): BotId[] {
