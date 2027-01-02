@@ -120,6 +120,12 @@ export interface CallToAuthorize {
   emailRun?: boolean;
   /** OB-68: `trusted` if only config-read taint; `review` if outside taint. */
   botConfigChange?: "trusted" | "review";
+  /**
+   * True when the Hub verified this call executes strictly inside the caller's own
+   * isolated `(userId, botId)` sandbox (zero host mounts, no paired device host access).
+   * Grants YOLO auto-approval for owner requests while keeping all non-owner clamps.
+   */
+  inOwnSandbox?: boolean;
   /** INV-13: binds approval to this exact call. */
   callId: ToolCallId;
   signal: AbortSignal;

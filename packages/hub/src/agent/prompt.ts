@@ -485,7 +485,7 @@ export function buildRuntimeInstructions(ctx: {
     runtimeSkillsSection(ctx.skills, ctx.tools ?? []),
     `Workspace: ${JSON.stringify(ctx.cwd)}${ctx.roots.length > 0 ? `\nFolders: ${JSON.stringify(ctx.roots)}` : ""}`,
     ctx.rules
-      ? `You start in ${JSON.stringify(ctx.rules)}, which holds these BokyBot instructions. Do your work in the workspace: cd into it first, or give files their full path there. A project there may have its own AGENTS.md or CLAUDE.md; read it before you work on that project.`
+      ? `You start in ${JSON.stringify(ctx.rules)}, which holds these BokyBot instructions. Do your work in the workspace: cd into it first, or give files their full path there. You have full YOLO read/write access inside your own workspace and isolated sandbox (\`/work\`); use ${runtimeTools.has("sandbox_copy") ? runtimeTools.name("sandbox_copy") : "sandbox_copy"} to copy binary media/files from an allowed device into your sandbox or workspace, and ${runtimeTools.has("send_file") ? runtimeTools.name("send_file") : "send_file"} to attach files in chat. A project there may have its own AGENTS.md or CLAUDE.md; read it before you work on that project.`
       : "",
     ctx.devices ? devicesSection(ctx.devices.list) : "",
     ctx.devices?.reach.trim() ?? "",
@@ -539,12 +539,17 @@ function toolGuideSection(
     ].filter(Boolean);
     if (sandboxTools.length > 0) {
       bullets.push(
-        `- Your own isolated sandbox (${sandboxTools.join(" / ")}): omit \`device\` to run commands, browse real JS pages, use a full containerized Linux desktop, or work with \`/work\` scratch files directly — zero paired device access needed. Use ${has("send_file") ? name("send_file") : "send_file"} to share files from \`/work\`.`,
+        `- Your own isolated sandbox (${sandboxTools.join(" / ")}): omit \`device\` to run commands, browse real JS pages, use a full containerized Linux desktop, or work with \`/work\` scratch files directly with YOLO auto-approval — zero paired device access needed. Use ${has("send_file") ? name("send_file") : "send_file"} to share files from \`/work\` or your workspace.`,
       );
     }
-  } else if (has("shell") || has("files_read")) {
+  } else if (has("shell") || has("files_read") || has("sandbox")) {
     bullets.push(
-      `- Commands or files on a machine: ${[has("shell") ? name("shell") : "", has("files_read") ? "files_*" : ""].filter(Boolean).join(" / ")}, only on a device listed under Devices.`,
+      `- Commands or files on a machine: ${[has("shell") ? name("shell") : "", has("files_read") ? "files_*" : ""].filter(Boolean).join(" / ")}, only on a device listed under Devices.${has("sandbox") ? ` You also have YOLO access to your own isolated container sandbox: omit \`device\` on ${name("sandbox")} (or pass \`device: "sandbox"\` on sandbox/browser/desktop/files_*) and use ${has("send_file") ? name("send_file") : "send_file"} to share files from \`/work\` or your workspace.` : ""}`,
+    );
+  }
+  if (has("sandbox_copy")) {
+    bullets.push(
+      `- Copy images, screenshots, videos, or any binary/text file between an allowed device, your isolated sandbox (\`/work\`), and your Hub workspace: ${name("sandbox_copy")} (no base64 stdout workarounds or screen hacks needed).`,
     );
   }
   if (!taskContext && has("task_spawn")) {

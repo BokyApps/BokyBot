@@ -285,11 +285,17 @@ import {
   SubscriptionUsage,
 } from "./runtimes.ts";
 import {
+  FileReadChunkParams,
+  FileReadChunkResult,
+  FileWriteChunkParams,
+  FileWriteChunkResult,
   SandboxHostStatus,
   SandboxReadChunkParams,
   SandboxReadChunkResult,
   SandboxStatParams,
   SandboxStatResult,
+  SandboxWriteChunkParams,
+  SandboxWriteChunkResult,
   ToolCallSandbox,
 } from "./sandbox-files.ts";
 import {
@@ -875,6 +881,24 @@ export const HubToNode = {
    * Strictly confined node-side to the bot's own `(userId, botId)` scratch folder.
    */
   "sandbox.readChunk": request(SandboxReadChunkParams, SandboxReadChunkResult),
+  /**
+   * Signed Hub→Node chunked scratch file write for `sandbox_copy` on a Sandbox Runtime Host.
+   * Strictly confined node-side to the bot's own `(userId, botId)` scratch folder.
+   */
+  "sandbox.writeChunk": request(
+    SandboxWriteChunkParams,
+    SandboxWriteChunkResult,
+  ),
+  /**
+   * Signed Hub→Node binary-safe chunked file read from an allowed device for `sandbox_copy`.
+   * Enforces protected paths, optional sandbox confinement, and O_NOFOLLOW descriptor checks.
+   */
+  "file.readChunk": request(FileReadChunkParams, FileReadChunkResult),
+  /**
+   * Signed Hub→Node binary-safe chunked file write to an allowed device for `sandbox_copy`.
+   * Enforces protected paths, optional sandbox confinement, and O_NOFOLLOW descriptor checks.
+   */
+  "file.writeChunk": request(FileWriteChunkParams, FileWriteChunkResult),
   /**
    * NU-01: replace this node's binary with the Hub's build named `targetName`, whose digest is
    * `sha256`. Signed by the Hub key the node pinned, over `nodeUpdateSigningInput` with this

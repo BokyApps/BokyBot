@@ -18,6 +18,7 @@ import {
   seedTenant,
   T0,
 } from "../../testing/storage/testing.ts";
+import { sandboxCopyDef } from "../files/copy.ts";
 import { sendFileDef } from "../files/send.ts";
 import { deviceFactsTool } from "../memory/device-facts.ts";
 import {
@@ -415,6 +416,7 @@ const HUB_TOOLS = new Set([
     wikiIngestDef,
     wikiDeleteDef,
     sendFileDef,
+    sandboxCopyDef,
     taskSpawnDef,
     taskListDef,
     taskInspectDef,

@@ -136,6 +136,8 @@ export async function runtimeApprovalPolicy(
   denied: boolean;
   readInsideRoots: boolean;
   ownFiles: boolean;
+  /** True only when every resolved path stays strictly inside `folders.workspace` (read/write). */
+  inOwnWorkspace?: true;
   risk: Risk;
   /**
    * Set when a read touches this run's screenshots. They are untrusted `"screen"` data, so such
@@ -272,10 +274,12 @@ export async function runtimeApprovalPolicy(
         ...(touchesMedia ? { runMedia: "mixed" } : {}),
       };
     let scoped = true;
+    let workspaceOnly = ownReal !== undefined;
     for (const path of paths) {
       if (host) {
         if (path.startsWith("~") || path.includes("$")) {
           scoped = false;
+          workspaceOnly = false;
           onlyMedia = false;
           continue;
         }
@@ -287,10 +291,20 @@ export async function runtimeApprovalPolicy(
           (edit && (isRules(lexical) || isRules(real)))
         )
           return denyResult;
-        if (isMedia(real)) touchesMedia = true;
-        else {
+        if (isMedia(real)) {
+          touchesMedia = true;
+          workspaceOnly = false;
+        } else {
           onlyMedia = false;
           if (!roots.some((r) => inside(real, r))) scoped = false;
+          if (
+            ownReal === undefined ||
+            !inside(real, ownReal) ||
+            isRules(lexical) ||
+            isRules(real)
+          ) {
+            workspaceOnly = false;
+          }
         }
         continue;
       }
@@ -306,6 +320,7 @@ export async function runtimeApprovalPolicy(
         return denyResult;
       if (isMedia(real)) {
         touchesMedia = true;
+        workspaceOnly = false;
         continue;
       }
       onlyMedia = false;
@@ -313,14 +328,27 @@ export async function runtimeApprovalPolicy(
         if (edit) return denyResult;
         scoped = false;
       }
+      if (
+        ownReal === undefined ||
+        !inside(real, ownReal) ||
+        isRules(lexical) ||
+        isRules(real)
+      ) {
+        workspaceOnly = false;
+      }
     }
     const ownFiles =
       !touchesMedia &&
+      ((read && scoped) || (edit && req.risk === "write" && scoped));
+    const inOwnWorkspace =
+      !touchesMedia &&
+      workspaceOnly &&
       ((read && scoped) || (edit && req.risk === "write" && scoped));
     return {
       denied: false,
       readInsideRoots: read && scoped,
       ownFiles,
+      ...(inOwnWorkspace ? { inOwnWorkspace: true as const } : {}),
       risk,
       ...(touchesMedia ? { runMedia: onlyMedia ? "only" : "mixed" } : {}),
     };

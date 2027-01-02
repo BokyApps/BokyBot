@@ -748,6 +748,7 @@ export function createApprovals(options: ApprovalsOptions) {
       ...(device ? { deviceOwnerId: device.userId } : {}),
       ownerRequest,
       tool: call.tool.name,
+      ...(call.inOwnSandbox === true ? { inOwnSandbox: true } : {}),
     });
     const mode: ApprovalMode =
       crossUser || bot.userId !== call.userId || roomRun

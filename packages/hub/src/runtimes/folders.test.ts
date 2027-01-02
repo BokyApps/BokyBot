@@ -222,4 +222,24 @@ describe("folders send_file may read from (OB-31)", () => {
       ),
     ).toBeNull();
   });
+
+  test("a host-mode owner bot can send from its own Hub workspace even when Hub device is not in allowedDevices, while members cannot", () => {
+    const workspace = (id: string) => `/data/bots/${id}/workspace`;
+    const hostBot = {
+      id: "bot_scorsese" as Bot["id"],
+      userId: OWNER,
+      allowedDevices: ["dev_asus" as DeviceId] as Bot["allowedDevices"],
+      sandbox: { mode: "host" } as Bot["sandbox"],
+    };
+    expect(
+      hubSendFolders({ ...hub(), ownerId: OWNER, workspace }, OWNER, hostBot),
+    ).toEqual({
+      cwd: "/data/bots/bot_scorsese/workspace",
+      roots: ["/data/bots/bot_scorsese/workspace"],
+      workspace: "/data/bots/bot_scorsese/workspace",
+    });
+    expect(
+      hubSendFolders({ ...hub(), ownerId: OWNER, workspace }, MEMBER, hostBot),
+    ).toBeNull();
+  });
 });

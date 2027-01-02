@@ -241,6 +241,9 @@ means the provider's own default. The conversation's title is in the chat list.
 - A bot asked for a file uses `send_file`; the answer carries a file card with its name, size
   and a Download link, for any type up to the Hub's file cap. Images, audio and video keep
   their preview or player. HTML is served as a download and never runs on the Hub's page.
+  Every bot (Sandboxed, Folders, or Full access) can send files from its Hub workspace or its
+  isolated sandbox `/work`, and can copy media/files from an allowed device into its sandbox
+  or workspace with `sandbox_copy` first.
 - Tool screenshots and generated media appear inline from the Hub's attachment store, not
   scraped out of tool text.
 

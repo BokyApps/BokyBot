@@ -163,4 +163,115 @@ describe("createSandboxFileHandlers (signed scratch bridge)", () => {
       }),
     ).rejects.toMatchObject({ code: ErrorCode.Forbidden });
   });
+
+  test("writeChunk streams binary chunks inside (userId, botId) scratch, isolates bots/users, and blocks traversal/symlinks/out-of-order writes", async () => {
+    const handlers = createSandboxFileHandlers({
+      home,
+      protectedPaths: [hostSecretDir],
+    });
+    const sandboxA: ToolCallSandbox = {
+      bot: bot1,
+      user: userA,
+      roots: [{ path: hostSecretDir, ro: false }],
+      isolated: true,
+    };
+    const sandboxB: ToolCallSandbox = {
+      bot: bot1,
+      user: userB,
+      roots: [],
+      isolated: true,
+    };
+
+    // Binary PNG-like payload spanning multiple chunks.
+    const payload = new Uint8Array(64 * 1024 + 137);
+    payload.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    for (let i = 8; i < payload.length; i++) payload[i] = (i * 31) & 0xff;
+
+    const mid = 32 * 1024;
+    const w1 = await handlers.writeChunk({
+      sandbox: sandboxA,
+      relPath: "/work/media/frame.png",
+      offset: 0,
+      data: Buffer.from(payload.subarray(0, mid)).toString("base64"),
+    });
+    expect(w1).toEqual({
+      relPath: "media/frame.png",
+      written: mid,
+      size: mid,
+    });
+    const w2 = await handlers.writeChunk({
+      sandbox: sandboxA,
+      relPath: "media/frame.png",
+      offset: mid,
+      data: Buffer.from(payload.subarray(mid)).toString("base64"),
+    });
+    expect(w2).toEqual({
+      relPath: "media/frame.png",
+      written: payload.length - mid,
+      size: payload.length,
+    });
+
+    // Read back and verify bit-for-bit equality.
+    const r = await handlers.readChunk({
+      sandbox: sandboxA,
+      relPath: "media/frame.png",
+      offset: 0,
+      length: payload.length,
+    });
+    expect(r.eof).toBe(true);
+    expect(new Uint8Array(Buffer.from(r.data, "base64"))).toEqual(payload);
+
+    // User B cannot read User A's written file.
+    await expect(
+      handlers.readChunk({
+        sandbox: sandboxB,
+        relPath: "media/frame.png",
+        offset: 0,
+        length: 64,
+      }),
+    ).rejects.toMatchObject({ code: ErrorCode.Forbidden });
+
+    // Out-of-order offset is rejected.
+    await expect(
+      handlers.writeChunk({
+        sandbox: sandboxA,
+        relPath: "media/frame.png",
+        offset: 10,
+        data: Buffer.from("abc").toString("base64"),
+      }),
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+
+    // Path traversal and absolute host paths are rejected.
+    await expect(
+      handlers.writeChunk({
+        sandbox: sandboxA,
+        relPath: "../escape.bin",
+        offset: 0,
+        data: Buffer.from("bad").toString("base64"),
+      }),
+    ).rejects.toMatchObject({ code: ErrorCode.Forbidden });
+    await expect(
+      handlers.writeChunk({
+        sandbox: sandboxA,
+        relPath: join(hostSecretDir, "overwrite.txt"),
+        offset: 0,
+        data: Buffer.from("bad").toString("base64"),
+      }),
+    ).rejects.toMatchObject({ code: ErrorCode.Forbidden });
+
+    // Symlink target inside scratch is rejected.
+    const scratchA = await scratchDirFor(sandboxA);
+    await symlink(
+      join(hostSecretDir, "secret.txt"),
+      join(scratchA, "link-out.txt"),
+    );
+    await expect(
+      handlers.writeChunk({
+        sandbox: sandboxA,
+        relPath: "link-out.txt",
+        offset: 0,
+        data: Buffer.from("bad").toString("base64"),
+      }),
+    ).rejects.toMatchObject({ code: ErrorCode.Forbidden });
+  });
 });

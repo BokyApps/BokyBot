@@ -227,4 +227,78 @@ describe("OB-31 send_file", () => {
     expect(out.status).toBe("error");
     expect(saved).toEqual([]);
   });
+
+  test("host-mode bots can deliver binary files from their isolated sandbox /work via sandboxFiles bridge without workspace block", async () => {
+    const pngBytes = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 42,
+    ]);
+    const saved: { name: string; bytes: Uint8Array }[] = [];
+    const hostBot = {
+      id: "bot_scorsese" as Bot["id"],
+      userId: "usr_owner" as UserId,
+      visibility: "personal" as const,
+      allowedDevices: ["dev_asus" as never],
+      sandbox: { mode: "host" as const },
+    } as unknown as Bot;
+
+    const tool = sendFileTool({
+      folders: async () => null,
+      sandboxFiles: {
+        async stat(userId, bot, paths) {
+          expect(userId).toBe(hostBot.userId);
+          expect(bot.id).toBe(hostBot.id);
+          expect(paths).toEqual(["/work/avatar.png"]);
+          return {
+            files: [
+              {
+                relPath: "avatar.png",
+                name: "avatar.png",
+                size: pngBytes.byteLength,
+                mtimeMs: 1_790_000_000_000,
+              },
+            ],
+            folderSeen: false,
+            refusals: [],
+          };
+        },
+        readStream() {
+          return new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(pngBytes);
+              controller.close();
+            },
+          });
+        },
+      },
+      attachments: {
+        async saveFile(_u, _c, file) {
+          const chunks: Uint8Array[] = [];
+          const reader = file.source.getReader();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) chunks.push(value);
+          }
+          saved.push({ name: file.name, bytes: Buffer.concat(chunks) });
+          return {
+            id: "att_avatar" as never,
+            mediaType: "image/png",
+            size: file.size,
+            name: file.name,
+          };
+        },
+      },
+      maxBytes: 1024 * 1024,
+    });
+
+    const out = await tool.run(
+      { paths: ["/work/avatar.png"] },
+      { ...ctx(), userId: hostBot.userId, bot: hostBot },
+    );
+    expect(out.status).toBe("ok");
+    expect(out.attachments).toHaveLength(1);
+    expect(saved).toHaveLength(1);
+    expect(saved[0]?.name).toBe("avatar.png");
+    expect(new Uint8Array(saved[0]?.bytes ?? [])).toEqual(pngBytes);
+  });
 });

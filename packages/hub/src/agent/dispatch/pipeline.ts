@@ -765,10 +765,37 @@ export function createToolExecutionPipeline(
     }
 
     let deviceId: DeviceId | undefined;
+    let explicitSandboxTarget = false;
     if (spec.targetable && device !== undefined) {
       const id = ctx.directory.resolve(device);
-      if (!id) return deny("unknown_device", "no device by that name");
-      deviceId = id;
+      if (id) {
+        deviceId = id;
+      } else if (
+        device.trim().toLowerCase() === "sandbox" &&
+        SANDBOX_LINKED_TOOLS.has(spec.name) &&
+        ctx.resolveSandboxHost !== undefined
+      ) {
+        explicitSandboxTarget = true;
+      } else {
+        return deny("unknown_device", "no device by that name");
+      }
+    }
+
+    let hubApprovalDeviceId: DeviceId | undefined;
+    if (!spec.targetable && hubTool?.approvalDevice) {
+      let targetHandle: string | undefined;
+      try {
+        targetHandle = hubTool.approvalDevice(valid.args, {
+          userId,
+          bot: liveBot(),
+        });
+      } catch {
+        targetHandle = undefined;
+      }
+      if (targetHandle !== undefined) {
+        const resolved = ctx.directory.resolve(targetHandle);
+        if (resolved) hubApprovalDeviceId = resolved;
+      }
     }
 
     const guiBatchPreview =
@@ -806,12 +833,19 @@ export function createToolExecutionPipeline(
     const hasReachableDefault =
       effectiveDefaultDeviceId !== undefined &&
       reaches(liveAllowedDevices(), effectiveDefaultDeviceId);
+    const wantsIsolatedSandboxTool =
+      spec.name === "sandbox" &&
+      deviceId === undefined &&
+      valid.args.cwd === undefined &&
+      valid.args.mounts === undefined &&
+      ctx.resolveSandboxHost !== undefined;
     const wantsSandboxHost =
       spec.targetable &&
       SANDBOX_LINKED_TOOLS.has(spec.name) &&
-      deviceId === undefined &&
-      botIsSandboxed &&
-      ctx.resolveSandboxHost !== undefined;
+      ctx.resolveSandboxHost !== undefined &&
+      (explicitSandboxTarget ||
+        (deviceId === undefined &&
+          (botIsSandboxed || wantsIsolatedSandboxTool)));
 
     let useSandboxHost = false;
     let resolvedSandboxHost:
@@ -825,7 +859,7 @@ export function createToolExecutionPipeline(
       if (host.ok) {
         useSandboxHost = true;
         resolvedSandboxHost = host;
-      } else if (!hasReachableDefault) {
+      } else if (explicitSandboxTarget || !hasReachableDefault) {
         return deny(host.code, host.message, {
           kind: "tool.refused",
           argsHash,
@@ -833,12 +867,13 @@ export function createToolExecutionPipeline(
       }
     }
 
-    // Hub tools and Sandbox Host calls never pass a host device id to approvals so
-    // device-scoped policies cannot loosen them and host device ids never leak (SEC-14).
+    // Hub tools (except those declaring an `approvalDevice`) and Sandbox Host calls never pass
+    // a host device id to approvals so device-scoped policies cannot loosen them and host device
+    // ids never leak (SEC-14).
     const policyDeviceId =
       spec.targetable && !useSandboxHost
         ? (deviceId ?? effectiveDefaultDeviceId)
-        : undefined;
+        : hubApprovalDeviceId;
 
     // H3: Once a shared bot has read the caller's private wiki in this turn, block
     // writing or running commands on another user's device and block external egress
@@ -853,9 +888,10 @@ export function createToolExecutionPipeline(
         spec.name === "sandbox" ||
         spec.name === "shell" ||
         spec.name === "files_write" ||
-        spec.name === "files_edit";
+        spec.name === "files_edit" ||
+        (spec.name === "sandbox_copy" && risk !== "read");
       const foreignDeviceExfil =
-        spec.targetable &&
+        (spec.targetable || hubApprovalDeviceId !== undefined) &&
         policyDeviceId !== undefined &&
         storage.devices?.get(userId, policyDeviceId)?.userId !== userId &&
         (risk !== "read" ||
@@ -892,7 +928,7 @@ export function createToolExecutionPipeline(
     // first, activate immediately on approval, and then continue into Stage 2 tool policy.
     if (
       depth === 0 &&
-      spec.targetable &&
+      (spec.targetable || hubApprovalDeviceId !== undefined) &&
       policyDeviceId !== undefined &&
       ctx.access?.jitEligible &&
       ctx.requestPermission &&
@@ -1082,6 +1118,7 @@ export function createToolExecutionPipeline(
           ...(!askPerson && declaredRisk !== risk ? { declaredRisk } : {}),
           tainted: state.tainted,
           ...(botConfigChange ? { botConfigChange } : {}),
+          ...(useSandboxHost ? { inOwnSandbox: true } : {}),
           ...(effectiveSummary !== undefined
             ? { summary: effectiveSummary }
             : {}),

@@ -406,6 +406,61 @@ const samples: Record<
         eof: true,
       },
     },
+    "sandbox.writeChunk": {
+      params: {
+        deviceId: f.ids.vm,
+        sandbox: {
+          bot: f.ids.boss,
+          user: f.ids.owner,
+          roots: [],
+          isolated: true,
+        },
+        relPath: "clip.png",
+        offset: 0,
+        data: "SGVsbG8=",
+        nonce: hello.nonce,
+        expiresAt: 1_791_000_041_000,
+        sig: SIG,
+      },
+      result: {
+        relPath: "clip.png",
+        written: 5,
+        size: 5,
+      },
+    },
+    "file.readChunk": {
+      params: {
+        deviceId: f.ids.vm,
+        path: "/home/boky/Pictures/still.png",
+        offset: 0,
+        length: 1024,
+        nonce: hello.nonce,
+        expiresAt: 1_791_000_041_000,
+        sig: SIG,
+      },
+      result: {
+        data: "SGVsbG8=",
+        size: 5,
+        eof: true,
+        name: "still.png",
+      },
+    },
+    "file.writeChunk": {
+      params: {
+        deviceId: f.ids.vm,
+        path: "/home/boky/Pictures/out.png",
+        offset: 0,
+        data: "SGVsbG8=",
+        nonce: hello.nonce,
+        expiresAt: 1_791_000_041_000,
+        sig: SIG,
+      },
+      result: {
+        path: "/home/boky/Pictures/out.png",
+        written: 5,
+        size: 5,
+      },
+    },
     "tool.call": {
       params: { ...toolCall, sig: SIG },
       result: { accepted: true },

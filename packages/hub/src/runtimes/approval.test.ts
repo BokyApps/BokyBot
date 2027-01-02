@@ -520,3 +520,73 @@ test("run-media: this run's screenshots are readable but never own files, writab
   expect(sandbox.readOnly).toEqual([runMedia]);
   expect(sandbox.denyWrite).toContain(runMedia);
 });
+
+test("inOwnWorkspace is true only for reads/writes strictly inside the bot's own workspace, never rules or external folders", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "boky-own-ws-"));
+  try {
+    const dataDir = join(dir, "data");
+    const botDir = join(dataDir, "bots", "bot_scorsese");
+    const workspace = join(botDir, "workspace");
+    const rules = join(botDir, "rules", "usr_1");
+    const external = join(dir, "outside");
+    await mkdir(workspace, { recursive: true });
+    await mkdir(rules, { recursive: true });
+    await mkdir(external, { recursive: true });
+
+    const insideWrite = await runtimeApprovalPolicy(
+      {
+        tool: "Write",
+        risk: "write",
+        args: { file_path: join(workspace, "avatar.png"), content: "x" },
+      },
+      {
+        cwd: rules,
+        roots: [workspace],
+        workspace,
+        rules,
+        dataDir,
+        hostAccess: true,
+      },
+    );
+    expect(insideWrite.denied).toBe(false);
+    expect(insideWrite.inOwnWorkspace).toBe(true);
+
+    const rulesWrite = await runtimeApprovalPolicy(
+      {
+        tool: "Write",
+        risk: "write",
+        args: { file_path: join(rules, "CLAUDE.md"), content: "x" },
+      },
+      {
+        cwd: rules,
+        roots: [workspace],
+        workspace,
+        rules,
+        dataDir,
+        hostAccess: true,
+      },
+    );
+    expect(rulesWrite.denied).toBe(true);
+    expect(rulesWrite.inOwnWorkspace).toBeUndefined();
+
+    const outsideWrite = await runtimeApprovalPolicy(
+      {
+        tool: "Write",
+        risk: "write",
+        args: { file_path: join(external, "file.txt"), content: "x" },
+      },
+      {
+        cwd: rules,
+        roots: [workspace],
+        workspace,
+        rules,
+        dataDir,
+        hostAccess: true,
+      },
+    );
+    expect(outsideWrite.denied).toBe(false);
+    expect(outsideWrite.inOwnWorkspace).toBeUndefined();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -467,3 +467,350 @@ export async function readScratchFileBounded(params: {
     await handle.close();
   }
 }
+
+export type ScratchReadStreamResult =
+  | {
+      ok: true;
+      relPath: string;
+      name: string;
+      size: number;
+      stream: ReadableStream<Uint8Array>;
+    }
+  | {
+      ok: false;
+      code:
+        | "invalid_path"
+        | "path_outside_sandbox"
+        | "not_found"
+        | "file_too_large"
+        | "scratch_read_failed";
+      message: string;
+    };
+
+export type ScratchWriteStreamResult =
+  | { ok: true; relPath: string; absPath: string; size: number }
+  | {
+      ok: false;
+      code:
+        | "invalid_path"
+        | "path_outside_sandbox"
+        | "response_too_large"
+        | "scratch_write_failed";
+      message: string;
+    };
+
+const STREAM_CHUNK = 256 * 1024;
+
+/**
+ * Streams a binary payload safely into a regular file strictly inside `rootDir`
+ * with bounded size enforcement, `O_NOFOLLOW`, confined parent directories, and atomic rename.
+ */
+export async function writeScratchStream(params: {
+  rootDir: string;
+  relPath: string;
+  source: ReadableStream<Uint8Array>;
+  maxBytes: number;
+  signal?: AbortSignal | undefined;
+}): Promise<ScratchWriteStreamResult> {
+  const checked = validateScratchPath(params.relPath);
+  if (!checked.ok) return checked;
+
+  let rootReal: string;
+  try {
+    await mkdir(params.rootDir, { recursive: true, mode: 0o700 });
+    rootReal = await realpath(params.rootDir);
+  } catch {
+    return {
+      ok: false,
+      code: "scratch_write_failed",
+      message: "could not prepare bot scratch folder",
+    };
+  }
+
+  const parentSegments = checked.segments.slice(0, -1);
+  const fileName = checked.segments[checked.segments.length - 1] ?? "";
+  let parentDir: string;
+  try {
+    const parent = await ensureConfinedParent(rootReal, parentSegments, true);
+    if (!parent.ok) {
+      return {
+        ok: false,
+        code:
+          parent.code === "not_found" ? "scratch_write_failed" : parent.code,
+        message: parent.message,
+      };
+    }
+    parentDir = parent.dirPath;
+  } catch {
+    return {
+      ok: false,
+      code: "scratch_write_failed",
+      message: "could not create scratch subdirectory",
+    };
+  }
+
+  const targetPath = join(parentDir, fileName);
+  try {
+    const existing = await lstat(targetPath);
+    if (existing.isSymbolicLink() || existing.isDirectory()) {
+      return {
+        ok: false,
+        code: "path_outside_sandbox",
+        message: "cannot overwrite a symlink or directory in scratch",
+      };
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      return {
+        ok: false,
+        code: "scratch_write_failed",
+        message: "could not inspect target path in scratch",
+      };
+    }
+  }
+
+  const tmpPath = join(parentDir, `.tmp-${randomUUID()}`);
+  let createdTmp = false;
+  let total = 0;
+  const reader = params.source.getReader();
+  try {
+    const flags =
+      constants.O_WRONLY |
+      constants.O_CREAT |
+      constants.O_EXCL |
+      constants.O_NOFOLLOW;
+    const handle = await open(tmpPath, flags, 0o600);
+    createdTmp = true;
+    try {
+      for (;;) {
+        if (params.signal?.aborted) {
+          return {
+            ok: false,
+            code: "scratch_write_failed",
+            message: "transfer cancelled",
+          };
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        if (total + value.byteLength > params.maxBytes) {
+          return {
+            ok: false,
+            code: "response_too_large",
+            message: `file exceeds the ${params.maxBytes}-byte limit`,
+          };
+        }
+        let offset = 0;
+        while (offset < value.byteLength) {
+          const { bytesWritten } = await handle.write(
+            value,
+            offset,
+            value.byteLength - offset,
+          );
+          if (bytesWritten <= 0) {
+            throw new Error("short write");
+          }
+          offset += bytesWritten;
+        }
+        total += value.byteLength;
+      }
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+
+    const verifiedParent = await realpath(parentDir);
+    if (!insideRoot(verifiedParent, rootReal)) {
+      return {
+        ok: false,
+        code: "path_outside_sandbox",
+        message: "scratch parent escaped confinement before commit",
+      };
+    }
+    const targetAfter = await lstat(targetPath).catch((err) =>
+      (err as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined,
+    );
+    if (
+      targetAfter === undefined ||
+      (targetAfter !== null &&
+        (targetAfter.isSymbolicLink() || targetAfter.isDirectory()))
+    ) {
+      return {
+        ok: false,
+        code: "path_outside_sandbox",
+        message: "target path cannot be replaced safely",
+      };
+    }
+
+    await rename(tmpPath, targetPath);
+    createdTmp = false;
+    return {
+      ok: true,
+      relPath: checked.relPath,
+      absPath: targetPath,
+      size: total,
+    };
+  } catch {
+    return {
+      ok: false,
+      code: "scratch_write_failed",
+      message: "failed to write file to scratch folder",
+    };
+  } finally {
+    reader.releaseLock();
+    if (createdTmp) {
+      await unlink(tmpPath).catch(() => {});
+    }
+  }
+}
+
+/**
+ * Opens a bounded regular file strictly inside `rootDir` as a `ReadableStream`.
+ * Refuses symlinks (`O_NOFOLLOW`), non-regular files, and files exceeding `maxBytes`.
+ */
+export async function openScratchReadStream(params: {
+  rootDir: string;
+  relPath: string;
+  maxBytes: number;
+}): Promise<ScratchReadStreamResult> {
+  const checked = validateScratchPath(params.relPath);
+  if (!checked.ok) return checked;
+
+  let rootReal: string;
+  try {
+    rootReal = await realpath(params.rootDir);
+  } catch {
+    return {
+      ok: false,
+      code: "not_found",
+      message: "scratch folder does not exist yet",
+    };
+  }
+
+  const parentSegments = checked.segments.slice(0, -1);
+  const fileName = checked.segments[checked.segments.length - 1] ?? "";
+  let parentDir: string;
+  try {
+    const parent = await ensureConfinedParent(rootReal, parentSegments, false);
+    if (!parent.ok) return parent;
+    parentDir = parent.dirPath;
+  } catch {
+    return {
+      ok: false,
+      code: "scratch_read_failed",
+      message: "could not access scratch subdirectory",
+    };
+  }
+
+  const targetPath = join(parentDir, fileName);
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(targetPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      return {
+        ok: false,
+        code: "not_found",
+        message: "file not found in scratch folder",
+      };
+    }
+    if (code === "ELOOP") {
+      return {
+        ok: false,
+        code: "path_outside_sandbox",
+        message: "scratch file cannot be a symlink",
+      };
+    }
+    return {
+      ok: false,
+      code: "scratch_read_failed",
+      message: "could not open scratch file",
+    };
+  }
+
+  let closed = false;
+  const closeOnce = async () => {
+    if (closed) return;
+    closed = true;
+    await handle.close().catch(() => {});
+  };
+
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      await closeOnce();
+      return {
+        ok: false,
+        code: "invalid_path",
+        message: "scratch path is not a regular file",
+      };
+    }
+    const openedPath = await readlink(`/proc/self/fd/${handle.fd}`).catch(() =>
+      realpath(targetPath),
+    );
+    if (!insideRoot(openedPath, rootReal)) {
+      await closeOnce();
+      return {
+        ok: false,
+        code: "path_outside_sandbox",
+        message: "opened scratch file escaped confinement",
+      };
+    }
+    if (info.size > params.maxBytes) {
+      await closeOnce();
+      return {
+        ok: false,
+        code: "file_too_large",
+        message: `scratch file exceeds the ${params.maxBytes}-byte limit`,
+      };
+    }
+    let position = 0;
+    const limit = info.size;
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (position >= limit) {
+          await closeOnce();
+          controller.close();
+          return;
+        }
+        try {
+          const toRead = Math.min(STREAM_CHUNK, limit - position);
+          const buffer = new Uint8Array(toRead);
+          const { bytesRead } = await handle.read(buffer, 0, toRead, position);
+          if (bytesRead === 0) {
+            await closeOnce();
+            controller.close();
+            return;
+          }
+          position += bytesRead;
+          controller.enqueue(buffer.subarray(0, bytesRead));
+          if (position >= limit) {
+            await closeOnce();
+            controller.close();
+          }
+        } catch (err) {
+          await closeOnce();
+          controller.error(err);
+        }
+      },
+      async cancel() {
+        await closeOnce();
+      },
+    });
+    return {
+      ok: true,
+      relPath: checked.relPath,
+      name: fileName,
+      size: info.size,
+      stream,
+    };
+  } catch {
+    await closeOnce();
+    return {
+      ok: false,
+      code: "scratch_read_failed",
+      message: "failed to read scratch file",
+    };
+  }
+}

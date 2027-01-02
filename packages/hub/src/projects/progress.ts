@@ -233,6 +233,8 @@ export function humanizeToolActivity(rawTool: string): string {
       return "Checking task status…";
     case "send_file":
       return "Preparing file…";
+    case "sandbox_copy":
+      return "Copying file…";
     case "request_permission":
       return "Requesting permission…";
     case "secret_http_request":

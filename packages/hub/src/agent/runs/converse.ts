@@ -110,6 +110,7 @@ const NON_PARALLEL_READ_TOOLS: ReadonlySet<string> = new Set([
   ORDER_TOOL,
   "todo",
   "send_file",
+  "sandbox_copy",
   "secret_request",
   "request_permission",
 ]);

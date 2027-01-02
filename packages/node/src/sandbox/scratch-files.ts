@@ -12,6 +12,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import {
   ErrorCode,
+  MAX_FILE_TRANSFER_BYTES,
   MAX_SANDBOX_STAT_FILES,
   RpcError,
   SANDBOX_FILE_CHUNK_BYTES,
@@ -20,6 +21,8 @@ import {
   type SandboxStatEntry,
   type SandboxStatParams,
   type SandboxStatResult,
+  type SandboxWriteChunkParams,
+  type SandboxWriteChunkResult,
 } from "@bokybot/protocol";
 import {
   confinementFor,
@@ -30,6 +33,7 @@ import {
   resolveToolPath,
   verifyOpened,
 } from "../files/paths.ts";
+import { ensureSafeParentDir } from "../files/transfer.ts";
 
 const MAX_WALK_DEPTH = 32;
 const MAX_WALK_ENTRIES = 10_000;
@@ -52,6 +56,12 @@ export interface SandboxFileHandlers {
       "sandbox" | "relPath" | "offset" | "length"
     >,
   ): Promise<SandboxReadChunkResult>;
+  writeChunk(
+    params: Pick<
+      SandboxWriteChunkParams,
+      "sandbox" | "relPath" | "offset" | "data"
+    >,
+  ): Promise<SandboxWriteChunkResult>;
 }
 
 export function createSandboxFileHandlers(
@@ -282,6 +292,124 @@ export function createSandboxFileHandlers(
           data: Buffer.from(slice).toString("base64"),
           size: info.size,
           eof: params.offset + bytesRead >= info.size,
+        };
+      } finally {
+        await handle.close();
+      }
+    },
+
+    async writeChunk(params) {
+      const { scratch, protectedReal, allowedReal } = await resolveScratch(
+        params.sandbox,
+      );
+      const scopedCtx: PathContext = { ...baseCtx, home: scratch };
+      const normalized = normalizeSandboxWorkPath(params.relPath);
+      const resolved = resolveToolPath(normalized, scopedCtx);
+      if (!resolved.ok || !inside(resolved.path, scratch, scopedCtx)) {
+        throw new RpcError(ErrorCode.Forbidden, "path outside sandbox");
+      }
+      if (resolved.path === scratch) {
+        throw new RpcError(ErrorCode.InvalidParams, "path must name a file");
+      }
+      const bytes = Buffer.from(params.data, "base64");
+      if (bytes.byteLength > SANDBOX_FILE_CHUNK_BYTES) {
+        throw new RpcError(ErrorCode.InvalidParams, "chunk exceeds size limit");
+      }
+      if (params.offset + bytes.byteLength > MAX_FILE_TRANSFER_BYTES) {
+        throw new RpcError(
+          ErrorCode.Forbidden,
+          `file exceeds the ${MAX_FILE_TRANSFER_BYTES}-byte transfer limit`,
+        );
+      }
+      const parentDir = p.dirname(resolved.path);
+      const fileName = p.basename(resolved.path);
+      if (!fileName || fileName === "." || fileName === "..") {
+        throw new RpcError(ErrorCode.InvalidParams, "invalid file name");
+      }
+      const safeParent = await ensureSafeParentDir(parentDir, p, (dirReal) => {
+        if (!inside(dirReal, scratch, scopedCtx)) {
+          return "path outside sandbox";
+        }
+        const prot = protectedError(
+          dirReal,
+          scopedCtx,
+          protectedReal,
+          allowedReal,
+        );
+        return prot ? prot.message : null;
+      });
+      const finalPath = p.join(safeParent, fileName);
+      const existing = await lstat(finalPath).catch(() => null);
+      if (
+        existing !== null &&
+        (existing.isSymbolicLink() || !existing.isFile())
+      ) {
+        throw new RpcError(
+          ErrorCode.Forbidden,
+          "destination cannot be a symlink or directory",
+        );
+      }
+      const flags =
+        params.offset === 0
+          ? constants.O_WRONLY |
+            constants.O_CREAT |
+            constants.O_TRUNC |
+            (constants.O_NOFOLLOW ?? 0)
+          : constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0);
+      const handle = await open(finalPath, flags, 0o600).catch(
+        (err: NodeJS.ErrnoException) => {
+          if (err.code === "ELOOP") {
+            throw new RpcError(
+              ErrorCode.Forbidden,
+              "destination cannot be a symlink",
+            );
+          }
+          if (err.code === "ENOENT") {
+            throw new RpcError(
+              ErrorCode.NotFound,
+              "destination file does not exist for continuation chunk",
+            );
+          }
+          throw new RpcError(
+            ErrorCode.Forbidden,
+            "destination file is not writable",
+          );
+        },
+      );
+      try {
+        const info = await handle.stat();
+        if (!info.isFile()) {
+          throw new RpcError(ErrorCode.Forbidden, "not a regular file");
+        }
+        const verifyErr = await verifyOpened(handle, finalPath, (opened) => {
+          if (!inside(opened, scratch, scopedCtx)) {
+            return {
+              code: "path_outside_sandbox",
+              message: "path outside sandbox",
+            };
+          }
+          return protectedError(opened, scopedCtx, protectedReal, allowedReal);
+        });
+        if (verifyErr !== null) {
+          throw new RpcError(ErrorCode.Forbidden, verifyErr.message);
+        }
+        if (params.offset > 0 && info.size !== params.offset) {
+          throw new RpcError(
+            ErrorCode.InvalidParams,
+            "chunk offset does not match current file size",
+          );
+        }
+        if (bytes.byteLength > 0) {
+          await handle.write(bytes, 0, bytes.byteLength, params.offset);
+        }
+        const relPath = toRelPosix(scratch, finalPath);
+        if (!relPath) {
+          throw new RpcError(ErrorCode.Forbidden, "path outside sandbox");
+        }
+        return {
+          relPath,
+          written: bytes.byteLength,
+          size: params.offset + bytes.byteLength,
         };
       } finally {
         await handle.close();

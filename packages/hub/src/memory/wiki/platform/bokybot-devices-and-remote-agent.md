@@ -1,7 +1,7 @@
 ---
 title: "Devices and the remote agent"
 summary: "How devices join, Windows System Tray & battery-safe installs, Linux/macOS nodes, Computer Use batching, and decoupled SHA-256 node releases"
-updated: "2027-01-01"
+updated: "2027-01-02"
 sources: []
 ---
 # Devices and the remote agent
@@ -68,8 +68,11 @@ Revoking a device takes one click. A revoked device cannot reconnect until it jo
 - **Start a desktop box**: a whole Linux desktop in a container that the owner can open in its own
   tab and a bot can work with the `desktop` tool (see [Desktop boxes](bokybot-desktop.md)).
 - **Host MCP servers**, whose tools then reach a bot through the Hub.
-- **Send files** to the chat with `send_file`; file transfer from the chat to a device and
-  device-to-device transfer are still landing.
+- **Send files** to the chat with `send_file` from either the bot's Hub workspace or its
+  isolated sandbox `/work`, and copy binary files (screenshots, images, videos, archives)
+  directly between an allowed device, the bot's isolated sandbox (`/work`), and its Hub
+  workspace with `sandbox_copy` (chunked, binary-safe, respecting device permissions, scoped
+  roots, protected paths, and device write approvals).
 
 ## Approvals and access
 

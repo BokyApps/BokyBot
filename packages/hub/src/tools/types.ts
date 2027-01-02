@@ -98,6 +98,14 @@ export interface HubTool {
     args: Record<string, unknown>,
     ctx: { userId: UserId; bot: Bot },
   ): "read" | "write";
+  /**
+   * Optional device handle targeted for approval policy / JIT permission when a Hub tool
+   * writes to a paired device (e.g. `sandbox_copy` copying out to a real device).
+   */
+  approvalDevice?(
+    args: Record<string, unknown>,
+    ctx: { userId: UserId; bot: Bot },
+  ): string | undefined;
   askOnWrite?: true;
   run(
     args: Record<string, unknown>,

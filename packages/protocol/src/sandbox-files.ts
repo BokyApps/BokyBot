@@ -9,12 +9,19 @@ import { canonicalJson } from "./tools.ts";
 /** Node hello feature: node serves `sandbox.stat` / `sandbox.readChunk` scratch file bridge RPCs. */
 export const NODE_FEATURE_SANDBOX_FILES = "sandbox.files";
 
+/**
+ * Node hello feature: node supports binary-safe chunked file transfer RPCs
+ * (`sandbox.writeChunk`, `file.readChunk`, `file.writeChunk`).
+ */
+export const NODE_FEATURE_FILE_TRANSFER = "files.transfer";
+
 /** Node hello feature: node supports confined per-(userId, botId) `desktop` and `browser` sandboxes. */
 export const NODE_FEATURE_SANDBOX_DESKTOP = "sandbox.desktop";
 
 export const SANDBOX_FILE_CHUNK_BYTES = 256 * 1024;
 export const SANDBOX_FILE_CHUNK_BASE64_MAX =
   Math.ceil(SANDBOX_FILE_CHUNK_BYTES / 3) * 4 + 16;
+export const MAX_FILE_TRANSFER_BYTES = 256 * 1024 * 1024;
 export const MAX_SANDBOX_STAT_PATHS = 64;
 export const MAX_SANDBOX_STAT_FILES = 2000;
 
@@ -101,8 +108,66 @@ export const SandboxReadChunkResult = z.object({
 });
 export type SandboxReadChunkResult = z.infer<typeof SandboxReadChunkResult>;
 
+const Base64Chunk = z
+  .string()
+  .max(SANDBOX_FILE_CHUNK_BASE64_MAX)
+  .regex(/^[A-Za-z0-9+/]*={0,2}$/, "expected base64");
+
+export const SandboxWriteChunkParams = SandboxFileProof.extend({
+  sandbox: ToolCallSandbox,
+  relPath: SandboxFilePath,
+  offset: z.number().int().nonnegative(),
+  data: Base64Chunk,
+});
+export type SandboxWriteChunkParams = z.infer<typeof SandboxWriteChunkParams>;
+
+export const SandboxWriteChunkResult = z.object({
+  relPath: SandboxFilePath,
+  written: z.number().int().nonnegative(),
+  size: z.number().int().nonnegative(),
+});
+export type SandboxWriteChunkResult = z.infer<typeof SandboxWriteChunkResult>;
+
+export const FileReadChunkParams = SandboxFileProof.extend({
+  path: SandboxFilePath,
+  offset: z.number().int().nonnegative(),
+  length: z.number().int().positive().max(SANDBOX_FILE_CHUNK_BYTES),
+  sandbox: ToolCallSandbox.optional(),
+});
+export type FileReadChunkParams = z.infer<typeof FileReadChunkParams>;
+
+export const FileReadChunkResult = z.object({
+  data: Base64Chunk,
+  size: z.number().int().nonnegative(),
+  eof: z.boolean(),
+  name: z.string().min(1).max(255),
+});
+export type FileReadChunkResult = z.infer<typeof FileReadChunkResult>;
+
+export const FileWriteChunkParams = SandboxFileProof.extend({
+  path: SandboxFilePath,
+  offset: z.number().int().nonnegative(),
+  data: Base64Chunk,
+  sandbox: ToolCallSandbox.optional(),
+});
+export type FileWriteChunkParams = z.infer<typeof FileWriteChunkParams>;
+
+export const FileWriteChunkResult = z.object({
+  path: SandboxFilePath,
+  written: z.number().int().nonnegative(),
+  size: z.number().int().nonnegative(),
+});
+export type FileWriteChunkResult = z.infer<typeof FileWriteChunkResult>;
+
+export type SandboxFileRpcMethod =
+  | "sandbox.stat"
+  | "sandbox.readChunk"
+  | "sandbox.writeChunk"
+  | "file.readChunk"
+  | "file.writeChunk";
+
 export function sandboxFileSigningInput(
-  method: "sandbox.stat" | "sandbox.readChunk",
+  method: SandboxFileRpcMethod,
   params: object,
   sessionId: string,
 ): Uint8Array {

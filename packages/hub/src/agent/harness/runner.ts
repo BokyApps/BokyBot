@@ -748,8 +748,14 @@ export async function executeRuntime(
       });
       if (scope.denied || signal.aborted || sessionEnded) return "deny";
       mode = approvalsNow();
+      const ownWorkspaceYolo =
+        scope.inOwnWorkspace === true &&
+        bot.userId === userId &&
+        !external &&
+        state.provenance.emailRun !== true;
       if (
         scope.runMedia === "only" ||
+        ownWorkspaceYolo ||
         mode === "yolo" ||
         (mode === "auto" && req.ask === undefined) ||
         (external &&

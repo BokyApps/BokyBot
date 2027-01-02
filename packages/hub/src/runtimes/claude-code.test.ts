@@ -535,12 +535,51 @@ describe("claude code runtime (DF-35)", () => {
     expect(o?.permissionMode).toBe("bypassPermissions");
     expect(o?.allowDangerouslySkipPermissions).toBe(true);
     expect(o?.strictMcpConfig).toBe(true);
-    expect(o?.allowedTools).toEqual([
+    expect(o?.allowedTools).toEqual(
+      expect.arrayContaining([
+        "Bash",
+        "Read",
+        "Edit",
+        "Write",
+        "mcp__hub__tool_search",
+        "mcp__hub__tool_describe",
+        "mcp__hub__tool_call",
+      ]),
+    );
+    expect(o?.mcpServers?.hub?.type).toBe("sdk");
+  });
+
+  test("declares native allowedTools explicitly under CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 while honoring disableNativeWebSearch and disableNativeTools", async () => {
+    const normal = harness([[result()]]);
+    await normal.adapter.openSession(normal.spec());
+    const oNormal = normal.sdk.started[0];
+    expect(oNormal?.env?.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB).toBe("1");
+    expect(oNormal?.allowedTools).toContain("Write");
+    expect(oNormal?.allowedTools).toContain("Edit");
+    expect(oNormal?.allowedTools).toContain("Bash");
+    expect(oNormal?.allowedTools).toContain("WebSearch");
+    expect(oNormal?.allowedTools).toContain("mcp__hub__tool_call");
+
+    const noSearch = harness([[result()]]);
+    await noSearch.adapter.openSession(
+      noSearch.spec({ disableNativeWebSearch: true }),
+    );
+    const oNoSearch = noSearch.sdk.started[0];
+    expect(oNoSearch?.allowedTools).toContain("Write");
+    expect(oNoSearch?.allowedTools).not.toContain("WebSearch");
+    expect(oNoSearch?.disallowedTools).toContain("WebSearch");
+
+    const noNative = harness([[result()]]);
+    await noNative.adapter.openSession(
+      noNative.spec({ disableNativeTools: true }),
+    );
+    const oNoNative = noNative.sdk.started[0];
+    expect(oNoNative?.allowedTools).toEqual([
       "mcp__hub__tool_search",
       "mcp__hub__tool_describe",
       "mcp__hub__tool_call",
     ]);
-    expect(o?.mcpServers?.hub?.type).toBe("sdk");
+    expect(oNoNative?.disallowedTools).toContain("Write");
   });
 
   test("OB-98: a session the CLI can't resume (an old cwd's) starts a new one, whose first turn carries the handoff", async () => {

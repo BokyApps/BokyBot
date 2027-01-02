@@ -146,6 +146,25 @@ function spawnIsolatedClaude(
 export const claudeSupported = (version: string | undefined) =>
   semverAtLeast(version, MIN_VERSION);
 
+const NATIVE_CLAUDE_TOOLS = [
+  "Bash",
+  "Read",
+  "Edit",
+  "Write",
+  "MultiEdit",
+  "Glob",
+  "Grep",
+  "LS",
+  "NotebookRead",
+  "NotebookEdit",
+  "WebFetch",
+  "WebSearch",
+  "Agent",
+  "Task",
+  "TodoWrite",
+  "ToolSearch",
+] as const;
+
 const READS = new Set([
   "Read",
   "Glob",
@@ -421,6 +440,18 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
             if (resume && SESSION_LOST.test(text)) lost = true;
           });
           const noNative = spec.disableNativeTools === true;
+          const mcpAllowedTools = tools.map(
+            (t) => `mcp__${HUB_SERVER}__${t.name}`,
+          );
+          // Claude Code >= 2.1.356 forces permissionMode=default whenever
+          // CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 is set unless allowedTools is declared
+          // explicitly. Declare the allowed native tools alongside Hub MCP tools while
+          // keeping CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 and honoring disableNative*.
+          const nativeAllowedTools = noNative
+            ? []
+            : NATIVE_CLAUDE_TOOLS.filter(
+                (t) => !(spec.disableNativeWebSearch && t === "WebSearch"),
+              );
           q = query({
             prompt,
             options: {
@@ -467,7 +498,7 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                   tools,
                 }),
               },
-              allowedTools: tools.map((t) => `mcp__${HUB_SERVER}__${t.name}`),
+              allowedTools: [...nativeAllowedTools, ...mcpAllowedTools],
               includePartialMessages: true,
               ...(resume ? { resume } : {}),
               ...(spec.model ? { model: spec.model } : {}),

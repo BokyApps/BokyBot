@@ -774,4 +774,70 @@ describe("device.rename (custom display name, reset, sharing privacy, and step-u
     expect(STEP_UP_METHODS as readonly string[]).not.toContain("device.rename");
     expect(STRICT_STEP_UP).not.toContain("device.rename");
   });
+
+  test("inOwnSandbox grants YOLO auto-approval to an owner's host bot even in Paranoid/tainted runs, while real devices and non-owner/shared runs stay gated", () => {
+    const h = setup();
+    const bob = seedTenant(h.storage, "bob");
+    const owner = h.alice.user.id;
+    const member = bob.user.id;
+    h.storage.users.update(owner, { approvalMode: "paranoid" });
+    h.storage.users.update(member, { approvalMode: "yolo" });
+    h.storage.bots.update(owner, h.alice.bot.id, {
+      sandbox: { mode: "host" },
+      visibility: "personal",
+    });
+    const hostBot = h.storage.bots.get(owner, h.alice.bot.id);
+    expect(hostBot).not.toBeNull();
+    if (!hostBot) return;
+
+    // Owner's host bot inside its own isolated sandbox -> YOLO even in Paranoid mode!
+    expect(
+      resolveEffectiveApprovalMode(h.storage, {
+        userId: owner,
+        bot: hostBot,
+        deviceId: null,
+        ownerRequest: true,
+        tool: "sandbox",
+        inOwnSandbox: true,
+      }),
+    ).toBe("yolo");
+
+    // Same host bot targeting a real device -> still Paranoid!
+    expect(
+      resolveEffectiveApprovalMode(h.storage, {
+        userId: owner,
+        bot: hostBot,
+        deviceId: h.alice.device.id,
+        ownerRequest: true,
+        tool: "shell",
+        inOwnSandbox: false,
+      }),
+    ).toBe("paranoid");
+
+    // Hub config changes never inherit inOwnSandbox YOLO.
+    expect(
+      resolveEffectiveApprovalMode(h.storage, {
+        userId: owner,
+        bot: hostBot,
+        deviceId: null,
+        ownerRequest: true,
+        tool: "update_bot",
+        inOwnSandbox: true,
+      }),
+    ).toBe("paranoid");
+
+    // Non-owner / shared bot / email / external app NEVER gets YOLO even with inOwnSandbox: true.
+    expect(
+      resolveEffectiveApprovalMode(h.storage, {
+        userId: member,
+        bot: hostBot,
+        deviceId: null,
+        ownerRequest: false,
+        tool: "sandbox",
+        inOwnSandbox: true,
+      }),
+    ).toBe("paranoid");
+
+    h.storage.close();
+  });
 });

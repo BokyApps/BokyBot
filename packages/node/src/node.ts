@@ -13,6 +13,7 @@ import {
   folderSigningInput,
   HubToNode,
   LIMITS,
+  NODE_FEATURE_FILE_TRANSFER,
   NODE_FEATURE_SANDBOX_FILES,
   NODE_FEATURE_SELF_UPDATE,
   NODE_FEATURE_SHELL_SUDO,
@@ -53,6 +54,7 @@ import {
 import { collectDeviceInfo } from "./device.ts";
 import { createFolderBrowser, folderError } from "./files/folders.ts";
 import type { PathContext } from "./files/paths.ts";
+import { createFileTransferHandlers } from "./files/transfer.ts";
 import type { DeviceIdentity } from "./identity.ts";
 import { clip, consoleLogger, type Logger } from "./log.ts";
 import type { NodePolicy, SandboxCeiling } from "./policy.ts";
@@ -314,6 +316,7 @@ export class Node {
   private readonly folderBrowser;
   private readonly folderPolicy: NodePolicy;
   private readonly sandboxFiles;
+  private readonly fileTransfer;
 
   constructor(options: NodeOptions) {
     this.url = resolveHubUrl(options.hubUrl);
@@ -340,6 +343,19 @@ export class Node {
               : {}),
           }
         : {},
+    );
+    this.fileTransfer = createFileTransferHandlers(
+      options.folderPaths
+        ? {
+            home: options.folderPaths.home,
+            platform: options.folderPaths.platform,
+            protectedPaths: options.folderPaths.protectedPaths,
+            ...(options.folderPaths.allowedSubpaths
+              ? { allowedSubpaths: options.folderPaths.allowedSubpaths }
+              : {}),
+            maxSandboxMode: options.policy?.maxSandboxMode,
+          }
+        : { maxSandboxMode: options.policy?.maxSandboxMode },
     );
     if (device !== undefined) {
       // A joined device talks to the address it joined, nothing else (T2.02, H-12 review M2):
@@ -490,6 +506,9 @@ export class Node {
       | "fs.mkdir"
       | "sandbox.stat"
       | "sandbox.readChunk"
+      | "sandbox.writeChunk"
+      | "file.readChunk"
+      | "file.writeChunk"
       | "node.update"
     >,
   >(
@@ -884,6 +903,7 @@ export class Node {
         // NU-01: only a joined device can check the Hub's signature on an update.
         ...(this.selfUpdater && this.joined ? [NODE_FEATURE_SELF_UPDATE] : []),
         NODE_FEATURE_SANDBOX_FILES,
+        NODE_FEATURE_FILE_TRANSFER,
       ];
       // Validates the hello now, so a bad device report is a clear local error.
       encodeRequest(NodeToHub, "node.hello", 0, {
@@ -1298,6 +1318,9 @@ export class Node {
         return;
       case "sandbox.stat":
       case "sandbox.readChunk":
+      case "sandbox.writeChunk":
+      case "file.readChunk":
+      case "file.writeChunk":
         void this.onSandboxFileRequest(conn, msg);
         return;
       case "node.update":
@@ -1478,7 +1501,14 @@ export class Node {
     conn: Conn,
     msg: Extract<
       import("@bokybot/protocol").Inbound<typeof HubToNode>,
-      { method: "sandbox.stat" | "sandbox.readChunk" }
+      {
+        method:
+          | "sandbox.stat"
+          | "sandbox.readChunk"
+          | "sandbox.writeChunk"
+          | "file.readChunk"
+          | "file.writeChunk";
+      }
     >,
   ): Promise<void> {
     try {
@@ -1527,12 +1557,45 @@ export class Node {
           conn,
           encodeResult(HubToNode, msg.method, msg.id, result),
         );
-      } else {
+      } else if (msg.method === "sandbox.readChunk") {
         const result = await this.sandboxFiles.readChunk({
           sandbox: msg.params.sandbox,
           relPath: msg.params.relPath,
           offset: msg.params.offset,
           length: msg.params.length,
+        });
+        this.sendText(
+          conn,
+          encodeResult(HubToNode, msg.method, msg.id, result),
+        );
+      } else if (msg.method === "sandbox.writeChunk") {
+        const result = await this.sandboxFiles.writeChunk({
+          sandbox: msg.params.sandbox,
+          relPath: msg.params.relPath,
+          offset: msg.params.offset,
+          data: msg.params.data,
+        });
+        this.sendText(
+          conn,
+          encodeResult(HubToNode, msg.method, msg.id, result),
+        );
+      } else if (msg.method === "file.readChunk") {
+        const result = await this.fileTransfer.readChunk({
+          path: msg.params.path,
+          offset: msg.params.offset,
+          length: msg.params.length,
+          sandbox: msg.params.sandbox,
+        });
+        this.sendText(
+          conn,
+          encodeResult(HubToNode, msg.method, msg.id, result),
+        );
+      } else {
+        const result = await this.fileTransfer.writeChunk({
+          path: msg.params.path,
+          offset: msg.params.offset,
+          data: msg.params.data,
+          sandbox: msg.params.sandbox,
         });
         this.sendText(
           conn,

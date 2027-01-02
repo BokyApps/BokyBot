@@ -136,12 +136,9 @@ export function sendFileTool(options: SendFileOptions): HubTool {
         ctx.bot,
         ctx.allowedDevices ?? ctx.bot.allowedDevices,
       );
-      const canUseSandboxBridge =
-        options.sandboxFiles !== undefined &&
-        (ctx.bot.sandbox.mode === "sandboxed" ||
-          (ctx.bot.sandbox.mode === "host" &&
-            (ctx.bot.visibility === "shared" ||
-              ctx.bot.userId !== ctx.userId)));
+      // Every bot can send files from its own isolated (userId, botId) sandbox `/work`
+      // scratch folder via the signed bridge — never exposing host folders or other bots.
+      const canUseSandboxBridge = options.sandboxFiles !== undefined;
       if (!folders && !canUseSandboxBridge) {
         return toolError(
           "no_folders",

@@ -1512,4 +1512,246 @@ describe("ToolExecutionPipeline: gui_batch redaction & Computer Use 4-point tele
       storage.close();
     }
   });
+
+  test("host-mode bot without a default device routes sandbox (omitted device) and device:'sandbox' to Sandbox Runtime Host with inOwnSandbox YOLO, while sandbox_copy to a real device targets that device for approval", async () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice");
+    try {
+      const bot = storage.bots.update(alice.user.id, alice.bot.id, {
+        sandbox: { mode: "host" },
+        tools: ["sandbox", "files_write", "sandbox_copy"],
+        allowedDevices: "all",
+      });
+      expect(bot).not.toBeNull();
+      if (!bot) return;
+      const run = storage.runs.create(alice.user.id, {
+        id: newId("run"),
+        conversationId: alice.conversation.id,
+        botId: bot.id,
+        trigger: "user",
+        status: "running",
+        startedAt: 1000,
+      });
+      const state = new TurnState({
+        taintSources: [],
+        turnsUsed: 0,
+        provenance: {
+          trigger: "user",
+          unattended: false,
+          emailRun: false,
+          fromRoutine: false,
+          delegated: false,
+          fromHandoff: false,
+          personTyped: true,
+          servedProxy: false,
+          externalApp: false,
+        },
+      });
+      const sandboxDef = defineTool({
+        name: "sandbox",
+        description: "sandbox",
+        params: z.object({
+          command: z.string(),
+          cwd: z.string().optional(),
+          mounts: z
+            .array(z.object({ host: z.string(), ro: z.boolean() }))
+            .optional(),
+        }),
+        targetable: true,
+        risk: "exec",
+      });
+      const filesWriteDef = defineTool({
+        name: "files_write",
+        description: "write",
+        params: z.object({ path: z.string(), content: z.string() }),
+        targetable: true,
+        risk: "write",
+      });
+      const copyDef = defineTool({
+        name: "sandbox_copy",
+        description: "copy",
+        params: z.object({
+          from: z.string(),
+          fromPath: z.string(),
+          to: z.string().default("sandbox"),
+          toPath: z.string().optional(),
+        }),
+        targetable: false,
+        risk: "read",
+      });
+      const copyTool: HubTool = {
+        def: copyDef,
+        source: "file",
+        riskFor: (a) =>
+          a.to === "sandbox" || a.to === "workspace" ? "read" : "write",
+        approvalDevice: (a) =>
+          typeof a.to === "string" && a.to !== "sandbox" && a.to !== "workspace"
+            ? a.to
+            : undefined,
+        async run() {
+          return { status: "ok", output: "copied", truncated: false };
+        },
+      };
+
+      const authSeen: {
+        tool: string;
+        inOwnSandbox?: boolean;
+        deviceId?: string;
+        risk: string;
+      }[] = [];
+      const routed: {
+        tool: string;
+        sandboxHost?: boolean;
+        deviceId?: string;
+      }[] = [];
+
+      const pipeline = createToolExecutionPipeline({
+        userId: alice.user.id,
+        bot,
+        run,
+        state,
+        signal: new AbortController().signal,
+        storage,
+        logger: silentLogger,
+        now: () => 1000,
+        authorize: async (req) => {
+          authSeen.push({
+            tool: req.tool.name,
+            ...(req.inOwnSandbox ? { inOwnSandbox: true } : {}),
+            ...(req.deviceId ? { deviceId: req.deviceId } : {}),
+            risk: req.risk,
+          });
+          return { decision: "allow" };
+        },
+        router: {
+          call: async (req) => {
+            routed.push({
+              tool: req.tool,
+              ...(req.sandboxHost ? { sandboxHost: true } : {}),
+              ...(req.deviceId ? { deviceId: req.deviceId } : {}),
+            });
+            return {
+              callId: req.callId ?? newId("toolCall"),
+              deviceId: req.deviceId ?? alice.device.id,
+              status: "ok",
+              output: "ok",
+              truncated: false,
+              durationMs: 10,
+            };
+          },
+        },
+        resolveSandboxHost: () => ({
+          ok: true,
+          mode: "auto",
+          deviceId: alice.device.id,
+          device: alice.device,
+          node: {
+            deviceId: alice.device.id,
+            userId: alice.user.id,
+            features: new Set(),
+            tools: new Set(["sandbox", "files_write"]),
+            mcp: new Set(),
+          } as never,
+          runtime: "podman",
+          isHubLocal: false,
+        }),
+        browserHelp: undefined,
+        desktopHelp: undefined,
+        sandboxCeiling: undefined,
+        modelInUse: () => "test-model",
+        ceiling: undefined,
+        allowedDevices: "all",
+        directory: {
+          handles: [{ handle: "asus", device: alice.device, shared: false }],
+          online: [{ handle: "asus", device: alice.device, shared: false }],
+          prompt: () => "",
+          resolve: (h) => (h.toLowerCase() === "asus" ? alice.device.id : null),
+        },
+        defaultDeviceId: undefined, // Multi-device bot with no single default device (Scorsese scenario)
+        enabled: [sandboxDef.spec, filesWriteDef.spec, copyDef.spec],
+        runTools: new Map([["sandbox_copy", copyTool]]),
+        deviceToolNames: ["sandbox", "files_write"],
+        presetTools: () => [],
+        toolOutputChars: 16_000,
+        putStep: (s) =>
+          ({
+            ...s,
+            userId: alice.user.id,
+            runId: run.id,
+            conversationId: alice.conversation.id,
+          }) as TraceStep,
+        note: () => {},
+        foundIn: () => ({
+          ownerId: alice.user.id,
+          botId: bot.id,
+          runId: run.id,
+          source: { kind: "tool", tool: "test" },
+        }),
+        untrustedText: (t) => t,
+        untrustedError: (e) => e,
+        held: (t) => t,
+        scrub: (t) => t,
+        notFound: () => new Error("not found"),
+        special: {
+          subagent: async () => {
+            throw new Error("unused");
+          },
+          delegate: async () => {
+            throw new Error("unused");
+          },
+          order: async () => {
+            throw new Error("unused");
+          },
+        },
+      });
+
+      // 1. Host bot omits device on `sandbox` -> routes to Sandbox Runtime Host with inOwnSandbox: true!
+      await pipeline.dispatchCall(
+        {
+          callId: newId("toolCall"),
+          name: "sandbox",
+          args: { command: "echo hi" },
+        },
+        [sandboxDef.spec, filesWriteDef.spec, copyDef.spec],
+        0,
+      );
+      // 2. Host bot passes device: "sandbox" on `files_write` -> routes to Sandbox Runtime Host with inOwnSandbox: true!
+      await pipeline.dispatchCall(
+        {
+          callId: newId("toolCall"),
+          name: "files_write",
+          args: { device: "sandbox", path: "/work/note.txt", content: "hello" },
+        },
+        [sandboxDef.spec, filesWriteDef.spec, copyDef.spec],
+        0,
+      );
+      // 3. `sandbox_copy` copying out to `asus` resolves approvalDevice -> passes alice.device.id + write risk!
+      await pipeline.dispatchCall(
+        {
+          callId: newId("toolCall"),
+          name: "sandbox_copy",
+          args: {
+            from: "sandbox",
+            fromPath: "/work/avatar.png",
+            to: "asus",
+            toPath: "~/Pictures/avatar.png",
+          },
+        },
+        [sandboxDef.spec, filesWriteDef.spec, copyDef.spec],
+        0,
+      );
+
+      expect(authSeen).toEqual([
+        { tool: "sandbox", inOwnSandbox: true, risk: "exec" },
+        { tool: "files_write", inOwnSandbox: true, risk: "write" },
+        { tool: "sandbox_copy", deviceId: alice.device.id, risk: "write" },
+      ]);
+      expect(routed).toEqual([
+        { tool: "sandbox", sandboxHost: true, deviceId: alice.device.id },
+        { tool: "files_write", sandboxHost: true, deviceId: alice.device.id },
+      ]);
+    } finally {
+      storage.close();
+    }
+  });
 });

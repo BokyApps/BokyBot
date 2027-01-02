@@ -331,6 +331,14 @@ export function prepareRunTools(params: {
       addSpec(catalogue.get("task_brains"));
     }
   }
+  if (
+    !fromRoutine &&
+    (enabledNames.has("send_file") ||
+      enabledNames.has("sandbox") ||
+      enabledNames.has("files_read"))
+  ) {
+    addSpec(catalogue.get("sandbox_copy"));
+  }
   if (taskContext !== undefined && !runtimeBrain) {
     addSpec(catalogue.get(SUBAGENT_TOOL));
   }
@@ -397,11 +405,19 @@ export function prepareRunTools(params: {
       (bot.visibility === "shared" || bot.userId !== userId));
   const sandboxHostReady =
     botIsSandboxed && options.resolveSandboxHost?.(userId).ok === true;
+  const sandboxHostAvailable =
+    !botIsSandboxed &&
+    enabledNames.has("sandbox") &&
+    options.resolveSandboxHost?.(userId).ok === true;
   const devicePrompt = renderDevicePrompt(ownOnline, {
     ...(defaultDeviceId ? { defaultDeviceId } : {}),
     tools: enabledNames,
     reach: reach.trim() !== "",
-    ...(sandboxHostReady ? { sandboxAvailable: true } : {}),
+    ...(sandboxHostReady
+      ? { sandboxAvailable: true }
+      : sandboxHostAvailable
+        ? { sandboxHostAvailable: true }
+        : {}),
   });
 
   const peers =

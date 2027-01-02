@@ -1,7 +1,7 @@
 ---
 title: "Approvals and sandboxes"
 summary: "Why bots ask before acting, unified approval modes, deterministic Auto fast paths, the Approval brain, fail-closed parsing, and sandbox isolation"
-updated: "2026-12-31"
+updated: "2027-01-02"
 sources: []
 ---
 # Approvals and sandboxes
@@ -57,6 +57,13 @@ All approval and bot-access controls live together under **Settings → Security
   **except** for Hub configuration changes (`create_bot`, `update_bot`, `delete_bot`,
   `change_setting`, `change_power`) and `vault_ssh` (which reaches remote hosts outside the
   sandbox), which always follow the user's approval mode to prevent sandbox escape.
+- **YOLO inside any bot's own isolated sandbox and workspace:** Every owner bot — including
+  **Full access** (`host`) and **Folders** (`scoped`) bots — has friction-free **Yolo** access
+  inside its own isolated container sandbox (`/work` on the Sandbox Runtime Host, reached by
+  omitting `device` on `sandbox` or passing `device: "sandbox"` on `sandbox`, `browser`,
+  `desktop`, or `files_*`) and inside its own private Hub workspace (`/data/bots/<botId>/workspace`).
+  Real paired devices still follow their normal device permissions and approval modes, and
+  cross-user / shared-bot / multi-user room / email / external-app clamps remain enforced.
 - **Shared bots & member runs:** Member runs on shared bots always resolve to the stricter of
   the user's mode and the bot owner's account default mode (`paranoid > auto > yolo`). Cross-user
   calls on shared devices are clamped to at most **Auto** (never **Yolo**), and policy
@@ -173,7 +180,11 @@ Each bot has one sandbox mode, and the device's own ceiling can lower it:
 - **Full access** (the protocol's `host`): the node's own user, with no container — the bot
   can do whatever you can do on that device. Pick it for coder, security, or sysadmin bots.
   Whichever brain or model drives the bot, Full access stays Full access. A shared bot is
-  never full access, and it needs the run's user to own both the bot and the device.
+  never full access, and it needs the run's user to own both the bot and the device. Full
+  access and Folders bots can still use their own isolated container sandbox (YOLO, zero host
+  mounts) by omitting `device` on `sandbox` or passing `device: "sandbox"`, copy binary files
+  (images, screenshots, videos, archives) directly between allowed devices, `/work`, and their
+  Hub workspace with `sandbox_copy`, and deliver outputs in chat with `send_file`.
 
 The same choice covers a Codex or Claude Code brain running on the Hub's own machine: a
 **Full access** owner bot runs them with their OS sandbox off; every other bot keeps it on.

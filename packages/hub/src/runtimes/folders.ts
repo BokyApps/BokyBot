@@ -111,8 +111,8 @@ export function hubSendFolders(
     return ownerWorkspace();
   }
   if (!deviceAllowed(bot, allowedDevices, device.id)) {
-    // A Sandboxed bot owns its isolated Hub scratch folder even with zero device access.
-    return bot.sandbox.mode === "sandboxed" ? ownerWorkspace() : null;
+    // Any owner bot still owns its private Hub workspace even without Hub-device access.
+    return ownerWorkspace();
   }
   if (bot.sandbox.mode === "scoped") {
     const paths = bot.sandbox.paths.filter((p) => p.device === device.id);

@@ -95,6 +95,8 @@ export function resolveEffectiveApprovalMode(
     deviceOwnerId?: UserId | undefined;
     ownerRequest: boolean;
     tool?: string | undefined;
+    /** Hub-verified execution strictly inside the bot's own isolated sandbox/workspace. */
+    inOwnSandbox?: boolean | undefined;
   },
 ): ApprovalMode {
   const defaultMode = defaultModeOf(storage, input.userId);
@@ -136,7 +138,11 @@ export function resolveEffectiveApprovalMode(
       ? "yolo"
       : null);
   return effectiveApprovalMode({
-    sandboxMode: leavesSandbox ? "host" : input.bot.sandbox?.mode,
+    sandboxMode: leavesSandbox
+      ? "host"
+      : input.inOwnSandbox === true
+        ? "sandboxed"
+        : input.bot.sandbox?.mode,
     override: effectiveOverride,
     defaultMode,
   });

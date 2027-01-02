@@ -67,6 +67,7 @@ import {
 } from "../computer-use/index.ts";
 import { resolveLiveHistoryRetentionDays } from "../config/resolve.ts";
 import { featureTool } from "../features.ts";
+import { sandboxCopyTool } from "../files/copy.ts";
 import { ownerScratchDir } from "../files/scratch.ts";
 import { sendFileTool } from "../files/send.ts";
 import { gatewayTools } from "../gateways/index.ts";
@@ -778,6 +779,24 @@ export function wireAgent(deps: WireAgentDeps): WireAgent {
           sandboxFileBridge.readStream(userId, bot.id, relPath, size),
       },
       attachments,
+      maxBytes: config.fileMaxBytes,
+    }),
+    sandboxCopyTool({
+      resolveDevice: (userId, handle) =>
+        nodes.deviceDirectory(userId).resolve(handle) ?? undefined,
+      getAccessibleDevice: (userId, deviceId) =>
+        storage.devices.getAccessible(userId, deviceId),
+      getDeviceByOwner: (ownerId, deviceId) =>
+        storage.devices.get(ownerId, deviceId),
+      inheritedScope: (userId, bot) =>
+        inheritedDeviceScope(storage.devices, userId, bot) ?? undefined,
+      getLiveNode: (deviceId) => nodes.registry.get(deviceId),
+      getLiveBot: (userId, botId) => storage.bots.getVisible(userId, botId),
+      sandboxCeiling: (deviceId) =>
+        nodes.registry.get(deviceId)?.maxSandboxMode,
+      workspaceDir: (ctx) =>
+        ownerScratchDir((botId) => botWorkspace(config.dataDir, botId), ctx),
+      sandboxFiles: sandboxFileBridge,
       maxBytes: config.fileMaxBytes,
     }),
     webFetchTool({

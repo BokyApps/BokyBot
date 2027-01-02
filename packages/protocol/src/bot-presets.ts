@@ -28,6 +28,8 @@ export const COMMON_TOOLS = [
   "wiki_delete",
   // OB-31: hand the user a file they asked for, as a download.
   "send_file",
+  // Binary-safe file copy between allowed devices, isolated sandbox /work, and bot workspace.
+  "sandbox_copy",
   // Background task threads, inspection, steering, check-ins, handoffs, and completion.
   "task_spawn",
   "task_list",
