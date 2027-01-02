@@ -39,6 +39,38 @@ Every enabled Hub user can enroll and manage their own devices under their own a
 devices belong strictly to the user who approved them and are never visible to other users
 (not even the Hub owner) unless explicitly shared.
 
+## Sharing devices across Hub users
+
+A device owner can share any paired device with other Hub members from **Settings > Devices**
+via the **Share** button (when Sharing is enabled). Only the device owner can share, edit
+shares, revoke shares, rename, or remove their device; recipients cannot re-share or alter it,
+and each user's Secret Vault, sudo passwords, and personal data stay completely isolated.
+
+Each share specifies an **access level** and an optional **folder scope**:
+
+- **Read-only:** Recipients' bots can only inspect and read (`files_read`, `files_list`,
+  `files_stat`, `files_glob`, `files_grep`, `sandbox_copy` as source only, and read-only
+  `device_diagnostics` on whole-device shares). All writes, edits, shell commands, terminals,
+  GUI input, `app_open`, `coding_cli`, `sudo`, `vault_run`, `secret_write_file`, and MCP tools
+  are strictly denied fail-closed — even if the recipient runs their bot in Full access or Yolo
+  mode.
+- **Trusted:** Recipients' bots can operate on the shared device using the **recipient's own
+  approval mode** (no cross-user approval forwarding to the device owner).
+- **Whole device vs. Specific folders:** At either access level, the owner can restrict the
+  share to one or more specific folders (chosen with the folder browser or entered manually).
+  On folder-scoped shares, file tools (`files_*` and `sandbox_copy`) are strictly confined to
+  the shared folders with canonicalized `realpath` and symlink-escape / `..` traversal
+  prevention, while all non-folder-confineable device-wide tools (`shell`, `sandbox`,
+  `terminal_*`, `gui_*`, `app_open`, `coding_cli`, `browser`, `desktop`, `sudo`, `vault_run`,
+  `secret_write_file`, MCP) are denied fail-closed.
+
+Revoking a share, downgrading Trusted to Read-only, or removing a folder takes effect
+immediately across live runs, WebSockets, and bot tool routing. Authorized recipients see the
+device's live online/offline status in **Devices** and **Settings > Security and Approvals**
+(badged with the owner's name, access level, and folder scope) so they can assign it to their
+own bots, and every tool call on a shared device logs the acting user and bot in both the
+caller's and device owner's audit logs.
+
 When a bot owner shares a sandboxed bot with another Hub user, the share panel shows which
 of the bot's configured devices and folder scopes the shared bot grants access to (and lets
 the owner narrow or clear that list). Authorized recipients reach those devices strictly

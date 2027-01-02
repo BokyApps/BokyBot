@@ -14,14 +14,19 @@ import {
   type BotPermissionGrant,
   type ConversationId,
   DEFAULT_APPROVAL_MODE,
+  DEVICE_SHARE_LIMITS,
   type Device,
   type DeviceId,
   type DevicePolicy,
+  type DeviceShare,
+  type DeviceShareView,
+  deviceShareFolderRefusal,
   ErrorCode,
   type GitAccountId,
   hashArgs,
-  LIMITS,
+  isToolAllowedByDeviceShare,
   newId,
+  normalizeDeviceShareFolder,
   RpcError,
   type Run,
   type RunId,
@@ -683,6 +688,8 @@ export function createApprovals(options: ApprovalsOptions) {
     if (device === "unreachable") {
       return {
         device: null,
+        directShare: null,
+        recipientManagedShare: false,
         verdict: { decision: "deny" as const, reason: "no such device" },
         granted: false,
         dispatched: undefined,
@@ -700,6 +707,8 @@ export function createApprovals(options: ApprovalsOptions) {
     if (!current && call.bot.userId !== call.userId) {
       return {
         device,
+        directShare: null,
+        recipientManagedShare: false,
         verdict: { decision: "deny" as const, reason: "bot is not visible" },
         granted: false,
         dispatched: undefined,
@@ -728,30 +737,98 @@ export function createApprovals(options: ApprovalsOptions) {
       }
       return false;
     })();
+    const crossUser = device !== null && device.userId !== call.userId;
+    const directShare: DeviceShare | null =
+      crossUser &&
+      device !== null &&
+      typeof storage.devices.getShare === "function"
+        ? storage.devices.getShare(device.id, call.userId)
+        : null;
+    const recipientManagedShare =
+      directShare !== null && bot.userId === call.userId;
+    // Direct device share ceiling ALWAYS wins (even over YOLO or Full access).
+    if (crossUser && directShare !== null) {
+      const shareTool = call.tool.name;
+      const shareDeniedReason = ((): string | null => {
+        if (shareTool === "sandbox_copy") {
+          if (directShare.level === "read_only" && risk !== "read") {
+            return "this shared device is read-only";
+          }
+          return null;
+        }
+        if (
+          (shareTool === VAULT_RUN_TOOL ||
+            shareTool === SECRET_WRITE_FILE_TOOL) &&
+          (directShare.level === "read_only" || directShare.scope === "folders")
+        ) {
+          return directShare.level === "read_only"
+            ? "this shared device is read-only"
+            : "this tool is not allowed on a folder-scoped shared device";
+        }
+        if (
+          !isToolAllowedByDeviceShare(shareTool, directShare) ||
+          (commandTool !== shareTool &&
+            !isToolAllowedByDeviceShare(commandTool, directShare))
+        ) {
+          return directShare.level === "read_only"
+            ? "this shared device is read-only"
+            : "this tool is not allowed on a folder-scoped shared device";
+        }
+        if (
+          directShare.level === "read_only" &&
+          (risk !== "read" || declaredRisk !== "read" || privileged)
+        ) {
+          return "this shared device is read-only";
+        }
+        return null;
+      })();
+      if (shareDeniedReason !== null) {
+        return {
+          device,
+          directShare,
+          recipientManagedShare,
+          verdict: { decision: "deny" as const, reason: shareDeniedReason },
+          granted: false,
+          dispatched: undefined,
+          sourceAt: undefined,
+          privileged,
+          terminalLine,
+          terminal,
+          risk,
+          tier: "paranoid" as ApprovalMode,
+          roomRun,
+        };
+      }
+    }
     const ownerRequest =
       !roomRun &&
       isOwnerRequest({
         userId: call.userId,
         bot,
         device,
+        directDeviceShare: recipientManagedShare,
         emailRun: call.emailRun,
         externalApp: call.externalApp,
         botConfigChange: call.botConfigChange,
       });
-    const crossUser = device !== null && device.userId !== call.userId;
-    // S3 + S4: caller, bot owner and device owner each get a say; any cross-user or multi-user room call is never Yolo.
+    // S3 + S4: caller, bot owner and device owner each get a say on inherited/shared-bot runs;
+    // direct device shares use the recipient's own approval mode (no cross-user forwarding).
     const rawMode: ApprovalMode = resolveEffectiveApprovalMode(storage, {
       userId: call.userId,
       bot,
       deviceId: device?.id ?? null,
       devicePolicy: device?.policy,
-      ...(device ? { deviceOwnerId: device.userId } : {}),
+      ...(device && !recipientManagedShare
+        ? { deviceOwnerId: device.userId }
+        : {}),
       ownerRequest,
       tool: call.tool.name,
       ...(call.inOwnSandbox === true ? { inOwnSandbox: true } : {}),
     });
     const mode: ApprovalMode =
-      crossUser || bot.userId !== call.userId || roomRun
+      (crossUser && !recipientManagedShare) ||
+      bot.userId !== call.userId ||
+      roomRun
         ? stricterMode(rawMode, NON_OWNER_MODE_CEILING)
         : rawMode;
     const policy = device?.policy ?? approvalPolicy(mode);
@@ -761,6 +838,8 @@ export function createApprovals(options: ApprovalsOptions) {
     const bossDecides = tier === "auto";
     const base = {
       device,
+      directShare,
+      recipientManagedShare,
       granted: false,
       privileged,
       terminalLine,
@@ -1060,9 +1139,15 @@ export function createApprovals(options: ApprovalsOptions) {
   };
 
   const bossStillDecides = (call: CallToAuthorize): boolean => {
-    const { device, verdict, risk, roomRun } = verdictFor(call);
+    const { device, recipientManagedShare, verdict, risk, roomRun } =
+      verdictFor(call);
     if (roomRun) return false;
-    if (device !== null && device.userId !== call.userId && risk !== "read") {
+    if (
+      device !== null &&
+      device.userId !== call.userId &&
+      !recipientManagedShare &&
+      risk !== "read"
+    ) {
       return false;
     }
     return (
@@ -1089,6 +1174,7 @@ export function createApprovals(options: ApprovalsOptions) {
 
     const {
       device,
+      recipientManagedShare,
       verdict,
       granted,
       sourceAt,
@@ -1123,10 +1209,12 @@ export function createApprovals(options: ApprovalsOptions) {
       return verdict;
     }
 
-    const sharedDevice = device !== null && device.userId !== userId;
+    const sharedDevice =
+      device !== null && device.userId !== userId && !recipientManagedShare;
     const highImpactCall = risk === "destructive" || privileged;
     // M1 + M7: the device owner (never the LLM judge) decides every non-read call on an
-    // inherited/shared device, and room runs never feed attacker room text into the judge.
+    // inherited shared-bot device, and room runs never feed attacker room text into the judge.
+    // Direct device shares use the recipient's own approval mode & Approval brain.
     const bossCannotReview =
       roomRun ||
       (sharedDevice && risk !== "read") ||
@@ -1136,7 +1224,8 @@ export function createApprovals(options: ApprovalsOptions) {
       (privileged && device === null && !call.runtime);
     const bossReviews =
       verdict.judge && options.judge !== undefined && !bossCannotReview;
-    const ownDevice = device === null || device.userId === userId;
+    const ownDevice =
+      device === null || device.userId === userId || recipientManagedShare;
 
     const unattendedDenial = (bossReason?: string): Authorization => ({
       decision: "deny",
@@ -1403,7 +1492,16 @@ export function createApprovals(options: ApprovalsOptions) {
       };
     }
 
-    const decider = device && device.userId !== userId ? device.userId : userId;
+    const recipientManagedApproval =
+      device !== null &&
+      device.userId !== userId &&
+      call.bot.userId === userId &&
+      typeof storage.devices.getShare === "function" &&
+      storage.devices.getShare(device.id, userId) !== null;
+    const decider =
+      device && device.userId !== userId && !recipientManagedApproval
+        ? device.userId
+        : userId;
     const shownArgs =
       call.tool.name === "terminal_send" && terminalLine !== undefined
         ? { ...call.args, line: terminalLine }
@@ -1951,11 +2049,15 @@ export function createApprovals(options: ApprovalsOptions) {
         ? [device.userId, ...device.sharedWith]
         : [device.userId];
     for (const u of to) {
+      const shaped =
+        typeof storage.devices.viewFor === "function"
+          ? storage.devices.viewFor(u, device)
+          : u === device.userId
+            ? device
+            : { ...device, sharedWith: [] };
       emit(u, {
         type: "device.updated",
-        data: {
-          device: u === device.userId ? device : { ...device, sharedWith: [] },
-        },
+        data: { device: shaped },
       });
     }
   };
@@ -1990,7 +2092,7 @@ export function createApprovals(options: ApprovalsOptions) {
   const approvalSettings = (userId: UserId) => {
     const bots = storage.bots.list(userId);
     const devices = storage.devices
-      .list(userId)
+      .listAccessible(userId)
       .filter((d) => d.revokedAt === undefined);
     const botIds = new Set<string>(bots.map((b) => b.id));
     const deviceIds = new Set<string>(devices.map((d) => d.id));
@@ -2011,6 +2113,7 @@ export function createApprovals(options: ApprovalsOptions) {
         id: d.id,
         name: d.name,
         status: d.status,
+        ...(d.sharedAccess ? { sharedAccess: d.sharedAccess } : {}),
       })),
     };
   };
@@ -2598,26 +2701,233 @@ export function createApprovals(options: ApprovalsOptions) {
         "device.share": (conn: ClientConnection, p) => {
           const userId = conn.identity.userId;
           const device = storage.devices.get(userId, p.deviceId);
-          if (!device) throw notFound();
+          if (!device || device.revokedAt !== undefined) throw notFound();
           const target = storage.users.get(p.targetUserId);
           if (p.targetUserId === userId || !target || target.disabled) {
             throw invalid(
               "targetUserId must be another active user of this Hub",
             );
           }
-          const others = device.sharedWith.filter((u) => u !== p.targetUserId);
-          if (p.shared && others.length >= LIMITS.list) {
+          if (!p.shared) {
+            const updated = stream.commit((emit) => {
+              const removed = storage.devices.removeShareForRecipient(
+                userId,
+                device.id,
+                p.targetUserId,
+              );
+              const fresh = storage.devices.get(userId, device.id);
+              if (!fresh) throw notFound();
+              if (removed) {
+                emit(p.targetUserId, {
+                  type: "device.deleted",
+                  data: { deviceId: device.id },
+                });
+              }
+              emitDevice(emit, fresh);
+              writeAudit(userId, {
+                kind: "device.shared",
+                deviceId: fresh.id,
+                detail: { targetUserId: p.targetUserId, shared: false },
+              });
+              return fresh;
+            });
+            judgeCache.clear();
+            return { device: updated };
+          }
+          const existingShares = storage.devices.listShares(userId, device.id);
+          const alreadyShared = existingShares.some(
+            (s) => s.recipientUserId === p.targetUserId,
+          );
+          if (
+            !alreadyShared &&
+            existingShares.length >= DEVICE_SHARE_LIMITS.sharesPerDevice
+          ) {
             throw invalid("this device is shared with too many users");
           }
-          return {
-            device: updateOwnedDevice(
-              userId,
-              device.id,
-              { sharedWith: p.shared ? [...others, p.targetUserId] : others },
-              "device.shared",
-              { targetUserId: p.targetUserId, shared: p.shared },
-            ),
-          };
+          const level = p.level ?? "read_only";
+          const scope = p.scope ?? "whole";
+          let allowedFolders: string[] | null = null;
+          if (scope === "folders") {
+            const rawFolders = p.allowedFolders ?? [];
+            if (rawFolders.length === 0) {
+              throw invalid("choose at least one folder to share");
+            }
+            const normalized: string[] = [];
+            const seen = new Set<string>();
+            for (const folder of rawFolders) {
+              const reason = deviceShareFolderRefusal(folder, {
+                home: device.info?.homeDir,
+              });
+              if (reason) throw invalid(reason);
+              const clean = normalizeDeviceShareFolder(folder);
+              if (!seen.has(clean)) {
+                seen.add(clean);
+                normalized.push(clean);
+              }
+            }
+            allowedFolders = normalized;
+          }
+          const updated = stream.commit((emit) => {
+            storage.devices.upsertShare(userId, {
+              deviceId: device.id,
+              recipientUserId: p.targetUserId,
+              level,
+              scope,
+              allowedFolders,
+              at: now(),
+            });
+            const fresh = storage.devices.get(userId, device.id);
+            if (!fresh) throw notFound();
+            emitDevice(emit, fresh);
+            writeAudit(userId, {
+              kind: "device.shared",
+              deviceId: fresh.id,
+              detail: {
+                targetUserId: p.targetUserId,
+                shared: true,
+                level,
+                scope,
+                ...(allowedFolders ? { allowedFolders } : {}),
+              },
+            });
+            return fresh;
+          });
+          judgeCache.clear();
+          return { device: updated };
+        },
+
+        "device.share.list": (conn: ClientConnection, p) => {
+          const userId = conn.identity.userId;
+          if (p.deviceId !== undefined) {
+            const owned = storage.devices.get(userId, p.deviceId);
+            if (!owned || owned.revokedAt !== undefined) throw notFound();
+          }
+          const ownedDevices = storage.devices
+            .list(userId)
+            .filter((d) => d.revokedAt === undefined);
+          const shares: DeviceShareView[] = storage.devices
+            .listShares(userId, p.deviceId)
+            .map(({ ownerUserId: _o, ...share }) => ({
+              ...share,
+              recipientName:
+                storage.users.get(share.recipientUserId)?.displayName ??
+                "Removed member",
+            }));
+          const recipients =
+            ownedDevices.length > 0 ? storage.users.shareTargets(userId) : [];
+          return { shares, recipients };
+        },
+
+        "device.share.upsert": (conn: ClientConnection, p) => {
+          const userId = conn.identity.userId;
+          const device = storage.devices.get(userId, p.deviceId);
+          if (!device || device.revokedAt !== undefined) throw notFound();
+          const target = storage.users.get(p.recipientUserId);
+          if (p.recipientUserId === userId || !target || target.disabled) {
+            throw invalid(
+              "recipientUserId must be another active user of this Hub",
+            );
+          }
+          const existingShares = storage.devices.listShares(userId, device.id);
+          const alreadyShared = existingShares.some(
+            (s) => s.recipientUserId === p.recipientUserId,
+          );
+          if (
+            !alreadyShared &&
+            existingShares.length >= DEVICE_SHARE_LIMITS.sharesPerDevice
+          ) {
+            throw new RpcError(
+              ErrorCode.Conflict,
+              "this device is shared with too many users",
+            );
+          }
+          let allowedFolders: string[] | null = null;
+          if (p.scope === "folders") {
+            const rawFolders = p.allowedFolders ?? [];
+            if (rawFolders.length === 0) {
+              throw invalid("choose at least one folder to share");
+            }
+            const normalized: string[] = [];
+            const seen = new Set<string>();
+            for (const folder of rawFolders) {
+              const reason = deviceShareFolderRefusal(folder, {
+                home: device.info?.homeDir,
+              });
+              if (reason) throw invalid(reason);
+              const clean = normalizeDeviceShareFolder(folder);
+              if (!seen.has(clean)) {
+                seen.add(clean);
+                normalized.push(clean);
+              }
+            }
+            allowedFolders = normalized;
+          }
+          const result = stream.commit((emit) => {
+            const saved = storage.devices.upsertShare(userId, {
+              deviceId: device.id,
+              recipientUserId: p.recipientUserId,
+              level: p.level,
+              scope: p.scope,
+              allowedFolders,
+              at: now(),
+            });
+            const fresh = storage.devices.get(userId, device.id);
+            if (!fresh) throw notFound();
+            emitDevice(emit, fresh);
+            writeAudit(userId, {
+              kind: "device.shared",
+              deviceId: fresh.id,
+              detail: {
+                shareId: saved.id,
+                targetUserId: saved.recipientUserId,
+                shared: true,
+                level: saved.level,
+                scope: saved.scope,
+                ...(saved.allowedFolders
+                  ? { allowedFolders: saved.allowedFolders }
+                  : {}),
+              },
+            });
+            const { ownerUserId: _o, ...rest } = saved;
+            const shareView: DeviceShareView = {
+              ...rest,
+              recipientName: target.displayName,
+            };
+            return { share: shareView, device: fresh };
+          });
+          judgeCache.clear();
+          return result;
+        },
+
+        "device.share.remove": (conn: ClientConnection, p) => {
+          const userId = conn.identity.userId;
+          const existing = storage.devices.getShareById(userId, p.shareId);
+          if (!existing) return { removed: false };
+          const result = stream.commit((emit) => {
+            const removed = storage.devices.removeShare(userId, p.shareId);
+            if (!removed) return { removed: false as const };
+            emit(removed.recipientUserId, {
+              type: "device.deleted",
+              data: { deviceId: removed.deviceId },
+            });
+            const fresh = storage.devices.get(userId, removed.deviceId);
+            if (fresh) emitDevice(emit, fresh);
+            writeAudit(userId, {
+              kind: "device.shared",
+              deviceId: removed.deviceId,
+              detail: {
+                shareId: removed.id,
+                targetUserId: removed.recipientUserId,
+                shared: false,
+              },
+            });
+            return {
+              removed: true as const,
+              ...(fresh ? { device: fresh } : {}),
+            };
+          });
+          judgeCache.clear();
+          return result;
         },
 
         "user.setAvatar": (conn: ClientConnection, p) => {
@@ -2635,7 +2945,7 @@ export function createApprovals(options: ApprovalsOptions) {
           const userId = conn.identity.userId;
           const bot = storage.bots.getVisible(userId, p.botId);
           if (!bot || bot.userId !== userId) throw notFound();
-          const device = storage.devices.get(userId, p.deviceId);
+          const device = storage.devices.getAccessible(userId, p.deviceId);
           if (!device || device.revokedAt !== undefined) throw notFound();
           stream.commit((emit) => {
             if (p.mode === null) {

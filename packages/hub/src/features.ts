@@ -88,6 +88,7 @@ function needs(
   }
   if (
     method === "device.share" ||
+    method.startsWith("device.share.") ||
     method === "bot.shareTargets" ||
     method === "bot.memberConversations" ||
     method === "bot.readConversation" ||

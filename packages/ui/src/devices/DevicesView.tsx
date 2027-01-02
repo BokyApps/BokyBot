@@ -229,6 +229,10 @@ export interface DevicesViewProps {
   /** Permanently delete a device. Without it no button is shown. */
   onDelete?: (device: Device) => void;
   /**
+   * Opens a device's sharing modal. Without it no Share button is shown.
+   */
+  onShare?: (device: Device) => void;
+  /**
    * Opens a device's settings (U-13). Without it no button is shown, so a view that doesn't
    * manage devices stays a plain list.
    */
@@ -258,6 +262,7 @@ export function DevicesView({
   onRename,
   onRevoke,
   onDelete,
+  onShare,
   onManage,
   canManage,
   addHint,
@@ -435,10 +440,15 @@ export function DevicesView({
                       : "Queue update"
                   : undefined;
             const showRename = onRename !== undefined && mayManage(device);
-
+            const showShare = onShare !== undefined && mayManage(device);
             const showSettings = onManage !== undefined && mayManage(device);
             const showRevoke = onRevoke !== undefined && mayManage(device);
             const showDelete = onDelete !== undefined && mayManage(device);
+            const isSharedWithMe =
+              device.sharedAccess !== undefined || !mayManage(device);
+            const sharedCount = mayManage(device)
+              ? device.sharedWith.length
+              : 0;
             const isRenaming =
               showRename &&
               device.revokedAt === undefined &&
@@ -488,9 +498,55 @@ export function DevicesView({
                   </span>
                 </div>
 
+                {isSharedWithMe && device.sharedAccess ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    <span className="rounded-card border border-border bg-surface-2 px-2 py-0.5 text-xs text-muted">
+                      Shared by {device.sharedAccess.ownerName}
+                    </span>
+                    <span className="rounded-card border border-border bg-surface-2 px-2 py-0.5 text-xs font-medium text-fg">
+                      {device.sharedAccess.level === "trusted"
+                        ? "Trusted"
+                        : "Read-only"}
+                    </span>
+                    <span className="rounded-card border border-border bg-surface-2 px-2 py-0.5 text-xs text-muted">
+                      {device.sharedAccess.scope === "folders"
+                        ? `${device.sharedAccess.allowedFolders?.length ?? 0} ${
+                            (
+                              device.sharedAccess.allowedFolders?.length ?? 0
+                            ) === 1
+                              ? "folder"
+                              : "folders"
+                          }`
+                        : "Whole device"}
+                    </span>
+                  </div>
+                ) : sharedCount > 0 && device.revokedAt === undefined ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                    <span className="rounded-card border border-border bg-surface-2 px-2 py-0.5 text-xs text-muted">
+                      Shared with {sharedCount}{" "}
+                      {sharedCount === 1 ? "person" : "people"}
+                    </span>
+                  </div>
+                ) : null}
+
                 <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-sm">
                   <dt className="text-muted">System</dt>
                   <dd className="truncate">{describeOs(device) ?? "—"}</dd>
+
+                  {isSharedWithMe &&
+                  device.sharedAccess?.scope === "folders" &&
+                  device.sharedAccess.allowedFolders &&
+                  device.sharedAccess.allowedFolders.length > 0 ? (
+                    <>
+                      <dt className="text-muted">Shared folders</dt>
+                      <dd
+                        className="min-w-0 break-all font-mono text-xs"
+                        dir="auto"
+                      >
+                        {device.sharedAccess.allowedFolders.join(", ")}
+                      </dd>
+                    </>
+                  ) : null}
 
                   {version &&
                   mayManage(device) &&
@@ -593,8 +649,21 @@ export function DevicesView({
                   </>
                 ) : // The row's actions, and only when there is one to show: a wrapper with
                 // nothing in it leaves a gap under the row that looks like a missing button.
-                showRename || showSettings || showRevoke || showDelete ? (
+                showRename ||
+                  showShare ||
+                  showSettings ||
+                  showRevoke ||
+                  showDelete ? (
                   <div className="mt-2 flex flex-wrap gap-2">
+                    {showShare ? (
+                      <button
+                        type="button"
+                        className="min-h-11 rounded-card border border-border px-3 py-1 text-sm font-medium"
+                        onClick={() => onShare?.(device)}
+                      >
+                        Share
+                      </button>
+                    ) : null}
                     {showRename ? (
                       <button
                         type="button"

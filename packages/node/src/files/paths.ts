@@ -21,6 +21,7 @@ import { existsSync } from "node:fs";
 import { type FileHandle, mkdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import {
+  deviceShareFolderRefusal,
   type ErrorInfo,
   sandboxPathRefusal,
   type ToolCallSandbox,
@@ -209,16 +210,27 @@ export async function checkedPath(
 /** Where each bot's scratch folder lives, under the node user's home (SB-03). */
 export const SCRATCH_DIR = "bokybot-scratch";
 
+export function isAbsoluteToolPath(
+  raw: string,
+  platform: NodeJS.Platform,
+): boolean {
+  if (platform === "win32") {
+    return /^[A-Za-z]:[\\/]/.test(raw);
+  }
+  return raw.startsWith("/");
+}
+
 /**
  * The real folders a `sandboxed` or `scoped` call may use (SB-03, INV-26): the bot's scratch
- * folder first (`rw`), then its `scoped` roots. Relative paths and `~` resolve against the
- * scratch folder, as `/work` is the container's working directory.
+ * folder first (`rw`), then its `scoped` roots. When `strictRoots` is true (folder-scoped
+ * device shares), no scratch folder is created or added and only `roots` are accessible.
  */
 export interface Confinement {
   roots: readonly [
-    { path: string; ro: false },
+    { path: string; ro: boolean },
     ...{ path: string; ro: boolean }[],
   ];
+  strictRoots?: boolean | undefined;
 }
 
 /**
@@ -259,6 +271,42 @@ export async function confinementFor(
     };
   }
   const p = flavour(ctx.platform);
+  const allowedReal = await realAllowed(ctx);
+  const overlaps = (real: string) =>
+    protectedReal.some(
+      (x) =>
+        inside(x, real, ctx) ||
+        (inside(real, x, ctx) && !isCarvedOut(real, x, ctx, allowedReal)),
+    );
+  if (sandbox.strictRoots === true) {
+    let home: string;
+    try {
+      home = await realpath(ctx.home);
+    } catch {
+      home = ctx.home;
+    }
+    const listed: { path: string; ro: boolean }[] = [];
+    for (const root of sandbox.roots) {
+      let real: string;
+      try {
+        real = await realpath(root.path);
+        const info = await stat(real);
+        if (!info.isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      if (deviceShareFolderRefusal(real, { home }) || overlaps(real)) continue;
+      listed.push({ path: real, ro: root.ro });
+    }
+    const [first, ...rest] = listed;
+    if (!first) {
+      return {
+        code: "path_outside_sandbox",
+        message: "path: no shared folders are accessible on this device",
+      };
+    }
+    return { roots: [first, ...rest], strictRoots: true };
+  }
   const segments =
     sandbox.user !== undefined
       ? [SCRATCH_DIR, sandbox.user, sandbox.bot]
@@ -285,13 +333,6 @@ export async function confinementFor(
       message: "this bot's scratch folder is missing, moved or a symlink",
     };
   }
-  const allowedReal = await realAllowed(ctx);
-  const overlaps = (real: string) =>
-    protectedReal.some(
-      (x) =>
-        inside(x, real, ctx) ||
-        (inside(real, x, ctx) && !isCarvedOut(real, x, ctx, allowedReal)),
-    );
   if (overlaps(scratch)) {
     return {
       code: "path_protected",

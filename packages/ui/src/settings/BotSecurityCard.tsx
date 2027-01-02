@@ -27,6 +27,7 @@ import type {
   BotSandbox,
   Device,
   DeviceId,
+  DeviceShareAccess,
 } from "@bokybot/protocol";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
@@ -223,22 +224,36 @@ export function BotSecurityCard({
     [savedSandbox, sandbox],
   );
 
-  // Use owned devices for folder mounting and device access toggles; fall back to
-  // approval settings devices when only approval settings were loaded.
+  // Use accessible devices (owned + shared) for device access toggles, carrying `sharedAccess`
+  // from either the live store or approval settings. Folder mounting stays owned-only.
   const editableDevices = useMemo(() => {
-    if (ownedDevices.length > 0) return ownedDevices;
+    const shareById = new Map(
+      settings.devices.map((d) => [d.id, d.sharedAccess] as const),
+    );
+    if (ownedDevices.length > 0) {
+      return ownedDevices.map((d) => {
+        const sharedAccess = d.sharedAccess ?? shareById.get(d.id);
+        return sharedAccess ? { ...d, sharedAccess } : d;
+      });
+    }
     return settings.devices.map(
       (d) =>
         ({
           id: d.id,
           name: d.name,
           status: d.status,
+          ...(d.sharedAccess ? { sharedAccess: d.sharedAccess } : {}),
           userId: fullBot?.userId ?? ("usr_self" as Device["userId"]),
           kind: "desktop",
           createdAt: 0,
         }) as Device,
     );
   }, [ownedDevices, settings.devices, fullBot?.userId]);
+
+  const folderMountDevices = useMemo(
+    () => editableDevices.filter((d) => d.sharedAccess === undefined),
+    [editableDevices],
+  );
 
   const statusByDeviceId = useMemo(
     () => new Map(settings.devices.map((d) => [d.id, d.status] as const)),
@@ -355,6 +370,7 @@ export function BotSecurityCard({
                 botId={bot.id}
                 deviceName={device.name}
                 online={device.status === "online"}
+                sharedAccess={device.sharedAccess}
                 override={overrideFor(settings, bot.id, device.id)}
                 defaultMode={settings.defaultMode}
                 effective={effectiveModeFor(settings, bot, device.id)}
@@ -381,7 +397,7 @@ export function BotSecurityCard({
                 : undefined
             }
             sandbox={sandbox}
-            devices={editableDevices}
+            devices={folderMountDevices}
             shared={shared}
             migrated={fullBot?.sandboxMigrated === true}
             busy={savingBot}
@@ -436,9 +452,13 @@ export function BotSecurityCard({
                     savedSandbox.mode === "host" &&
                     sandbox.mode === "host" &&
                     savedAllowed &&
-                    allowed;
+                    allowed &&
+                    d.sharedAccess?.level !== "read_only";
                   const pendingApprovals =
-                    sandbox.mode === "host" && allowed && !showApprovals;
+                    sandbox.mode === "host" &&
+                    allowed &&
+                    !showApprovals &&
+                    d.sharedAccess?.level !== "read_only";
                   return (
                     <li
                       key={d.id}
@@ -483,18 +503,35 @@ export function BotSecurityCard({
                         </span>
                       </label>
 
-                      {showApprovals ? (
-                        <DeviceApprovalControls
-                          botId={bot.id}
-                          deviceName={d.name}
-                          override={overrideFor(settings, bot.id, d.id)}
-                          defaultMode={settings.defaultMode}
-                          effective={effectiveModeFor(settings, bot, d.id)}
-                          busy={savingKeys.has(`${bot.id}:${d.id}`)}
-                          onPick={(mode) =>
-                            void onSetOverride(d.id, d.name, mode)
-                          }
-                        />
+                      {d.sharedAccess ? (
+                        <SharedDeviceBadges sharedAccess={d.sharedAccess} />
+                      ) : null}
+
+                      {d.sharedAccess?.level === "read_only" && allowed ? (
+                        <p className="text-xs text-muted">
+                          Read-only share — writes, edits, shell, terminals, and
+                          GUI are blocked even in Full access or Yolo.
+                        </p>
+                      ) : showApprovals ? (
+                        <>
+                          {d.sharedAccess?.scope === "folders" ? (
+                            <p className="text-xs text-muted">
+                              Restricted to shared folders — shell, terminals,
+                              and GUI are blocked.
+                            </p>
+                          ) : null}
+                          <DeviceApprovalControls
+                            botId={bot.id}
+                            deviceName={d.name}
+                            override={overrideFor(settings, bot.id, d.id)}
+                            defaultMode={settings.defaultMode}
+                            effective={effectiveModeFor(settings, bot, d.id)}
+                            busy={savingKeys.has(`${bot.id}:${d.id}`)}
+                            onPick={(mode) =>
+                              void onSetOverride(d.id, d.name, mode)
+                            }
+                          />
+                        </>
                       ) : pendingApprovals ? (
                         <p className="text-xs text-muted">
                           Save changes to configure per-device approval modes.
@@ -563,10 +600,34 @@ export function BotSecurityCard({
   );
 }
 
+function SharedDeviceBadges({
+  sharedAccess,
+}: {
+  sharedAccess: DeviceShareAccess;
+}) {
+  const folderCount = sharedAccess.allowedFolders?.length ?? 0;
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+      <span className="rounded-card border border-border bg-surface-2 px-1.5 py-0.5 text-muted">
+        Shared by {sharedAccess.ownerName}
+      </span>
+      <span className="rounded-card border border-border bg-surface-2 px-1.5 py-0.5 font-medium text-fg">
+        {sharedAccess.level === "trusted" ? "Trusted" : "Read-only"}
+      </span>
+      <span className="rounded-card border border-border bg-surface-2 px-1.5 py-0.5 text-muted">
+        {sharedAccess.scope === "folders"
+          ? `${folderCount} ${folderCount === 1 ? "folder" : "folders"}`
+          : "Whole device"}
+      </span>
+    </div>
+  );
+}
+
 export function DeviceApprovalRow({
   botId,
   deviceName,
   online,
+  sharedAccess,
   override,
   defaultMode,
   effective,
@@ -576,6 +637,7 @@ export function DeviceApprovalRow({
   botId: BotId;
   deviceName: string;
   online: boolean;
+  sharedAccess?: DeviceShareAccess | undefined;
   override: ApprovalMode | null;
   defaultMode: ApprovalMode;
   effective: ApprovalMode;
@@ -601,19 +663,29 @@ export function DeviceApprovalRow({
           <span className="sr-only">{online ? "online" : "offline"}</span>
         </span>
         <span className="shrink-0 text-xs text-muted">
-          Effective: {MODE_LABEL[effective]}
+          {sharedAccess?.level === "read_only"
+            ? "Read-only share"
+            : `Effective: ${MODE_LABEL[effective]}`}
         </span>
       </div>
-      <DeviceApprovalControls
-        botId={botId}
-        deviceName={deviceName}
-        override={override}
-        defaultMode={defaultMode}
-        effective={effective}
-        busy={busy}
-        onPick={onPick}
-        showEffective={false}
-      />
+      {sharedAccess ? <SharedDeviceBadges sharedAccess={sharedAccess} /> : null}
+      {sharedAccess?.level === "read_only" ? (
+        <p className="text-xs text-muted">
+          Read-only share — writes, edits, shell, terminals, and GUI are
+          blocked.
+        </p>
+      ) : (
+        <DeviceApprovalControls
+          botId={botId}
+          deviceName={deviceName}
+          override={override}
+          defaultMode={defaultMode}
+          effective={effective}
+          busy={busy}
+          onPick={onPick}
+          showEffective={false}
+        />
+      )}
     </li>
   );
 }

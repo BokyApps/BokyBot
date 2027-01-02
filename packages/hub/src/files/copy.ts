@@ -24,6 +24,7 @@ import {
 import { z } from "zod";
 import {
   checkConfinedFileCall,
+  effectiveDeviceShareRoots,
   effectiveScopedRoots,
   resolveSandboxMode,
 } from "../agent/sandbox.ts";
@@ -220,6 +221,32 @@ export function sandboxCopyTool(options: SandboxCopyOptions): HubTool {
       };
     }
 
+    const directShare =
+      accessible !== null && device.userId !== ctx.userId
+        ? (device.sharedAccess ?? null)
+        : null;
+    if (accessible !== null && device.userId !== ctx.userId && !directShare) {
+      return {
+        ok: false,
+        code: "device_not_found",
+        message: `device "${handle}" is not accessible`,
+      };
+    }
+    if (directShare?.level === "read_only" && mode === "write") {
+      return {
+        ok: false,
+        code: "path_read_only",
+        message: `device "${handle}" is shared as read-only`,
+      };
+    }
+    const shareConstraint = directShare
+      ? {
+          level: directShare.level,
+          scope: directShare.scope,
+          allowedFolders: directShare.allowedFolders ?? null,
+        }
+      : null;
+
     const liveBot = options.getLiveBot?.(ctx.userId, ctx.bot.id) ?? ctx.bot;
     const ceiling = options.sandboxCeiling?.(device.id);
     const snapRes = resolveSandboxMode({
@@ -227,12 +254,14 @@ export function sandboxCopyTool(options: SandboxCopyOptions): HubTool {
       userId: ctx.userId,
       deviceOwnerId: device.userId,
       ceiling,
+      deviceShare: shareConstraint,
     });
     const liveRes = resolveSandboxMode({
       bot: liveBot,
       userId: ctx.userId,
       deviceOwnerId: device.userId,
       ceiling,
+      deviceShare: shareConstraint,
     });
     const rank = { sandboxed: 0, scoped: 1, host: 2 } as const;
     const resolvedMode: SandboxMode =
@@ -241,6 +270,35 @@ export function sandboxCopyTool(options: SandboxCopyOptions): HubTool {
       inherited !== null && resolvedMode === "host"
         ? "sandboxed"
         : resolvedMode;
+
+    if (shareConstraint?.scope === "folders") {
+      const shareRoots = effectiveDeviceShareRoots(
+        shareConstraint,
+        ctx.bot,
+        liveBot,
+        device.id,
+      );
+      if (shareRoots.length === 0) {
+        return {
+          ok: false,
+          code: "path_outside_sandbox",
+          message: `no shared folders are accessible on "${handle}"`,
+        };
+      }
+      return {
+        ok: true,
+        device,
+        node,
+        sandbox: {
+          bot: ctx.bot.id,
+          user: ctx.userId,
+          roots: shareRoots,
+          strictRoots: true,
+        },
+        sandboxMode: "scoped",
+        roots: shareRoots,
+      };
+    }
 
     if (effectiveMode === "host") {
       return {
@@ -335,6 +393,7 @@ export function sandboxCopyTool(options: SandboxCopyOptions): HubTool {
             args: { path: args.toPath },
             mode: dest.sandboxMode,
             roots: dest.roots,
+            ...(dest.sandbox?.strictRoots ? { strictRoots: true } : {}),
           });
           if (check) return toolError(check.code, check.message);
         }
@@ -422,6 +481,7 @@ export function sandboxCopyTool(options: SandboxCopyOptions): HubTool {
             args: { path: args.fromPath },
             mode: src.sandboxMode,
             roots: src.roots,
+            ...(src.sandbox?.strictRoots ? { strictRoots: true } : {}),
           });
           if (check) return toolError(check.code, check.message);
         }

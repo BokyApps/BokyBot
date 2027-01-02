@@ -15,6 +15,7 @@ import {
   type ErrorInfo,
   hashArgs,
   isSandboxDesktopBoxId,
+  isToolAllowedByDeviceShare,
   LIMITS,
   MAX_ATTACHMENTS,
   mentionsSudo,
@@ -39,6 +40,7 @@ import {
   isLocalWorkspaceFileOp,
   isSafeLocalTestCommand,
 } from "../../approvals/local-workspace.ts";
+import { isPrivilegedDiagnostics } from "../../approvals/privileged.ts";
 import { effectiveCommandRisk } from "../../approvals/shell-risk.ts";
 import {
   type InheritedDeviceScope,
@@ -77,6 +79,7 @@ import type { RunAccess } from "../runs/access.ts";
 import {
   canRunConfined,
   checkConfinedFileCall,
+  effectiveDeviceShareRoots,
   isNoSandboxEngine,
   narrowerResolution,
   resolveSandboxMode,
@@ -1549,6 +1552,38 @@ export function createToolExecutionPipeline(
               const liveBot = storage.bots.getVisible(userId, bot.id);
               if (!liveBot) throw ctx.notFound();
               deviceOwner = info.ownerId;
+              const viaSharedBot =
+                !useSandboxHost &&
+                inherited?.deviceIds.includes(info.deviceId) === true &&
+                info.ownerId === inherited.botOwnerId;
+              const directShare =
+                !useSandboxHost &&
+                !viaSharedBot &&
+                info.ownerId !== userId &&
+                typeof storage.devices?.getShare === "function"
+                  ? storage.devices.getShare(info.deviceId, userId)
+                  : null;
+              if (!useSandboxHost && !viaSharedBot && info.ownerId !== userId) {
+                if (!directShare) {
+                  throw new ToolRouteError("device_not_found");
+                }
+                if (
+                  !isToolAllowedByDeviceShare(spec.name, directShare) ||
+                  (directShare.level === "read_only" &&
+                    isPrivilegedDiagnostics({
+                      tool: spec.name,
+                      args: outboundArgs,
+                    }))
+                ) {
+                  throw new ToolRouteError(
+                    "sandbox_confined",
+                    undefined,
+                    directShare.level === "read_only"
+                      ? "this shared device is read-only"
+                      : "this tool is not allowed on a folder-scoped shared device",
+                  );
+                }
+              }
               // SB-03/OB-96: enforce the narrower of run snapshot and live bot sandbox mode.
               const resolveFor = (b: Bot) =>
                 resolveSandboxMode({
@@ -1556,6 +1591,7 @@ export function createToolExecutionPipeline(
                   userId,
                   deviceOwnerId: info.ownerId,
                   ceiling: ctx.sandboxCeiling?.(info.deviceId),
+                  deviceShare: directShare,
                 });
               const fromSnapshot = resolveFor(bot);
               const fromLive = resolveFor(liveBot);
@@ -1573,10 +1609,6 @@ export function createToolExecutionPipeline(
                     (h) => h.device.id === info.deviceId,
                   )?.device.name ?? info.deviceId);
               const onHost = sandbox.mode === "host";
-              const viaSharedBot =
-                !useSandboxHost &&
-                inherited?.deviceIds.includes(info.deviceId) === true &&
-                info.ownerId === inherited.botOwnerId;
               // S3 dual identity: who asked, whose bot, whose device.
               const identities =
                 !useSandboxHost &&
@@ -1585,7 +1617,16 @@ export function createToolExecutionPipeline(
                       actorUserId: userId,
                       botOwnerUserId: bot.userId,
                       deviceOwnerUserId: info.ownerId,
-                      ...(viaSharedBot ? { via: "shared_bot" } : {}),
+                      ...(viaSharedBot
+                        ? { via: "shared_bot" }
+                        : directShare
+                          ? {
+                              via: "shared_device",
+                              shareId: directShare.id,
+                              shareLevel: directShare.level,
+                              shareScope: directShare.scope,
+                            }
+                          : {}),
                     }
                   : {};
               const dispatchedAt = now();
@@ -1608,18 +1649,20 @@ export function createToolExecutionPipeline(
                 },
               });
               // The device owner's own audit log records every call that leaves for their
-              // device through the bot they shared, so it never happens out of sight.
+              // device through a shared bot OR a directly shared device, so it never happens out of sight.
               const auditForDeviceOwner = (): void => {
-                if (!viaSharedBot) return;
+                if (!viaSharedBot && !directShare) return;
                 const { userId: _actor, ...shared } = auditBase;
                 const ownerAuditId = storage.audit.open({
                   ...shared,
                   userId: info.ownerId,
                   ts: dispatchedAt,
-                  kind: "shared_bot.tool_call",
+                  kind: viaSharedBot ? "shared_bot.tool_call" : "tool.call",
                   callId: info.callId,
                   deviceId: info.deviceId,
-                  summary: `${spec.name} ran on ${deviceName} in a sandbox through your shared bot "${bot.name}" for another Hub user`,
+                  summary: viaSharedBot
+                    ? `${spec.name} ran on ${deviceName} in a sandbox through your shared bot "${bot.name}" for another Hub user`
+                    : `${spec.name} ran on shared device ${deviceName} via bot "${bot.name}"`,
                   detail: { sandboxMode: sandbox.mode, ...identities },
                 });
                 storage.audit.close(info.ownerId, ownerAuditId, {
@@ -1659,8 +1702,57 @@ export function createToolExecutionPipeline(
                 };
               }
               if (onHost) {
+                auditForDeviceOwner();
                 registerHelp(info);
                 return undefined;
+              }
+              if (directShare?.scope === "folders") {
+                const shareRoots = effectiveDeviceShareRoots(
+                  directShare,
+                  dispatchBot,
+                  dispatchBot === bot ? liveBot : bot,
+                  info.deviceId,
+                );
+                if (shareRoots.length === 0) {
+                  throw new ToolRouteError(
+                    "path_outside_sandbox",
+                    undefined,
+                    "path: no shared folders are accessible on this device",
+                  );
+                }
+                const effectiveArgs =
+                  outboundArgs.path === undefined &&
+                  shareRoots.length === 1 &&
+                  (spec.name === "files_list" ||
+                    spec.name === "files_glob" ||
+                    spec.name === "files_grep")
+                    ? { ...outboundArgs, path: shareRoots[0]?.path }
+                    : outboundArgs;
+                const fileRefusal = checkConfinedFileCall({
+                  tool: spec.name,
+                  args: effectiveArgs,
+                  mode: "scoped",
+                  roots: shareRoots,
+                  strictRoots: true,
+                });
+                if (fileRefusal) {
+                  throw new ToolRouteError(
+                    fileRefusal.code,
+                    undefined,
+                    fileRefusal.message,
+                  );
+                }
+                auditForDeviceOwner();
+                return {
+                  tool: spec.name,
+                  args: effectiveArgs,
+                  sandbox: {
+                    bot: dispatchBot.id,
+                    user: userId,
+                    roots: shareRoots,
+                    strictRoots: true,
+                  },
+                };
               }
               if (!canRunConfined(spec.name)) {
                 throw new ToolRouteError(

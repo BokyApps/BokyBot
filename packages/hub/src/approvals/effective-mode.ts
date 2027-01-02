@@ -54,18 +54,22 @@ export function defaultModeOf(
   return storage.users.get(userId)?.approvalMode ?? DEFAULT_APPROVAL_MODE;
 }
 
-/** Whether a call is the owner's own direct request on their own bot and device. */
+/** Whether a call is the owner's own direct request on their own bot and device (or direct device share). */
 export function isOwnerRequest(input: {
   userId: UserId;
   bot: Pick<Bot, "userId">;
   device: Pick<Device, "userId"> | null;
+  /** True when `device` is directly shared with `userId` via `device_shares` (recipient's own mode applies). */
+  directDeviceShare?: boolean | undefined;
   emailRun?: boolean | undefined;
   externalApp?: boolean | undefined;
   botConfigChange?: "trusted" | "review" | undefined;
 }): boolean {
   return (
     input.bot.userId === input.userId &&
-    (input.device === null || input.device.userId === input.userId) &&
+    (input.device === null ||
+      input.device.userId === input.userId ||
+      input.directDeviceShare === true) &&
     input.emailRun !== true &&
     input.externalApp !== true &&
     input.botConfigChange !== "review"

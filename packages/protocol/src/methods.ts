@@ -101,6 +101,17 @@ import {
   DesktopTunnelPath,
 } from "./desktop.ts";
 import {
+  DEVICE_SHARE_LIMITS,
+  DeviceShareFolder,
+  DeviceShareLevel,
+  DeviceShareListParams,
+  DeviceShareListResult,
+  DeviceShareRemoveParams,
+  DeviceShareScope,
+  DeviceShareUpsertParams,
+  DeviceShareView,
+} from "./device-shares.ts";
+import {
   ApprovalMode,
   ApprovalModeInput,
   ApprovalScope,
@@ -3432,8 +3443,27 @@ export const ClientToHub = {
       deviceId: DeviceId,
       targetUserId: UserId,
       shared: z.boolean(),
+      level: DeviceShareLevel.optional(),
+      scope: DeviceShareScope.optional(),
+      allowedFolders: z
+        .array(DeviceShareFolder)
+        .max(DEVICE_SHARE_LIMITS.maxFolders)
+        .nullable()
+        .optional(),
     }),
     z.object({ device: Device }),
+  ),
+  /** Lists active shares on the caller's owned device(s) and enabled Hub recipients. */
+  "device.share.list": request(DeviceShareListParams, DeviceShareListResult),
+  /** Creates or updates a device share (Read-only or Trusted, whole device or specific folders). */
+  "device.share.upsert": request(
+    DeviceShareUpsertParams,
+    z.object({ share: DeviceShareView, device: Device }),
+  ),
+  /** Revokes one device share immediately by id. Owner only. */
+  "device.share.remove": request(
+    DeviceShareRemoveParams,
+    z.object({ removed: z.boolean(), device: Device.optional() }),
   ),
   /** DF-24: only the authenticated caller's avatar can change (INV-04). */
   "user.setAvatar": request(

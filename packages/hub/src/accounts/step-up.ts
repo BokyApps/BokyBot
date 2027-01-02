@@ -33,6 +33,7 @@ export const STEP_UP_METHODS = [
   "registry.install",
   "device.setPolicy",
   "device.share",
+  "device.share.upsert",
   "device.setBotOnly",
   "user.setApprovalMode",
   "approval.setBotDeviceMode",
@@ -74,6 +75,7 @@ export const STEP_UP_METHODS = [
 export const STRICT_STEP_UP: readonly string[] = [
   "device.approve",
   "device.share",
+  "device.share.upsert",
   "provider.add",
   "provider.update",
   "provider.signIn",

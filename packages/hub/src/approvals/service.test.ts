@@ -275,14 +275,19 @@ describe("pragmatic security defaults (zero everyday friction + real boundaries)
     ).toEqual({ decision: "allow" });
     expect(judged).toBe(0);
 
-    // Shared device owned by Bob and shared with Alice routes approval to Bob with judge skipped.
+    // Inherited shared-bot device owned by Bob routes approval to Bob with judge skipped.
     const bob = seedTenant(h.storage, "bob");
     h.storage.approvals.delete(bob.user.id, bob.approval.id);
-    h.storage.devices.update(bob.user.id, bob.device.id, {
+    const bobSharedBot = h.storage.bots.update(bob.user.id, bob.bot.id, {
+      visibility: "shared",
       sharedWith: [h.alice.user.id],
+      allowedDevices: [bob.device.id],
+      sharedDevices: [bob.device.id],
     });
+    if (!bobSharedBot) throw new Error("bobSharedBot update failed");
     const sharedWaiting = h.approvals.authorize({
       ...h.privilegedCall(h.alice.user.id),
+      bot: bobSharedBot,
       deviceId: bob.device.id,
       args: { command: "rm -rf /srv/bob" },
     });
@@ -2089,17 +2094,24 @@ describe("the three approval modes (decisions.md 2026-12-16)", () => {
       const bobTenant = seedTenant(h.storage, "bob", "member");
       const bob = bobTenant.user.id;
       h.storage.approvals.delete(bob, bobTenant.approval.id);
-      // Bob is in Yolo mode and shares his device with Alice.
+      // Bob is in Yolo mode and exposes his device via a shared bot to Alice.
       h.storage.users.update(bob, { approvalMode: "yolo" });
       h.storage.devices.update(bob, bobTenant.device.id, {
         policy: approvalPolicy("yolo"),
-        sharedWith: [alice],
       });
-      // Alice is ALSO in Yolo mode — cross-user calls MUST still be clamped to at most Auto.
+      const bobSharedBot = h.storage.bots.update(bob, bobTenant.bot.id, {
+        visibility: "shared",
+        sharedWith: [alice],
+        allowedDevices: [bobTenant.device.id],
+        sharedDevices: [bobTenant.device.id],
+      });
+      if (!bobSharedBot) throw new Error("bobSharedBot update failed");
+      // Alice is ALSO in Yolo mode — cross-user shared-bot calls MUST still be clamped to at most Auto.
       h.storage.users.update(alice, { approvalMode: "yolo" });
 
       const sharedCall = (over: Partial<CallToAuthorize>): CallToAuthorize => ({
         ...h.privilegedCall(alice),
+        bot: bobSharedBot,
         deviceId: bobTenant.device.id,
         risk: "exec",
         args: { command: "echo hi" },

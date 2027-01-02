@@ -1670,6 +1670,52 @@ const samples: Record<
       params: { deviceId: f.ids.vm, targetUserId: f.ids.member, shared: true },
       result: { device: { ...f.vm, sharedWith: [f.ids.member] } },
     },
+    "device.share.list": {
+      params: { deviceId: f.ids.vm },
+      result: {
+        shares: [
+          {
+            id: "dsh_0123456789abcdefghjkmnpqrs" as never,
+            deviceId: f.ids.vm,
+            recipientUserId: f.ids.member,
+            recipientName: "Bob",
+            level: "read_only",
+            scope: "folders",
+            allowedFolders: ["/home/alice/Shared"],
+            createdAt: 1_700_000_000_000,
+            updatedAt: 1_700_000_000_000,
+          },
+        ],
+        recipients: [{ userId: f.ids.member, displayName: "Bob" }],
+      },
+    },
+    "device.share.upsert": {
+      params: {
+        deviceId: f.ids.vm,
+        recipientUserId: f.ids.member,
+        level: "trusted",
+        scope: "folders",
+        allowedFolders: ["/home/alice/Shared"],
+      },
+      result: {
+        share: {
+          id: "dsh_0123456789abcdefghjkmnpqrs" as never,
+          deviceId: f.ids.vm,
+          recipientUserId: f.ids.member,
+          recipientName: "Bob",
+          level: "trusted",
+          scope: "folders",
+          allowedFolders: ["/home/alice/Shared"],
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+        },
+        device: { ...f.vm, sharedWith: [f.ids.member] },
+      },
+    },
+    "device.share.remove": {
+      params: { shareId: "dsh_0123456789abcdefghjkmnpqrs" as never },
+      result: { removed: true, device: f.vm },
+    },
     "device.revokeProxyTokens": {
       params: { deviceId: f.ids.pc },
       result: { revoked: true },

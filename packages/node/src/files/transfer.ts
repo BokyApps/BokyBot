@@ -30,6 +30,7 @@ import {
   confinedError,
   confinementFor,
   inside,
+  isAbsoluteToolPath,
   normalizeSandboxWorkPath,
   type PathContext,
   protectedError,
@@ -203,10 +204,13 @@ export function createFileTransferHandlers(
     if ("code" in confined) {
       throw new RpcError(ErrorCode.Forbidden, confined.message);
     }
-    const ctx: PathContext = {
-      ...baseCtx,
-      home: confined.roots[0].path,
-    };
+    const ctx: PathContext =
+      confined.strictRoots === true
+        ? baseCtx
+        : {
+            ...baseCtx,
+            home: confined.roots[0]?.path ?? baseCtx.home,
+          };
     return { ctx, confinement: confined, protectedReal, allowedReal };
   };
 
@@ -217,9 +221,19 @@ export function createFileTransferHandlers(
     async readChunk(params) {
       const { ctx, confinement, protectedReal, allowedReal } =
         await resolveScope(params.sandbox);
-      const rawPath = confinement
-        ? normalizeSandboxWorkPath(params.path)
-        : params.path;
+      if (
+        confinement?.strictRoots === true &&
+        !isAbsoluteToolPath(params.path, platform)
+      ) {
+        throw new RpcError(
+          ErrorCode.Forbidden,
+          "path: outside the shared folders",
+        );
+      }
+      const rawPath =
+        confinement && confinement.strictRoots !== true
+          ? normalizeSandboxWorkPath(params.path)
+          : params.path;
       const resolved = resolveToolPath(rawPath, ctx);
       if (!resolved.ok) {
         throw new RpcError(ErrorCode.Forbidden, resolved.error.message);
@@ -321,9 +335,19 @@ export function createFileTransferHandlers(
     async writeChunk(params) {
       const { ctx, confinement, protectedReal, allowedReal } =
         await resolveScope(params.sandbox);
-      const rawPath = confinement
-        ? normalizeSandboxWorkPath(params.path)
-        : params.path;
+      if (
+        confinement?.strictRoots === true &&
+        !isAbsoluteToolPath(params.path, platform)
+      ) {
+        throw new RpcError(
+          ErrorCode.Forbidden,
+          "path: outside the shared folders",
+        );
+      }
+      const rawPath =
+        confinement && confinement.strictRoots !== true
+          ? normalizeSandboxWorkPath(params.path)
+          : params.path;
       const resolved = resolveToolPath(rawPath, ctx);
       if (!resolved.ok) {
         throw new RpcError(ErrorCode.Forbidden, resolved.error.message);

@@ -709,6 +709,29 @@ const ATTEMPTS: Record<string, Attempt[]> = {
       refused: refusedWith(ErrorCode.NotFound, ErrorCode.Forbidden),
     },
   ],
+  "device.share.list": [
+    {
+      params: (v) => ({ deviceId: v.device.id }),
+      refused: refusedWith(ErrorCode.NotFound, ErrorCode.Forbidden),
+    },
+  ],
+  "device.share.upsert": [
+    {
+      params: (v, attacker) => ({
+        deviceId: v.device.id,
+        recipientUserId: attacker,
+        level: "trusted",
+        scope: "whole",
+      }),
+      refused: refusedWith(ErrorCode.NotFound, ErrorCode.Forbidden),
+    },
+  ],
+  "device.share.remove": [
+    {
+      params: () => ({ shareId: newId("deviceShare") }),
+      refused: resultIs({ removed: false }),
+    },
+  ],
   "device.revokeProxyTokens": [
     {
       params: (v) => ({ deviceId: v.device.id }),

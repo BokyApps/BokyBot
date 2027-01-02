@@ -170,6 +170,14 @@ describe("routing", () => {
 
   test("a sharee can run a tool on a device shared with them", async () => {
     const b = await bed();
+    b.storage.devices.upsertShare(ALICE, {
+      deviceId: PC,
+      recipientUserId: BOB,
+      level: "trusted",
+      scope: "whole",
+      allowedFolders: null,
+      at: 2000,
+    });
     await b.connect(TOKENS.pc);
     const result = await b.service.router.call({
       allowedDevices: "all",
@@ -300,6 +308,14 @@ describe("routing", () => {
 
   test("beforeDispatch sees the callId the node gets, and a throw there sends nothing", async () => {
     const b = await bed();
+    b.storage.devices.upsertShare(ALICE, {
+      deviceId: PC,
+      recipientUserId: BOB,
+      level: "trusted",
+      scope: "whole",
+      allowedFolders: null,
+      at: 2000,
+    });
     const pc = await b.connect(TOKENS.pc);
     let seen: ToolCallId | undefined;
     const result = await b.service.router.call({
@@ -697,6 +713,14 @@ describe("U-23 image references on a tool result (INV-03)", () => {
     });
     const b = await bed({ attachments: stub });
     const node = await b.connect(TOKENS.pc);
+    b.storage.devices.upsertShare(ALICE, {
+      deviceId: PC,
+      recipientUserId: BOB,
+      level: "trusted",
+      scope: "whole",
+      allowedFolders: null,
+      at: 2000,
+    });
     node.fixtures.shell = () => ({
       output: "ok",
       attachments: [stored],

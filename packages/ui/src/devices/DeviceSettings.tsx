@@ -48,6 +48,8 @@ export interface DeviceSettingsProps {
   message?: string;
   /** Opens Settings → Security and Approvals, where approval modes are set. */
   onOpenSecurity?: () => void;
+  /** Opens the full Share Device modal (Read-only vs Trusted, Whole device vs Specific folders). */
+  onOpenShare?: () => void;
   onShare: (userId: UserId, shared: boolean) => void;
   onRevokeProxyTokens: () => void;
   onClose: () => void;
@@ -60,6 +62,7 @@ export function DeviceSettings({
   busy,
   message,
   onOpenSecurity,
+  onOpenShare,
   onShare,
   onRevokeProxyTokens,
   onClose,
@@ -134,9 +137,22 @@ export function DeviceSettings({
 
       <section className="flex flex-col gap-2">
         <h3 className="font-medium">Sharing</h3>
-        {/* No `members`: the caller may not list them, and that is the owner's job rather than
-            this panel's. Saying so beats showing an empty, apparently broken list. */}
-        {members === undefined ? (
+        {onOpenShare ? (
+          <>
+            <p className="text-sm text-muted">
+              Share this device as Read-only or Trusted, for the whole device or
+              specific folders only.
+            </p>
+            <button
+              type="button"
+              className={`${button} self-start`}
+              disabled={busy === true}
+              onClick={onOpenShare}
+            >
+              Manage device sharing
+            </button>
+          </>
+        ) : members === undefined ? (
           <p className="text-sm text-muted">
             Sharing this device is managed by the Hub owner.
           </p>
