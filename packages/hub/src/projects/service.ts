@@ -98,6 +98,13 @@ import type { Clock } from "../storage/util.ts";
 import type { Emit, EventInput, EventStream } from "../stream/event-stream.ts";
 import type { TodoItem } from "../tools/todo.ts";
 import {
+  computeTaskAgentSummary,
+  type TaskAgentRunInfo,
+  TaskAgentTracker,
+  type TaskChildInfo,
+  taskAgentSummarySignature,
+} from "./agents.ts";
+import {
   evaluateTaskBrainGuardrail,
   formatTaskBrainsToolPayload,
   resolvePrimaryBrainForGuardrail,
@@ -723,6 +730,8 @@ export function createProjectService(options: TaskServiceOptions) {
   >();
   const reportedRuns = new Set<RunId>();
   const progressTracker = new TaskProgressTracker();
+  const agentTracker = new TaskAgentTracker();
+  const notifyingParents = new Set<TaskId>();
   let timer: ReturnType<typeof setInterval> | undefined;
   let pruneTimer: ReturnType<typeof setInterval> | undefined;
   let closed = false;
@@ -822,6 +831,202 @@ export function createProjectService(options: TaskServiceOptions) {
     now: at,
   });
 
+  const toAgentRunInfo = (run: Run): TaskAgentRunInfo => ({
+    id: run.id,
+    botId: run.botId,
+    status: run.status,
+    ...(run.parentRunId ? { parentRunId: run.parentRunId } : {}),
+    ...(run.resolvedModel ? { resolvedModel: run.resolvedModel } : {}),
+    ...(run.brain ? { brain: run.brain } : {}),
+    ...(run.model?.model ? { modelId: run.model.model } : {}),
+    startedAt: run.startedAt,
+    ...(run.finishedAt !== undefined ? { finishedAt: run.finishedAt } : {}),
+  });
+
+  const buildBotMaps = (
+    userId: UserId,
+  ): {
+    namesById: Map<BotId, string>;
+    brainsById: Map<BotId, BotBrain>;
+  } => {
+    const namesById = new Map<BotId, string>();
+    const brainsById = new Map<BotId, BotBrain>();
+    for (const b of options.bots.list(userId)) {
+      if (b.userId !== userId) continue;
+      namesById.set(b.id, b.name);
+      const primary = effectivePrimaryBrain(b, options.resolvePresetBrain);
+      if (primary) brainsById.set(b.id, primary);
+    }
+    return { namesById, brainsById };
+  };
+
+  interface PreloadedAgentBatch {
+    readonly childTasksBySourceConv: Map<ConversationId, Task[]>;
+    readonly tasksById: Map<TaskId, Task>;
+    readonly runsByConv: Map<ConversationId, TaskAgentRunInfo[]>;
+    readonly stepsByRun: Map<RunId, import("./repo.ts").TaskTraceStepRow[]>;
+    readonly botMaps: {
+      namesById: Map<BotId, string>;
+      brainsById: Map<BotId, BotBrain>;
+    };
+  }
+
+  const preloadAgentBatch = (
+    userId: UserId,
+    tasks: readonly Task[],
+  ): PreloadedAgentBatch => {
+    const allUserChildren = repo.listChildTasksForUser(userId);
+    const childTasksBySourceConv = new Map<ConversationId, Task[]>();
+    const tasksById = new Map<TaskId, Task>();
+    for (const t of tasks) tasksById.set(t.id, t);
+    for (const c of allUserChildren) {
+      tasksById.set(c.id, c);
+      if (c.sourceConversationId) {
+        const list = childTasksBySourceConv.get(c.sourceConversationId) ?? [];
+        list.push(c);
+        childTasksBySourceConv.set(c.sourceConversationId, list);
+      }
+    }
+
+    const convSet = new Set<ConversationId>();
+    const watchedMissingIds = new Set<TaskId>();
+    for (const t of tasks) {
+      convSet.add(t.conversationId);
+      if (t.checkinWatch?.spec.kind === "tasks") {
+        for (const cid of t.checkinWatch.spec.taskIds) {
+          if (!tasksById.has(cid)) watchedMissingIds.add(cid);
+        }
+      }
+    }
+    for (const cid of watchedMissingIds) {
+      const child = repo.get(userId, cid);
+      if (child) tasksById.set(child.id, child);
+    }
+    for (const t of tasksById.values()) convSet.add(t.conversationId);
+
+    const runsByConv = repo.listRunsForConversations(userId, [...convSet]);
+    const unhydratedRunIds: RunId[] = [];
+    for (const t of tasks) {
+      if (agentTracker.get(t.id)?.hydrated) continue;
+      for (const r of runsByConv.get(t.conversationId) ?? []) {
+        unhydratedRunIds.push(r.id);
+      }
+    }
+    const stepsByRun = repo.listAgentTraceStepsForRuns(
+      userId,
+      unhydratedRunIds,
+    );
+    return {
+      childTasksBySourceConv,
+      tasksById,
+      runsByConv,
+      stepsByRun,
+      botMaps: buildBotMaps(userId),
+    };
+  };
+
+  const ensureAgentsHydrated = (
+    task: Task,
+    batch?: PreloadedAgentBatch,
+  ): {
+    steps: import("./repo.ts").TaskTraceStepRow[];
+    runs: TaskAgentRunInfo[];
+  } => {
+    const existing = agentTracker.get(task.id);
+    if (existing?.hydrated) {
+      return {
+        steps: agentTracker.getSteps(task.id),
+        runs: agentTracker.getRuns(task.id),
+      };
+    }
+    const convRuns = batch
+      ? (batch.runsByConv.get(task.conversationId) ?? [])
+      : (repo
+          .listRunsForConversations(task.userId, [task.conversationId])
+          .get(task.conversationId) ?? []);
+    const steps: import("./repo.ts").TaskTraceStepRow[] = [];
+    if (batch) {
+      for (const r of convRuns) {
+        const list = batch.stepsByRun.get(r.id);
+        if (list) steps.push(...list);
+      }
+    } else if (convRuns.length > 0) {
+      const byRun = repo.listAgentTraceStepsForRuns(
+        task.userId,
+        convRuns.map((r) => r.id),
+      );
+      for (const r of convRuns) {
+        const list = byRun.get(r.id);
+        if (list) steps.push(...list);
+      }
+    }
+    agentTracker.hydrate(task.id, steps, convRuns);
+    return {
+      steps: agentTracker.getSteps(task.id),
+      runs: agentTracker.getRuns(task.id),
+    };
+  };
+
+  const computeAgentsForTask = (
+    task: Task,
+    at: number,
+    batch?: PreloadedAgentBatch,
+  ): Task["agents"] => {
+    const { steps, runs } = ensureAgentsHydrated(task, batch);
+    const botMaps = batch?.botMaps ?? buildBotMaps(task.userId);
+
+    const directChildren = batch
+      ? (batch.childTasksBySourceConv.get(task.conversationId) ?? [])
+      : repo.listChildTasks(task.userId, task.conversationId);
+    const childMap = new Map<TaskId, Task>();
+    for (const c of directChildren) childMap.set(c.id, c);
+    if (task.checkinWatch?.spec.kind === "tasks") {
+      for (const watchedId of task.checkinWatch.spec.taskIds) {
+        if (watchedId === task.id || childMap.has(watchedId)) continue;
+        const found = batch
+          ? batch.tasksById.get(watchedId)
+          : (repo.get(task.userId, watchedId) ?? undefined);
+        if (found) childMap.set(found.id, found);
+      }
+    }
+
+    const childConvs = [...childMap.values()].map((c) => c.conversationId);
+    const childRunsByConv =
+      childConvs.length === 0
+        ? new Map<ConversationId, TaskAgentRunInfo[]>()
+        : batch
+          ? batch.runsByConv
+          : repo.listRunsForConversations(task.userId, childConvs);
+
+    const childInfos: TaskChildInfo[] = [];
+    for (const child of childMap.values()) {
+      const childRuns = childRunsByConv.get(child.conversationId) ?? [];
+      const latestChildRun =
+        childRuns.find((r) => !r.parentRunId) ?? childRuns[0];
+      const liveRun =
+        child.lastRunId && options.runs
+          ? options.runs.get(task.userId, child.lastRunId)
+          : undefined;
+      childInfos.push({
+        task: child,
+        botName: botMaps.namesById.get(child.botId),
+        botBrain: botMaps.brainsById.get(child.botId),
+        latestRun: liveRun ? toAgentRunInfo(liveRun) : latestChildRun,
+      });
+    }
+
+    return computeTaskAgentSummary({
+      task,
+      traceSteps: steps,
+      runs,
+      childTasks: childInfos,
+      botBrain: botMaps.brainsById.get(task.botId),
+      botNamesById: botMaps.namesById,
+      botBrainsById: botMaps.brainsById,
+      now: at,
+    });
+  };
+
   const ensureHydrated = (task: Task) => {
     const existing = progressTracker.get(task.id);
     if (existing?.hydrated) return existing;
@@ -844,6 +1049,7 @@ export function createProjectService(options: TaskServiceOptions) {
       at?: number | undefined;
       skipColdSettledHydration?: boolean | undefined;
       existingSnap?: ReturnType<typeof inspectTaskSnapshot> | undefined;
+      agentBatch?: PreloadedAgentBatch | undefined;
     },
   ): Task => {
     const at = opts?.at ?? now();
@@ -920,7 +1126,12 @@ export function createProjectService(options: TaskServiceOptions) {
       stalled,
     });
     if (entry) progressTracker.rememberComputed(task.id, computed);
-    return { ...task, progress: computed.progress };
+    const agents = computeAgentsForTask(task, at, opts?.agentBatch);
+    return {
+      ...task,
+      progress: computed.progress,
+      ...(agents ? { agents } : {}),
+    };
   };
 
   const emitDecoratedTask = (
@@ -935,6 +1146,7 @@ export function createProjectService(options: TaskServiceOptions) {
         decorated.id,
         decorated.progress,
         opts?.at ?? now(),
+        taskAgentSummarySignature(decorated.agents),
       );
     }
     emit(userId, { type: "task.updated", data: { task: decorated } });
@@ -958,6 +1170,7 @@ export function createProjectService(options: TaskServiceOptions) {
       !progressTracker.shouldEmitLive(decorated.id, decorated.progress, at, {
         immediate: opts.immediate === true,
         force: opts.force === true,
+        extraSignature: taskAgentSummarySignature(decorated.agents),
       })
     ) {
       return;
@@ -965,6 +1178,44 @@ export function createProjectService(options: TaskServiceOptions) {
     options.stream.commit((emit) => {
       emit(userId, { type: "task.updated", data: { task: decorated } });
     });
+  };
+
+  const notifyParentTaskAgents = (
+    userId: UserId,
+    childTask: Pick<Task, "id" | "sourceConversationId">,
+  ): void => {
+    if (closed || !isFeatureEnabled()) return;
+    const parentIds = new Set<TaskId>();
+    if (childTask.sourceConversationId) {
+      const sourceParent = repo.getByConversation(
+        userId,
+        childTask.sourceConversationId,
+      );
+      if (sourceParent && sourceParent.id !== childTask.id) {
+        parentIds.add(sourceParent.id);
+      }
+    }
+    const watchers = taskWatchers.get(childTask.id);
+    if (watchers) {
+      for (const pid of watchers) {
+        if (pid !== childTask.id) parentIds.add(pid);
+      }
+    }
+    for (const parentId of parentIds) {
+      if (notifyingParents.has(parentId)) continue;
+      notifyingParents.add(parentId);
+      try {
+        const parent = repo.get(userId, parentId);
+        if (parent) {
+          broadcastLiveProgress(userId, parent, {
+            immediate: true,
+            force: true,
+          });
+        }
+      } finally {
+        notifyingParents.delete(parentId);
+      }
+    }
   };
 
   const commitTask = (
@@ -1724,12 +1975,19 @@ export function createProjectService(options: TaskServiceOptions) {
       input.botId === undefined
         ? undefined
         : parseField(Task.shape.botId, input.botId, "botId");
-    return attachQueuePositions(
+    const rawTasks = attachQueuePositions(
       repo.list(userId, {
         ...(state !== undefined ? { state } : {}),
         ...(botId !== undefined ? { botId } : {}),
       }),
-    ).map((t) => decorateTaskProgress(t, { skipColdSettledHydration: true }));
+    );
+    const agentBatch = preloadAgentBatch(userId, rawTasks);
+    return rawTasks.map((t) =>
+      decorateTaskProgress(t, {
+        skipColdSettledHydration: true,
+        agentBatch,
+      }),
+    );
   };
 
   const getTask = (userId: UserId, actor: TaskAuthor, taskId: TaskId): Task => {
@@ -1893,6 +2151,7 @@ export function createProjectService(options: TaskServiceOptions) {
       });
       return emitDecoratedTask(emit, userId, task, { at });
     });
+    notifyParentTaskAgents(userId, saved);
     return scheduledAt === undefined || scheduledAt <= now()
       ? requestTaskRun(userId, saved, saved.prompt, {
           kind: "initial",
@@ -2093,8 +2352,10 @@ export function createProjectService(options: TaskServiceOptions) {
     if (nextState === "settled") {
       const stopResult = stopTaskWork(current, callerMeta);
       notifyTaskWatchers(userId, saved.id, now());
+      notifyParentTaskAgents(userId, saved);
       return { task: saved, ...stopResult };
     }
+    notifyParentTaskAgents(userId, saved);
     if (
       nextLane !== undefined &&
       nextLane !== current.lane &&
@@ -2833,6 +3094,7 @@ export function createProjectService(options: TaskServiceOptions) {
   const removeTask = (current: Task): boolean => {
     stopTaskWork(current);
     progressTracker.delete(current.id);
+    agentTracker.delete(current.id);
     if (
       !options.stream.deleteConversation(current.userId, current.conversationId)
     )
@@ -2857,6 +3119,7 @@ export function createProjectService(options: TaskServiceOptions) {
     unregisterTasksWatch(cur.id);
     removeTask(cur);
     notifyTaskWatchers(cur.userId, cur.id, now());
+    notifyParentTaskAgents(cur.userId, cur);
     return { ok: true, taskId: cur.id };
   };
 
@@ -2904,9 +3167,32 @@ export function createProjectService(options: TaskServiceOptions) {
       handle.unref?.();
       pendingTimers.set(run.id, handle);
     }
+    if (run.parentRunId !== undefined) {
+      const parentConvTask = repo.getByConversation(
+        run.userId,
+        run.conversationId,
+      );
+      if (parentConvTask) {
+        ensureAgentsHydrated(parentConvTask);
+        const changed = agentTracker.recordRun(
+          parentConvTask.id,
+          toAgentRunInfo(run),
+        );
+        if (changed) {
+          broadcastLiveProgress(run.userId, parentConvTask, {
+            immediate: true,
+          });
+        }
+      }
+      return;
+    }
     if (run.trigger !== "task" && run.trigger !== "user") return;
     const current = repo.getByConversation(run.userId, run.conversationId);
     if (!current) return;
+    const runModelOrStatusChanged = agentTracker.recordRun(
+      current.id,
+      toAgentRunInfo(run),
+    );
 
     if (event.type === "run.started") {
       if (run.trigger === "user") {
@@ -2975,6 +3261,10 @@ export function createProjectService(options: TaskServiceOptions) {
         trackedActiveTasks.delete(current.id);
         queuedRetryAfter.clear();
         scheduleDrain();
+      }
+      if (runModelOrStatusChanged) {
+        broadcastLiveProgress(run.userId, current, { immediate: true });
+        notifyParentTaskAgents(run.userId, current);
       }
       return;
     }
@@ -3550,6 +3840,11 @@ export function createProjectService(options: TaskServiceOptions) {
     ) {
       notifyTaskWatchers(run.userId, current.id, now());
     }
+    if (runModelOrStatusChanged) {
+      const latestAfter = repo.get(run.userId, current.id) ?? current;
+      broadcastLiveProgress(run.userId, latestAfter, { immediate: true });
+      notifyParentTaskAgents(run.userId, latestAfter);
+    }
   };
 
   const onRunEvent = (event: RunLifecycleEvent): void => {
@@ -3587,9 +3882,11 @@ export function createProjectService(options: TaskServiceOptions) {
     if (cur.state === "working") {
       const at = now();
       const entryBefore = ensureHydrated(cur);
+      ensureAgentsHydrated(cur);
       const wasFirstActivity = entryBefore.activityCount === 0;
       const recorded = progressTracker.recordTraceStep(cur.id, step, at);
-      if (recorded.checklistChanged) {
+      const agentsChanged = agentTracker.recordTraceStep(cur.id, step);
+      if (recorded.checklistChanged || agentsChanged) {
         broadcastLiveProgress(step.userId, cur, { immediate: true });
       } else if (recorded.activityChanged) {
         broadcastLiveProgress(step.userId, cur, {
@@ -4996,6 +5293,8 @@ export function createProjectService(options: TaskServiceOptions) {
       trackedActiveTasks.clear();
       queuedRetryAfter.clear();
       progressTracker.clear();
+      agentTracker.clear();
+      notifyingParents.clear();
       return Promise.allSettled([...pending]).then(() => undefined);
     },
     beforeBotDelete(botId: BotId) {

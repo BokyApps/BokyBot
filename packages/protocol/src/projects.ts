@@ -32,6 +32,11 @@ export const TASK_PROMPT_MAX = 8_000;
 export const TASK_NOTE_MAX = 4_000;
 export const TASK_PROGRESS_STEPS_MAX = 20;
 export const TASK_PROGRESS_TEXT_MAX = 200;
+export const TASK_AGENTS_MAX = 64;
+export const TASK_AGENT_MODELS_MAX = 32;
+export const TASK_AGENT_NAME_MAX = 120;
+export const TASK_AGENT_ROLE_MAX = 120;
+export const TASK_AGENT_MODEL_MAX = 128;
 export const TASK_CHECKIN_MIN_SECONDS = 30;
 export const TASK_CHECKIN_DEFAULT_SECONDS = 300;
 export const TASK_CHECKIN_MAX_SECONDS = 86_400;
@@ -316,6 +321,65 @@ export const TaskCheckinWatchState = z.object({
 });
 export type TaskCheckinWatchState = z.infer<typeof TaskCheckinWatchState>;
 
+export const TaskAgentStatus = z.enum([
+  "running",
+  "queued",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+export type TaskAgentStatus = z.infer<typeof TaskAgentStatus>;
+
+export const TaskAgentKind = z.enum([
+  "subagent",
+  "swarm",
+  "child_task",
+  "delegated",
+]);
+export type TaskAgentKind = z.infer<typeof TaskAgentKind>;
+
+export const TaskAgentEntry = z.object({
+  id: z.string().min(1).max(160),
+  name: modelTextLine(TASK_AGENT_NAME_MAX),
+  role: modelTextLine(TASK_AGENT_ROLE_MAX).optional(),
+  kind: TaskAgentKind,
+  status: TaskAgentStatus,
+  /** Human-readable resolved model name (e.g. "Claude Sonnet 4.6", "Gemini 2.5 Flash"). */
+  model: modelTextLine(TASK_AGENT_MODEL_MAX).optional(),
+  /** Canonical upstream/runtime model ID when known. */
+  modelId: z.string().min(1).max(TASK_AGENT_MODEL_MAX).optional(),
+  /** True when this agent inherited its parent's model rather than specifying a distinct one. */
+  inheritedModel: z.boolean().optional(),
+  /** Linked child task ID when kind === "child_task". */
+  taskId: TaskId.optional(),
+  startedAt: Timestamp.optional(),
+  endedAt: Timestamp.optional(),
+});
+export type TaskAgentEntry = z.infer<typeof TaskAgentEntry>;
+
+export const TaskAgentModelSummary = z.object({
+  /** Human-readable model label (e.g. "Claude Opus 4.6", "Gemini 2.5 Flash"). */
+  model: modelTextLine(TASK_AGENT_MODEL_MAX),
+  modelId: z.string().min(1).max(TASK_AGENT_MODEL_MAX).optional(),
+  totalCount: z.number().int().positive(),
+  activeCount: z.number().int().nonnegative(),
+});
+export type TaskAgentModelSummary = z.infer<typeof TaskAgentModelSummary>;
+
+/**
+ * Live and persisted summary of subagents, swarm workers, delegated bots, or child tasks
+ * involved in a background task. Omitted on ordinary single-agent tasks.
+ */
+export const TaskAgentSummary = z.object({
+  totalCount: z.number().int().positive(),
+  activeCount: z.number().int().nonnegative(),
+  isSwarm: z.boolean(),
+  models: z.array(TaskAgentModelSummary).max(TASK_AGENT_MODELS_MAX),
+  agents: z.array(TaskAgentEntry).max(TASK_AGENTS_MAX),
+  updatedAt: Timestamp,
+});
+export type TaskAgentSummary = z.infer<typeof TaskAgentSummary>;
+
 export const Task = z.object({
   tainted: z.boolean().optional(),
   taintSources: z.array(z.string()).optional(),
@@ -344,6 +408,7 @@ export const Task = z.object({
   lastRunId: RunId.optional(),
   lastRunStatus: RunStatus.optional(),
   progress: TaskProgress.optional(),
+  agents: TaskAgentSummary.optional(),
   createdBy: TaskAuthor,
   handedOffFromBotId: BotId.optional(),
   createdAt: Timestamp,

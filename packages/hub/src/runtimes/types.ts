@@ -166,6 +166,23 @@ export type RuntimeEvent =
       /** Effective reasoning effort applied by the runtime (`null` clears a skipped setting). */
       effectiveReasoning?: string | null;
     }
+  | {
+      type: "subagent_update";
+      /** Native tool call ID or subagent thread ID. */
+      agentId: string;
+      /** Optional provider background task ID linked to `agentId`. */
+      externalTaskId?: string;
+      name?: string;
+      role?: string;
+      status?: "running" | "completed" | "failed" | "cancelled";
+      model?: string;
+      reasoning?: string;
+      background?: boolean;
+      receiverThreadIds?: readonly string[];
+      agentsStates?: Readonly<
+        Record<string, { status: string; message?: string | null | undefined }>
+      >;
+    }
   | { type: "warning"; message: string }
   | { type: "done" }
   | { type: "error"; message: string };

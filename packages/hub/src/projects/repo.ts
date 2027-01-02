@@ -20,6 +20,7 @@ import {
   WATCH_PROGRESS_CHECK_PREFIX,
 } from "../agent/watchdog.ts";
 import { compact, pageSize, parseInput, parseStored } from "../storage/util.ts";
+import { AGENT_TRACE_TOOL_NAMES, type TaskAgentRunInfo } from "./agents.ts";
 
 export type QueuedTaskKind =
   | "initial"
@@ -614,6 +615,155 @@ export function tasksRepo(db: Database) {
           )
           .get(userId, sourceConversationId)?.n ?? 0) === 1
       );
+    },
+    /** Lists direct child background tasks spawned from `sourceConversationId` for `userId`. */
+    listChildTasks(
+      userId: UserId,
+      sourceConversationId: ConversationId,
+    ): Task[] {
+      return db
+        .query<TaskRow, [string, string]>(
+          "SELECT id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_watch, checkin_count, stall_recoveries, crash_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at FROM tasks WHERE user_id = ?1 AND source_conversation_id = ?2 ORDER BY created_at ASC, id ASC",
+        )
+        .all(userId, sourceConversationId)
+        .map(rowToTask);
+    },
+    /** Batch-lists all child tasks for a user (at most TASKS_MAX rows), avoiding N+1 queries on task.list. */
+    listChildTasksForUser(userId: UserId): Task[] {
+      return db
+        .query<TaskRow, [string]>(
+          "SELECT id, user_id, bot_id, conversation_id, source_conversation_id, title, prompt, state, outcome, lane, queued_at, scheduled_at, checkin_at, checkin_prompt, checkin_watch, checkin_count, stall_recoveries, crash_recoveries, error_recoveries, brain_override, active_backup_brain, last_run_id, last_run_status, created_by_kind, created_by_bot_id, handed_off_from_bot_id, tainted, taint_sources, created_at, updated_at, settled_at FROM tasks WHERE user_id = ?1 AND source_conversation_id IS NOT NULL ORDER BY created_at ASC, id ASC",
+        )
+        .all(userId)
+        .map(rowToTask);
+    },
+    /** Batch-loads recent runs (up to 8 per conversation) with model metadata for task agent hydration. */
+    listRunsForConversations(
+      userId: UserId,
+      conversationIds: readonly ConversationId[],
+    ): Map<ConversationId, TaskAgentRunInfo[]> {
+      const grouped = new Map<ConversationId, TaskAgentRunInfo[]>();
+      if (conversationIds.length === 0) return grouped;
+      type RawRunRow = {
+        id: string;
+        conversation_id: string;
+        bot_id: string;
+        status: string;
+        model: string | null;
+        brain: string | null;
+        resolved_model: string | null;
+        parent_run_id: string | null;
+        started_at: number;
+        finished_at: number | null;
+      };
+      const rows = db
+        .query<RawRunRow, [string, string]>(
+          "SELECT id, conversation_id, bot_id, status, model, brain, resolved_model, parent_run_id, started_at, finished_at FROM runs WHERE user_id = ?1 AND conversation_id IN (SELECT value FROM json_each(?2)) ORDER BY started_at DESC, rowid DESC",
+        )
+        .all(userId, JSON.stringify(conversationIds));
+      for (const r of rows) {
+        const convId = r.conversation_id as ConversationId;
+        const list = grouped.get(convId) ?? [];
+        if (list.length >= 12) continue;
+        const modelObj = parseJsonObject(r.model);
+        const modelId =
+          typeof modelObj.model === "string" && modelObj.model.trim()
+            ? modelObj.model.trim()
+            : undefined;
+        const brain = parseStoredBrain(r.brain);
+        list.push({
+          id: r.id as RunId,
+          botId: r.bot_id as BotId,
+          status: r.status as RunStatus,
+          ...(r.parent_run_id ? { parentRunId: r.parent_run_id as RunId } : {}),
+          ...(r.resolved_model ? { resolvedModel: r.resolved_model } : {}),
+          ...(brain ? { brain } : {}),
+          ...(modelId ? { modelId } : {}),
+          startedAt: r.started_at,
+          ...(r.finished_at !== null ? { finishedAt: r.finished_at } : {}),
+        });
+        grouped.set(convId, list);
+      }
+      return grouped;
+    },
+    /** Batch-loads subagent/swarm tool_call trace steps and their paired tool_result steps for given runs. */
+    listAgentTraceStepsForRuns(
+      userId: UserId,
+      runIds: readonly RunId[],
+    ): Map<RunId, TaskTraceStepRow[]> {
+      const grouped = new Map<RunId, TaskTraceStepRow[]>();
+      if (runIds.length === 0) return grouped;
+      type RawStepRow = {
+        rid: number;
+        id: string;
+        run_id: string;
+        step_index: number;
+        kind: string;
+        started_at: number;
+        ended_at: number | null;
+        data: string;
+      };
+      const callsRaw = db
+        .query<RawStepRow, [string, string, string]>(
+          "SELECT rowid AS rid, id, run_id, step_index, kind, started_at, ended_at, data FROM trace_steps WHERE user_id = ?1 AND run_id IN (SELECT value FROM json_each(?2)) AND kind = 'tool_call' AND LOWER(json_extract(data, '$.tool')) IN (SELECT value FROM json_each(?3)) ORDER BY rowid ASC LIMIT 1000",
+        )
+        .all(
+          userId,
+          JSON.stringify(runIds),
+          JSON.stringify(AGENT_TRACE_TOOL_NAMES),
+        );
+      if (callsRaw.length === 0) return grouped;
+
+      const matchedCallIds: string[] = [];
+      const seenCallIds = new Set<string>();
+      const matchedRunIds = new Set<string>();
+      const parsedCalls: Array<{
+        row: RawStepRow;
+        data: Record<string, unknown>;
+      }> = [];
+      for (const row of callsRaw) {
+        const data = parseJsonObject(row.data);
+        parsedCalls.push({ row, data });
+        matchedRunIds.add(row.run_id);
+        const callId =
+          typeof data.callId === "string" ? data.callId : undefined;
+        if (callId && !seenCallIds.has(callId)) {
+          seenCallIds.add(callId);
+          matchedCallIds.push(callId);
+        }
+      }
+
+      const resultsRaw =
+        matchedCallIds.length > 0
+          ? db
+              .query<RawStepRow, [string, string, string]>(
+                "SELECT rowid AS rid, id, run_id, step_index, kind, started_at, ended_at, data FROM trace_steps WHERE user_id = ?1 AND run_id IN (SELECT value FROM json_each(?2)) AND kind = 'tool_result' AND json_extract(data, '$.callId') IN (SELECT value FROM json_each(?3)) ORDER BY rowid ASC LIMIT 1000",
+              )
+              .all(
+                userId,
+                JSON.stringify([...matchedRunIds]),
+                JSON.stringify(matchedCallIds),
+              )
+          : [];
+
+      const pushRow = (r: RawStepRow, data: Record<string, unknown>) => {
+        const runId = r.run_id as RunId;
+        const list = grouped.get(runId) ?? [];
+        list.push({
+          id: r.id,
+          runId,
+          index: r.step_index,
+          kind: r.kind,
+          startedAt: r.started_at,
+          endedAt: r.ended_at ?? undefined,
+          data,
+        });
+        grouped.set(runId, list);
+      };
+
+      for (const item of parsedCalls) pushRow(item.row, item.data);
+      for (const row of resultsRaw) pushRow(row, parseJsonObject(row.data));
+      return grouped;
     },
     /** Lists all working tasks currently awaiting a native event-driven `kind: "tasks"` watch. */
     workingWithTasksWatch(): Task[] {

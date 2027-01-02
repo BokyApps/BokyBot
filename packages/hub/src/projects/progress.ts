@@ -961,10 +961,13 @@ export class TaskProgressTracker {
       immediate?: boolean;
       force?: boolean;
       throttleMs?: number;
+      extraSignature?: string | undefined;
     } = {},
   ): boolean {
     const entry = this.getOrCreate(taskId);
-    const sig = progressSignature(progress);
+    const sig = options.extraSignature
+      ? `${progressSignature(progress)}|${options.extraSignature}`
+      : progressSignature(progress);
     if (sig === entry.lastEmittedSignature) return false;
     const elapsed =
       entry.lastEmittedAt > 0
@@ -985,9 +988,16 @@ export class TaskProgressTracker {
     return true;
   }
 
-  markEmitted(taskId: TaskId, progress: TaskProgress, at: number): void {
+  markEmitted(
+    taskId: TaskId,
+    progress: TaskProgress,
+    at: number,
+    extraSignature?: string,
+  ): void {
     const entry = this.getOrCreate(taskId);
-    entry.lastEmittedSignature = progressSignature(progress);
+    entry.lastEmittedSignature = extraSignature
+      ? `${progressSignature(progress)}|${extraSignature}`
+      : progressSignature(progress);
     entry.lastEmittedAt = at;
     entry.lastEmittedStalled = progress.stalled === true;
   }

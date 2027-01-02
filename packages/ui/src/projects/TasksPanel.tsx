@@ -28,6 +28,7 @@ import { visible } from "../shared/text.ts";
 import { useImmersivePane } from "../shell/immersive-pane.tsx";
 import { useNav } from "../shell/nav-history.ts";
 import type { SecretAnswer } from "../vault/SecretCard.tsx";
+import { TaskAgentsBadge } from "./TaskAgentsSummary.tsx";
 import { TaskCreateDialog, type TaskCreateInput } from "./TaskCreateDialog.tsx";
 import { TaskProgressBar } from "./TaskProgressBar.tsx";
 import { TaskThreadPane } from "./TaskThreadPane.tsx";
@@ -596,6 +597,7 @@ export function TasksPanel({
               >
                 {isSwarm ? "Swarm" : "Single"}
               </span>
+              <TaskAgentsBadge agents={t.agents} taskId={t.id} showModels />
               {isQueued ? (
                 <span
                   data-testid={`task-queued-badge-${t.id}`}
@@ -760,6 +762,7 @@ export function TasksPanel({
       bots={bots}
       providers={providers}
       swarmByBot={swarmByBot}
+      onSelectTask={onSelectTask}
       messages={messages}
       activeRun={activeRun}
       runs={runs}

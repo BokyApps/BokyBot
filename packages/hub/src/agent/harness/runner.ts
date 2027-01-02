@@ -15,6 +15,7 @@ import {
   ManagedRuntimeId,
   newId,
   ReasoningEffort,
+  type Risk,
   type Run,
   type RuntimeId,
   sanitizeUpstreamModelId,
@@ -22,6 +23,7 @@ import {
   TASK_CHECKIN_MIN_SECONDS,
   type ToolCallId,
   type ToolSpec,
+  type TraceStepId,
   type TrustSource,
   type Usage,
   type UserId,
@@ -107,6 +109,20 @@ const NATIVE_SUBAGENT_TOOLS = new Set([
   "spawn_agent",
   "subagent",
 ]);
+const TRACKABLE_AGENT_RUNTIME_TOOLS = new Set([
+  "runtime_agent",
+  "runtime_task",
+  "runtime_invoke_subagent",
+  "runtime_swarm",
+  "runtime_teamcreate",
+  "runtime_spawn_agent",
+  "runtime_spawn_subagent",
+  "runtime_collab_agent",
+  "runtime_subagent",
+  "runtime_subagent_activity",
+  "runtime_other",
+]);
+const MAX_TRACKED_SUBAGENT_STEPS = 64;
 const WRITE_TOOL_RE = /^(write|edit|create|patch|multiedit)/i;
 const HUB_UNTRUSTED_FENCE_RE = /(?:<<<)?UNTRUSTED-[0-9a-f]{8,32}/i;
 
@@ -1027,6 +1043,19 @@ export async function executeRuntime(
       sourceDetail?: string;
     }
   >();
+  const subagentSteps = new Map<
+    string,
+    {
+      stepId: TraceStepId;
+      stepIndex: number;
+      callId: ToolCallId;
+      tool: string;
+      args: Record<string, unknown>;
+      risk: Risk;
+      startedAt: number;
+    }
+  >();
+  const subagentExternalIds = new Map<string, string>();
   const turnController = new AbortController();
   const turnSignal = AbortSignal.any([signal, turnController.signal]);
   lastActivityAt = now();
@@ -1148,9 +1177,29 @@ export async function executeRuntime(
           startedAt: callStartedAt,
           ...(sourceDetail ? { sourceDetail } : {}),
         });
+        const stepId = newId("traceStep") as TraceStepId;
+        const stepIndex = state.nextStepIndex();
+        if (TRACKABLE_AGENT_RUNTIME_TOOLS.has(tool)) {
+          if (
+            !subagentSteps.has(event.id) &&
+            subagentSteps.size >= MAX_TRACKED_SUBAGENT_STEPS
+          ) {
+            const oldest = subagentSteps.keys().next().value;
+            if (oldest !== undefined) subagentSteps.delete(oldest);
+          }
+          subagentSteps.set(event.id, {
+            stepId,
+            stepIndex,
+            callId,
+            tool,
+            args: { ...event.args },
+            risk: event.risk,
+            startedAt: callStartedAt,
+          });
+        }
         put({
-          id: newId("traceStep"),
-          index: state.nextStepIndex(),
+          id: stepId,
+          index: stepIndex,
           kind: "tool_call",
           callId,
           tool,
@@ -1159,6 +1208,95 @@ export async function executeRuntime(
           runtime: runtimeId,
           startedAt: callStartedAt,
         });
+      } else if (event.type === "subagent_update") {
+        const mappedKey =
+          (subagentSteps.has(event.agentId) ? event.agentId : undefined) ??
+          (event.externalTaskId
+            ? subagentExternalIds.get(event.externalTaskId)
+            : undefined);
+        const existing = mappedKey ? subagentSteps.get(mappedKey) : undefined;
+        const cleanModel = sanitizeUpstreamModelId(event.model);
+        const cleanReasoning = normalizeHarnessReasoning(event.reasoning);
+        const updatedAt = now();
+        const patch: Record<string, unknown> = {
+          ...(cleanModel ? { _agentModel: cleanModel } : {}),
+          ...(cleanReasoning ? { _agentReasoning: cleanReasoning } : {}),
+          ...(event.status ? { _agentStatus: event.status } : {}),
+          ...(event.name
+            ? { _agentName: clip(cleanUntrusted(event.name), 120) }
+            : {}),
+          ...(event.role
+            ? { _agentRole: clip(cleanUntrusted(event.role), 120) }
+            : {}),
+          ...(event.background === true ? { _agentBackground: true } : {}),
+          ...(event.externalTaskId
+            ? { _externalTaskId: event.externalTaskId.slice(0, 128) }
+            : {}),
+          ...(event.receiverThreadIds?.length
+            ? {
+                receiverThreadIds: event.receiverThreadIds.slice(0, 32),
+              }
+            : {}),
+          ...(event.agentsStates ? { agentsStates: event.agentsStates } : {}),
+        };
+        const terminal =
+          event.status === "completed" ||
+          event.status === "failed" ||
+          event.status === "cancelled";
+        if (existing) {
+          if (event.externalTaskId && mappedKey) {
+            subagentExternalIds.set(event.externalTaskId, mappedKey);
+          }
+          existing.args = { ...existing.args, ...patch };
+          put({
+            id: existing.stepId,
+            index: existing.stepIndex,
+            kind: "tool_call",
+            callId: existing.callId,
+            tool: existing.tool,
+            args: existing.args,
+            risk: existing.risk,
+            runtime: runtimeId,
+            startedAt: existing.startedAt,
+            ...(terminal ? { endedAt: updatedAt } : {}),
+          });
+        } else if (Object.keys(patch).length > 0) {
+          if (subagentSteps.size >= MAX_TRACKED_SUBAGENT_STEPS) {
+            const oldest = subagentSteps.keys().next().value;
+            if (oldest !== undefined) subagentSteps.delete(oldest);
+          }
+          const stepId = newId("traceStep") as TraceStepId;
+          const stepIndex = state.nextStepIndex();
+          const callId = newId("toolCall") as ToolCallId;
+          const stepArgs: Record<string, unknown> = {
+            agentThreadId: event.agentId.slice(0, 160),
+            ...patch,
+          };
+          subagentSteps.set(event.agentId, {
+            stepId,
+            stepIndex,
+            callId,
+            tool: "runtime_subagent_activity",
+            args: stepArgs,
+            risk: "read",
+            startedAt: updatedAt,
+          });
+          if (event.externalTaskId) {
+            subagentExternalIds.set(event.externalTaskId, event.agentId);
+          }
+          put({
+            id: stepId,
+            index: stepIndex,
+            kind: "tool_call",
+            callId,
+            tool: "runtime_subagent_activity",
+            args: stepArgs,
+            risk: "read",
+            runtime: runtimeId,
+            startedAt: updatedAt,
+            ...(terminal ? { endedAt: updatedAt } : {}),
+          });
+        }
       } else if (event.type === "tool_result") {
         inFlightCalls.delete(event.id);
         const call = calls.get(event.id);

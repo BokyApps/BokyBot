@@ -249,3 +249,230 @@ export function compareRequestedVsResolvedModel(
 
   return { kind: "mismatch", mismatch: true, requested, resolved };
 }
+
+const INHERIT_MODEL_ALIASES = new Set([
+  "inherit",
+  "default",
+  "auto",
+  "parent",
+  "same",
+]);
+
+const SHORT_MODEL_ALIASES: Readonly<Record<string, string>> = {
+  flash_lite: "Gemini Flash Lite",
+  "flash-lite": "Gemini Flash Lite",
+  flash: "Gemini Flash",
+  pro: "Gemini Pro",
+  opus: "Claude Opus",
+  sonnet: "Claude Sonnet",
+  haiku: "Claude Haiku",
+  fable: "Claude Fable",
+  mythos: "Claude Mythos",
+  opusplan: "Claude Opus",
+};
+
+const KNOWN_BRAND_CASING: Readonly<Record<string, string>> = {
+  claude: "Claude",
+  gemini: "Gemini",
+  gpt: "GPT",
+  grok: "Grok",
+  deepseek: "DeepSeek",
+  llama: "Llama",
+  qwen: "Qwen",
+  mistral: "Mistral",
+  codestral: "Codestral",
+  devstral: "Devstral",
+  kimi: "Kimi",
+  glm: "GLM",
+  minimax: "MiniMax",
+  sonnet: "Sonnet",
+  opus: "Opus",
+  haiku: "Haiku",
+  fable: "Fable",
+  mythos: "Mythos",
+  flash: "Flash",
+  lite: "Lite",
+  pro: "Pro",
+  mini: "Mini",
+  nano: "Nano",
+  fast: "Fast",
+  codex: "Codex",
+  coder: "Coder",
+  chat: "Chat",
+  reasoner: "Reasoner",
+  neon: "Neon",
+  helium: "Helium",
+  argon: "Argon",
+  carbon: "Carbon",
+  luna: "Luna",
+  max: "Max",
+  plus: "Plus",
+  turbo: "Turbo",
+  ultra: "Ultra",
+};
+
+const STRIPPABLE_DISPLAY_TAIL_RE =
+  /-(?:latest|preview|exp|experimental|beta|alpha|rc\d*|v\d+(?::\d+)?|00\d|1m|200k|128k|thinking|instruct|none|off|minimal|low|medium|med|high|xhigh|max)$/i;
+const PARAM_SIZE_RE = /^(\d+(?:\.\d+)?)([bm])$/i;
+const SHORT_VERSION_TOKEN_RE = /^([rv])(\d+(?:\.\d+)?)$/i;
+
+function formatWordToken(token: string): string {
+  const lower = token.toLowerCase();
+  const known = KNOWN_BRAND_CASING[lower];
+  if (known) return known;
+  const param = PARAM_SIZE_RE.exec(lower);
+  if (param?.[1] && param[2]) {
+    return `${param[1]}${param[2].toUpperCase()}`;
+  }
+  const shortVer = SHORT_VERSION_TOKEN_RE.exec(lower);
+  if (shortVer?.[1] && shortVer[2]) {
+    return `${shortVer[1].toUpperCase()}${shortVer[2]}`;
+  }
+  if (/^\d+(?:\.\d+)*$/.test(token)) return token;
+  return token.length > 0
+    ? `${token.charAt(0).toUpperCase()}${token.slice(1)}`
+    : token;
+}
+
+function sanitizeDisplayLabel(raw: string): string | undefined {
+  const trimmed = raw.trim().replace(/\s+/g, " ");
+  if (trimmed.length === 0 || trimmed.length > LIMITS.name) return undefined;
+  if (
+    hasControlChars(trimmed) ||
+    BIDI_CONTROL_RE.test(trimmed) ||
+    trimmed.includes("://") ||
+    SECRET_PREFIX_RE.test(trimmed)
+  ) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+export interface FormatReadableModelOptions {
+  /** Optional catalog ID -> display label lookup (from live runtime/provider catalogs). */
+  readonly catalogLabels?: ReadonlyMap<string, string> | undefined;
+}
+
+/**
+ * Resolves a raw upstream/runtime model ID or subagent alias into a concise, human-readable
+ * display label (e.g. `claude-sonnet-4-6` -> `"Claude Sonnet 4.6"`, `gpt-5.4-mini` ->
+ * `"GPT-5.4 Mini"`, `flash_lite` -> `"Gemini Flash Lite"`).
+ *
+ * Returns `undefined` for empty/invalid/secret-shaped values and for inheritance aliases
+ * (`"inherit"`, `"default"`, `"auto"`) so callers fall back cleanly to the parent model.
+ */
+export function formatReadableModelName(
+  raw: unknown,
+  options?: FormatReadableModelOptions,
+): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+
+  const lowerTrimmed = trimmed.toLowerCase();
+  if (INHERIT_MODEL_ALIASES.has(lowerTrimmed)) return undefined;
+
+  const shortAlias = SHORT_MODEL_ALIASES[lowerTrimmed];
+  if (shortAlias) return shortAlias;
+
+  // If the input already contains spaces (e.g. a display label passed directly to a swarm tool),
+  // sanitize and return it directly without mangling.
+  if (WHITESPACE_RE.test(trimmed)) {
+    return sanitizeDisplayLabel(trimmed);
+  }
+
+  const cleanId = sanitizeUpstreamModelId(trimmed);
+  if (!cleanId) return undefined;
+
+  const catalogMatch =
+    options?.catalogLabels?.get(cleanId) ??
+    options?.catalogLabels?.get(cleanId.toLowerCase());
+  if (catalogMatch) {
+    const safeCatalog = sanitizeDisplayLabel(catalogMatch);
+    if (safeCatalog) return safeCatalog;
+  }
+
+  let core = stripNamespaceAndTags(cleanId).replaceAll("_", "-");
+  // Strip dated snapshots, effort suffixes, and benign preview/v1 tags for clean display.
+  for (let i = 0; i < 6; i++) {
+    const prev = core;
+    if (ISO_DATE_SUFFIX_RE.test(core)) {
+      core = core.replace(ISO_DATE_SUFFIX_RE, "");
+      continue;
+    }
+    if (COMPACT_DATE_SUFFIX_RE.test(core)) {
+      core = core.replace(COMPACT_DATE_SUFFIX_RE, "");
+      continue;
+    }
+    if (MMDD_SUFFIX_RE.test(core)) {
+      core = core.replace(MMDD_SUFFIX_RE, "");
+      continue;
+    }
+    if (STRIPPABLE_DISPLAY_TAIL_RE.test(core)) {
+      core = core.replace(STRIPPABLE_DISPLAY_TAIL_RE, "");
+      continue;
+    }
+    if (core === prev) break;
+  }
+
+  const shortCore = SHORT_MODEL_ALIASES[core];
+  if (shortCore) return shortCore;
+
+  // Claude models: claude-opus-4-6 / claude-4-6-opus / claude-sonnet-4.5 -> "Claude Opus 4.6"
+  const claudeTierFirst =
+    /^claude-(opus|sonnet|haiku|fable|mythos)(?:-(\d+)(?:[-.](\d+))?)?$/.exec(
+      core,
+    );
+  if (claudeTierFirst?.[1]) {
+    const tier = formatWordToken(claudeTierFirst[1]);
+    const ver = claudeTierFirst[2]
+      ? claudeTierFirst[3]
+        ? ` ${claudeTierFirst[2]}.${claudeTierFirst[3]}`
+        : ` ${claudeTierFirst[2]}`
+      : "";
+    return `Claude ${tier}${ver}`;
+  }
+  const claudeVerFirst =
+    /^claude-(\d+)(?:[-.](\d+))?-(opus|sonnet|haiku|fable|mythos)$/.exec(core);
+  if (claudeVerFirst?.[1] && claudeVerFirst[3]) {
+    const tier = formatWordToken(claudeVerFirst[3]);
+    const ver = claudeVerFirst[2]
+      ? `${claudeVerFirst[1]}.${claudeVerFirst[2]}`
+      : claudeVerFirst[1];
+    return `Claude ${tier} ${ver}`;
+  }
+
+  // OpenAI o-series: o1, o3, o3-mini, o4-mini
+  const oSeries = /^(o\d+)(?:-(mini|pro|high|preview))?$/.exec(core);
+  if (oSeries?.[1]) {
+    return oSeries[2] ? `${oSeries[1]}-${oSeries[2]}` : oSeries[1];
+  }
+
+  // GPT models: gpt-5.4-mini -> "GPT-5.4 Mini", gpt-4o-mini -> "GPT-4o Mini"
+  const gptMatch = /^gpt-(\d+(?:\.\d+)?o?)(?:-(.+))?$/.exec(core);
+  if (gptMatch?.[1]) {
+    const rest = gptMatch[2]
+      ? ` ${gptMatch[2]
+          .split("-")
+          .filter(Boolean)
+          .map(formatWordToken)
+          .join(" ")}`
+      : "";
+    return `GPT-${gptMatch[1]}${rest}`;
+  }
+
+  // Gemini models: normalize adjacent single-digit version pairs like 2-5 -> 2.5
+  if (core.startsWith("gemini-")) {
+    const normalizedGemini = core.replace(
+      /^gemini-(\d)-(\d)(?=-|$)/,
+      "gemini-$1.$2",
+    );
+    return normalizedGemini
+      .split("-")
+      .filter(Boolean)
+      .map(formatWordToken)
+      .join(" ");
+  }
+
+  return core.split("-").filter(Boolean).map(formatWordToken).join(" ");
+}

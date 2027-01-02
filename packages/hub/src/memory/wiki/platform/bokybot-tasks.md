@@ -1,7 +1,7 @@
 ---
 title: "Background tasks, queues, and check-ins"
 summary: "How BokyBot runs background tasks: lanes, concurrency, zero-token check-ins, session reuse, stall watchdogs, steering, handoffs, live progress bars, and recovery"
-updated: "2027-01-01"
+updated: "2027-01-02"
 sources: []
 ---
 # Background tasks, queues, and check-ins
@@ -221,6 +221,13 @@ Tasks stream live progress bars to the **Tasks** UI, task list summaries, and th
   target brains the user has access to; see [[bokybot-bots-and-brains]].
 - Each brain's **Allow swarm** toggle controls whether background tasks on that brain may
   spawn multiple parallel subagents or at most one focused worker.
+- **Live swarm and subagent visibility:** Whenever a task runs subagents, native swarms
+  (Antigravity, Claude Code, Codex, Grok, OpenCode), delegated bots, or spawned child tasks,
+  the Hub tracks how many agents are involved (active vs. total while running, total once
+  done) and resolves each agent's human-readable model name (inheriting the parent task's
+  model when none is specified). The **Tasks** view, task cards, and active-tasks popover
+  update in real time as agents spawn, switch models, or finish, preserve the summary after
+  reload or settlement, and stay hidden on ordinary single-agent tasks.
 
 ## Retention and engineering discipline
 

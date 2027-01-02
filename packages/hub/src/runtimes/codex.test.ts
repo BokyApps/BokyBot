@@ -1356,4 +1356,97 @@ describe("Codex native web search routing", () => {
       )?.config?.web_search,
     ).toBe("disabled");
   });
+
+  test("emits collab_agent tool call and subagent_update events for Codex multi-agent items", async () => {
+    const cwd = await folder();
+    const fake = fakeCodex({
+      turns: [
+        [
+          {
+            notify: "item/started",
+            params: {
+              item: {
+                id: "ca-1",
+                type: "collabAgentToolCall",
+                tool: "spawnAgent",
+                status: "inProgress",
+                senderThreadId: "thr-main",
+                receiverThreadIds: [],
+                prompt: "Check migration safety",
+                model: "gpt-5.4-mini",
+                reasoningEffort: "medium",
+                agentsStates: {},
+              },
+            },
+          },
+          {
+            notify: "item/completed",
+            params: {
+              item: {
+                id: "ca-1",
+                type: "collabAgentToolCall",
+                tool: "spawnAgent",
+                status: "completed",
+                senderThreadId: "thr-main",
+                receiverThreadIds: ["thr-sub-1"],
+                prompt: "Check migration safety",
+                model: "gpt-5.4-mini",
+                reasoningEffort: "medium",
+                agentsStates: {
+                  "thr-sub-1": { status: "running", message: null },
+                },
+              },
+            },
+          },
+          {
+            notify: "item/completed",
+            params: {
+              item: {
+                id: "sa-1",
+                type: "subAgentActivity",
+                kind: "completed",
+                agentThreadId: "thr-sub-1",
+                agentPath: "migration-checker",
+                model: "gpt-5.4-mini",
+                reasoningEffort: "medium",
+              },
+            },
+          },
+        ],
+      ],
+    });
+    const session = await setup(fake).openSession(spec(cwd));
+    const events = await collect(session);
+    expect(events).toContainEqual({
+      type: "tool_call",
+      id: "ca-1",
+      tool: "collab_agent",
+      args: {
+        action: "spawnAgent",
+        model: "gpt-5.4-mini",
+        reasoningEffort: "medium",
+        prompt: "Check migration safety",
+        agentsStates: {},
+      },
+      risk: "read",
+    });
+    expect(events).toContainEqual({
+      type: "subagent_update",
+      agentId: "ca-1",
+      model: "gpt-5.4-mini",
+      reasoning: "medium",
+      receiverThreadIds: ["thr-sub-1"],
+      agentsStates: {
+        "thr-sub-1": { status: "running", message: null },
+      },
+    });
+    expect(events).toContainEqual({
+      type: "subagent_update",
+      agentId: "thr-sub-1",
+      name: "migration-checker",
+      model: "gpt-5.4-mini",
+      reasoning: "medium",
+      status: "completed",
+    });
+  });
 });

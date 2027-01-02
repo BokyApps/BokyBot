@@ -564,6 +564,28 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
           handoff = "";
           let turnModel: string | undefined;
           let emittedModel: string | undefined;
+          const agentCallIds = new Set<string>();
+          const subagentModels = new Map<string, string>();
+          const taskIdToAgentId = new Map<string, string>();
+          const mapClaudeTaskStatus = (
+            raw: unknown,
+          ): "running" | "completed" | "failed" | "cancelled" | undefined => {
+            if (typeof raw !== "string") return undefined;
+            switch (raw) {
+              case "pending":
+              case "running":
+                return "running";
+              case "completed":
+                return "completed";
+              case "failed":
+                return "failed";
+              case "stopped":
+              case "killed":
+                return "cancelled";
+              default:
+                return undefined;
+            }
+          };
           try {
             for (;;) {
               if (signal.aborted) return;
@@ -575,11 +597,103 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
               const m = next.value;
               if ("session_id" in m && typeof m.session_id === "string")
                 resumeId = m.session_id;
-              if (m.type === "system" && "model" in m) {
-                const candidate = sanitizeUpstreamModelId(
-                  (m as { model?: unknown }).model,
-                );
-                if (candidate) initModel = candidate;
+              if (m.type === "system") {
+                if ("model" in m) {
+                  const candidate = sanitizeUpstreamModelId(
+                    (m as { model?: unknown }).model,
+                  );
+                  if (candidate) initModel = candidate;
+                }
+                const rec = asRecord(m);
+                const subtype =
+                  typeof rec.subtype === "string" ? rec.subtype : undefined;
+                if (subtype === "task_started") {
+                  const taskId =
+                    typeof rec.task_id === "string" ? rec.task_id : undefined;
+                  const toolUseId =
+                    typeof rec.tool_use_id === "string"
+                      ? rec.tool_use_id
+                      : undefined;
+                  const subagentType =
+                    typeof rec.subagent_type === "string"
+                      ? rec.subagent_type
+                      : undefined;
+                  const taskType =
+                    typeof rec.task_type === "string"
+                      ? rec.task_type
+                      : undefined;
+                  const isSubagentTask =
+                    subagentType !== undefined ||
+                    taskType === "local_agent" ||
+                    (toolUseId !== undefined && agentCallIds.has(toolUseId));
+                  if (isSubagentTask && (toolUseId || taskId)) {
+                    const agentId = toolUseId ?? (taskId as string);
+                    if (taskId) taskIdToAgentId.set(taskId, agentId);
+                    yield {
+                      type: "subagent_update",
+                      agentId,
+                      ...(taskId ? { externalTaskId: taskId } : {}),
+                      ...(typeof rec.description === "string" &&
+                      rec.description.trim()
+                        ? { name: rec.description.trim().slice(0, 120) }
+                        : {}),
+                      ...(subagentType ? { role: subagentType } : {}),
+                      status: "running",
+                      ...(rec.is_backgrounded === true
+                        ? { background: true }
+                        : {}),
+                    };
+                  }
+                } else if (subtype === "task_updated") {
+                  const taskId =
+                    typeof rec.task_id === "string" ? rec.task_id : undefined;
+                  const agentId = taskId
+                    ? taskIdToAgentId.get(taskId)
+                    : undefined;
+                  const patch = asRecord(rec.patch);
+                  const status = mapClaudeTaskStatus(patch.status);
+                  if (agentId && (status || patch.is_backgrounded === true)) {
+                    yield {
+                      type: "subagent_update",
+                      agentId,
+                      ...(taskId ? { externalTaskId: taskId } : {}),
+                      ...(status ? { status } : {}),
+                      ...(patch.is_backgrounded === true
+                        ? { background: true }
+                        : {}),
+                    };
+                  }
+                } else if (subtype === "task_notification") {
+                  const taskId =
+                    typeof rec.task_id === "string" ? rec.task_id : undefined;
+                  const toolUseId =
+                    typeof rec.tool_use_id === "string"
+                      ? rec.tool_use_id
+                      : undefined;
+                  const taskType =
+                    typeof rec.task_type === "string"
+                      ? rec.task_type
+                      : undefined;
+                  const mappedAgentId = taskId
+                    ? taskIdToAgentId.get(taskId)
+                    : undefined;
+                  const agentId =
+                    mappedAgentId ??
+                    (toolUseId && agentCallIds.has(toolUseId)
+                      ? toolUseId
+                      : taskType === "local_agent"
+                        ? (toolUseId ?? taskId)
+                        : undefined);
+                  const status = mapClaudeTaskStatus(rec.status);
+                  if (agentId && status) {
+                    yield {
+                      type: "subagent_update",
+                      agentId,
+                      ...(taskId ? { externalTaskId: taskId } : {}),
+                      status,
+                    };
+                  }
+                }
               } else if (m.type === "stream_event") {
                 if (m.parent_tool_use_id !== null) continue;
                 const event = m.event;
@@ -602,10 +716,10 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                 else if (event.delta.type === "thinking_delta")
                   yield { type: "reasoning", text: event.delta.thinking };
               } else if (m.type === "assistant") {
+                const candidate = sanitizeUpstreamModelId(
+                  asRecord(m.message).model,
+                );
                 if (m.parent_tool_use_id === null) {
-                  const candidate = sanitizeUpstreamModelId(
-                    asRecord(m.message).model,
-                  );
                   if (candidate) {
                     turnModel = candidate;
                     if (candidate !== emittedModel) {
@@ -613,13 +727,28 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                       yield { type: "model_info", resolvedModel: candidate };
                     }
                   }
+                } else if (
+                  typeof m.parent_tool_use_id === "string" &&
+                  m.parent_tool_use_id.length > 0 &&
+                  candidate &&
+                  subagentModels.get(m.parent_tool_use_id) !== candidate
+                ) {
+                  subagentModels.set(m.parent_tool_use_id, candidate);
+                  yield {
+                    type: "subagent_update",
+                    agentId: m.parent_tool_use_id,
+                    model: candidate,
+                  };
                 }
                 for (const b of blocks(m.message.content))
                   if (
                     b.type === "tool_use" &&
                     typeof b.id === "string" &&
                     typeof b.name === "string"
-                  )
+                  ) {
+                    if (b.name === "Agent" || b.name === "Task") {
+                      agentCallIds.add(b.id);
+                    }
                     yield {
                       type: "tool_call",
                       id: b.id,
@@ -627,6 +756,7 @@ export function claudeCodeRuntime(options: ClaudeCodeOptions): RuntimeAdapter {
                       args: asRecord(b.input),
                       risk: riskOf(b.name),
                     };
+                  }
               } else if (m.type === "user") {
                 for (const b of blocks(m.message.content))
                   if (

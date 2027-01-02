@@ -1003,4 +1003,87 @@ describe("a bot on the host", () => {
     });
     await s2.close();
   });
+
+  test("emits subagent_update for subagent resolved model and background task lifecycle", async () => {
+    const h = harness([
+      [
+        msg({
+          type: "assistant",
+          parent_tool_use_id: null,
+          message: {
+            model: "claude-opus-4-6",
+            content: [
+              {
+                type: "tool_use",
+                id: "tu_agent_1",
+                name: "Agent",
+                input: {
+                  description: "Audit routes",
+                  subagent_type: "Explore",
+                  model: "haiku",
+                  run_in_background: true,
+                },
+              },
+            ],
+          },
+        }),
+        msg({
+          type: "system",
+          subtype: "task_started",
+          task_id: "bg_task_1",
+          tool_use_id: "tu_agent_1",
+          description: "Audit routes",
+          subagent_type: "Explore",
+          task_type: "local_agent",
+          is_backgrounded: true,
+        }),
+        msg({
+          type: "assistant",
+          parent_tool_use_id: "tu_agent_1",
+          message: {
+            model: "claude-haiku-4-5-20251001",
+            content: [{ type: "text", text: "Scanning..." }],
+          },
+        }),
+        msg({
+          type: "system",
+          subtype: "task_notification",
+          task_id: "bg_task_1",
+          tool_use_id: "tu_agent_1",
+          status: "completed",
+          summary: "Done",
+        }),
+        msg({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          result: "Finished",
+          usage: { input_tokens: 10, output_tokens: 10 },
+        }),
+      ],
+    ]);
+    const session = await h.adapter.openSession(h.spec({ model: "opus" }));
+    const evs = await collect(session.turn({ text: "audit" }, run()));
+    expect(evs).toContainEqual({
+      type: "subagent_update",
+      agentId: "tu_agent_1",
+      externalTaskId: "bg_task_1",
+      name: "Audit routes",
+      role: "Explore",
+      status: "running",
+      background: true,
+    });
+    expect(evs).toContainEqual({
+      type: "subagent_update",
+      agentId: "tu_agent_1",
+      model: "claude-haiku-4-5-20251001",
+    });
+    expect(evs).toContainEqual({
+      type: "subagent_update",
+      agentId: "tu_agent_1",
+      externalTaskId: "bg_task_1",
+      status: "completed",
+    });
+    await session.close();
+  });
 });

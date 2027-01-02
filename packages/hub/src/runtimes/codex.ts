@@ -328,6 +328,10 @@ const Snapshot = z.object({
   rateLimitReachedType: z.string().max(64).nullish(),
 });
 const RateLimits = z.object({ rateLimits: Snapshot });
+const CollabAgentState = z.object({
+  status: z.string().max(64),
+  message: z.string().max(1024).nullish(),
+});
 const Item = z.object({
   id: z.string().max(256),
   type: z.string(),
@@ -337,6 +341,16 @@ const Item = z.object({
   status: z.string().optional(),
   exitCode: z.number().nullish(),
   aggregatedOutput: z.string().nullish(),
+  tool: z.string().max(64).optional(),
+  senderThreadId: z.string().max(256).optional(),
+  receiverThreadIds: z.array(z.string().max(256)).max(64).optional(),
+  prompt: z.string().max(8192).nullish(),
+  model: z.string().max(256).nullish(),
+  reasoningEffort: z.string().max(64).nullish(),
+  agentsStates: z.record(z.string(), CollabAgentState).optional(),
+  agentThreadId: z.string().max(256).optional(),
+  agentPath: z.string().max(256).optional(),
+  kind: z.string().max(64).optional(),
   changes: z
     .array(
       z.object({
@@ -925,7 +939,29 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
               },
               risk: "read",
             });
-          else
+          else if (item.type === "collabAgentToolCall") {
+            const cleanModel = sanitizeUpstreamModelId(item.model);
+            events.push({
+              type: "tool_call",
+              id: item.id,
+              tool: "collab_agent",
+              args: {
+                ...(item.tool ? { action: item.tool } : {}),
+                ...(item.receiverThreadIds?.length
+                  ? { receiverThreadIds: item.receiverThreadIds }
+                  : {}),
+                ...(cleanModel ? { model: cleanModel } : {}),
+                ...(item.reasoningEffort
+                  ? { reasoningEffort: item.reasoningEffort }
+                  : {}),
+                ...(item.prompt ? { prompt: item.prompt.slice(0, 500) } : {}),
+                ...(item.agentsStates
+                  ? { agentsStates: item.agentsStates }
+                  : {}),
+              },
+              risk: "read",
+            });
+          } else
             events.push({
               type: "tool_call",
               id: item.id,
@@ -983,15 +1019,88 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
             const p = ItemEvent.safeParse(params);
             if (!p.success || p.data.threadId !== threadId) return;
             const item = p.data.item;
+            if (item.type === "subAgentActivity") {
+              const agentId = item.agentThreadId ?? item.id;
+              const cleanModel = sanitizeUpstreamModelId(item.model);
+              const kindLower = (item.kind ?? "").toLowerCase();
+              const status =
+                kindLower.includes("fail") || kindLower.includes("error")
+                  ? "failed"
+                  : kindLower.includes("interrupt") ||
+                      kindLower.includes("cancel") ||
+                      kindLower.includes("close") ||
+                      kindLower.includes("shutdown")
+                    ? "cancelled"
+                    : kindLower.includes("complete") ||
+                        kindLower.includes("finish")
+                      ? "completed"
+                      : "running";
+              events.push({
+                type: "subagent_update",
+                agentId,
+                ...(item.agentPath ? { name: item.agentPath } : {}),
+                ...(cleanModel ? { model: cleanModel } : {}),
+                ...(item.reasoningEffort
+                  ? { reasoning: item.reasoningEffort }
+                  : {}),
+                status,
+              });
+              return;
+            }
             if (
               item.type !== "commandExecution" &&
               item.type !== "fileChange" &&
-              item.type !== "webSearch"
+              item.type !== "webSearch" &&
+              item.type !== "collabAgentToolCall"
             )
               return;
             if (item.changes) fileChanges.set(item.id, item.changes);
             emitCall(item);
-            if (method === "item/completed")
+            if (method === "item/completed") {
+              if (item.type === "collabAgentToolCall") {
+                const cleanModel = sanitizeUpstreamModelId(item.model);
+                const callStatus =
+                  item.status === "failed"
+                    ? "error"
+                    : item.status === "interrupted"
+                      ? "cancelled"
+                      : "ok";
+                if (
+                  item.receiverThreadIds?.length ||
+                  item.agentsStates ||
+                  cleanModel
+                ) {
+                  events.push({
+                    type: "subagent_update",
+                    agentId: item.id,
+                    ...(cleanModel ? { model: cleanModel } : {}),
+                    ...(item.reasoningEffort
+                      ? { reasoning: item.reasoningEffort }
+                      : {}),
+                    ...(item.receiverThreadIds?.length
+                      ? { receiverThreadIds: item.receiverThreadIds }
+                      : {}),
+                    ...(item.agentsStates
+                      ? { agentsStates: item.agentsStates }
+                      : {}),
+                    ...(callStatus !== "ok"
+                      ? {
+                          status:
+                            callStatus === "cancelled" ? "cancelled" : "failed",
+                        }
+                      : {}),
+                  });
+                }
+                events.push({
+                  type: "tool_result",
+                  id: item.id,
+                  status: callStatus,
+                  output: item.tool
+                    ? `Collab agent ${item.tool} (${item.status ?? "completed"}).`
+                    : "Collab agent step completed.",
+                });
+                return;
+              }
               events.push({
                 type: "tool_result",
                 id: item.id,
@@ -1019,6 +1128,7 @@ export function codexRuntime(options: CodexOptions): RuntimeAdapter {
                           .map((c) => `${c.kind.type} ${c.path}`)
                           .join("\n"),
               });
+            }
           } else if (method === "thread/tokenUsage/updated") {
             const p = TokenUsage.safeParse(params);
             if (

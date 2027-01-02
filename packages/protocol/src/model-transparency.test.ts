@@ -3,6 +3,7 @@ import * as f from "../testing/fixtures.ts";
 import { Run } from "./domain.ts";
 import {
   compareRequestedVsResolvedModel,
+  formatReadableModelName,
   sanitizeUpstreamModelId,
 } from "./model-transparency.ts";
 
@@ -184,5 +185,71 @@ describe("Run schema model transparency fields", () => {
     expect(parsed.brain?.kind).toBe("harness");
     expect(parsed.resolvedModel).toBe("gemini-helium");
     expect(parsed.modelMismatch).toBe(true);
+  });
+});
+
+describe("formatReadableModelName", () => {
+  test("formats Claude, Gemini, GPT, o-series, Grok, DeepSeek, and open-weights IDs cleanly", () => {
+    expect(formatReadableModelName("claude-opus-4-6")).toBe("Claude Opus 4.6");
+    expect(formatReadableModelName("claude-sonnet-4-5-20250929")).toBe(
+      "Claude Sonnet 4.5",
+    );
+    expect(formatReadableModelName("claude-haiku-4-5-20251001")).toBe(
+      "Claude Haiku 4.5",
+    );
+    expect(formatReadableModelName("us.anthropic.claude-opus-4-6-v1:0")).toBe(
+      "Claude Opus 4.6",
+    );
+    expect(formatReadableModelName("claude-4-6-opus")).toBe("Claude Opus 4.6");
+    expect(formatReadableModelName("gemini-2.5-flash")).toBe(
+      "Gemini 2.5 Flash",
+    );
+    expect(formatReadableModelName("gemini-2-5-flash-lite")).toBe(
+      "Gemini 2.5 Flash Lite",
+    );
+    expect(formatReadableModelName("gemini-3-flash-preview")).toBe(
+      "Gemini 3 Flash",
+    );
+    expect(formatReadableModelName("gemini-4-neon-high")).toBe("Gemini 4 Neon");
+    expect(formatReadableModelName("gpt-5.4")).toBe("GPT-5.4");
+    expect(formatReadableModelName("gpt-5.4-mini")).toBe("GPT-5.4 Mini");
+    expect(formatReadableModelName("gpt-5.3-codex")).toBe("GPT-5.3 Codex");
+    expect(formatReadableModelName("gpt-4o-mini")).toBe("GPT-4o Mini");
+    expect(formatReadableModelName("o3-mini")).toBe("o3-mini");
+    expect(formatReadableModelName("grok-4-fast")).toBe("Grok 4 Fast");
+    expect(formatReadableModelName("deepseek/deepseek-reasoner")).toBe(
+      "DeepSeek Reasoner",
+    );
+    expect(
+      formatReadableModelName("meta-llama/llama-3.3-70b-instruct:free"),
+    ).toBe("Llama 3.3 70B");
+  });
+
+  test("maps short subagent aliases and returns undefined for inherit/default so callers fall back to parent model", () => {
+    expect(formatReadableModelName("flash_lite")).toBe("Gemini Flash Lite");
+    expect(formatReadableModelName("flash")).toBe("Gemini Flash");
+    expect(formatReadableModelName("pro")).toBe("Gemini Pro");
+    expect(formatReadableModelName("haiku")).toBe("Claude Haiku");
+    expect(formatReadableModelName("sonnet")).toBe("Claude Sonnet");
+    expect(formatReadableModelName("opus")).toBe("Claude Opus");
+
+    expect(formatReadableModelName("inherit")).toBeUndefined();
+    expect(formatReadableModelName("default")).toBeUndefined();
+    expect(formatReadableModelName("auto")).toBeUndefined();
+    expect(formatReadableModelName("")).toBeUndefined();
+  });
+
+  test("prefers catalog display labels when provided and rejects secrets/URLs/bidi spoofing", () => {
+    const catalog = new Map([["gemini-4-neon", "Gemini Neon (High)"]]);
+    expect(
+      formatReadableModelName("gemini-4-neon", { catalogLabels: catalog }),
+    ).toBe("Gemini Neon (High)");
+
+    expect(formatReadableModelName("sk-live-secret123")).toBeUndefined();
+    expect(formatReadableModelName("vlt_secret_handle")).toBeUndefined();
+    expect(
+      formatReadableModelName("https://evil.example/model"),
+    ).toBeUndefined();
+    expect(formatReadableModelName("claude\u202eopus")).toBeUndefined();
   });
 });

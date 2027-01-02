@@ -53,6 +53,7 @@ import { describeSchedule } from "../connectors/RoutinesPanel.tsx";
 import { visible } from "../shared/text.ts";
 import { useBackDismiss } from "../shell/nav-layer.ts";
 import { type SecretAnswer, sudoCardCleared } from "../vault/SecretCard.tsx";
+import { TaskAgentsPanel } from "./TaskAgentsSummary.tsx";
 import { TaskProgressBar } from "./TaskProgressBar.tsx";
 import {
   formatScheduledTime,
@@ -167,6 +168,7 @@ export interface TaskThreadPaneProps {
   onDeleteTask?: ((taskId: TaskId) => Promise<void> | void) | undefined;
   onToggleRoutine?: ((routine: Routine) => Promise<void> | void) | undefined;
   onOpenSourceChat?: ((conversationId: ConversationId) => void) | undefined;
+  onSelectTask?: ((taskId: TaskId) => void) | undefined;
   onOpenRoutines?: (() => void) | undefined;
   /** Mobile back action integrated into the thread header (and empty state). */
   onBack?: (() => void) | undefined;
@@ -233,6 +235,7 @@ export function TaskThreadPane({
   onDeleteTask,
   onToggleRoutine,
   onOpenSourceChat,
+  onSelectTask,
   onOpenRoutines,
   onBack,
   onSend,
@@ -1026,6 +1029,11 @@ export function TaskThreadPane({
             variant="detailed"
             clock={clock}
           />
+        ) : null}
+
+        {/* Live & persisted swarm / subagent breakdown (hidden on ordinary single-agent tasks) */}
+        {task?.agents ? (
+          <TaskAgentsPanel agents={task.agents} onSelectTask={onSelectTask} />
         ) : null}
 
         {/* Row 4: Active inline confirmations, errors, and handoff form */}

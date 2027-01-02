@@ -33,6 +33,7 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { TaskAgentsBadge } from "../projects/TaskAgentsSummary.tsx";
 import {
   type DisplayTaskProgress,
   deriveDisplayTaskProgress,
@@ -727,6 +728,16 @@ export function ActiveTasksPopoverPanel({
                   decorative
                   clock={clock}
                 />
+                {item.task.agents && item.task.agents.totalCount > 0 ? (
+                  <div className="flex w-full min-w-0 items-center pt-0.5">
+                    <TaskAgentsBadge
+                      agents={item.task.agents}
+                      taskId={item.task.id}
+                      showModels
+                      compact
+                    />
+                  </div>
+                ) : null}
               </button>
             </li>
           );

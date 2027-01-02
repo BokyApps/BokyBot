@@ -219,10 +219,21 @@ export const acpToolArgs = (call: AcpToolCall): Record<string, unknown> => {
   const paths = (call.locations ?? []).map((l) => l.path);
   const where = paths.length ? { locations: paths } : {};
   const raw = call.rawInput;
-  if (raw && typeof raw === "object" && Object.keys(raw).length)
-    return Array.isArray(raw)
-      ? { input: raw, ...where }
-      : { ...(raw as Record<string, unknown>), ...where };
+  if (raw && typeof raw === "object" && Object.keys(raw).length) {
+    if (Array.isArray(raw)) return { input: raw, ...where };
+    const record = raw as Record<string, unknown>;
+    const unknownKind = !(call.kind && call.kind in KINDS);
+    const keepTitle =
+      unknownKind &&
+      typeof call.title === "string" &&
+      call.title.trim().length > 0 &&
+      !("title" in record);
+    return {
+      ...(keepTitle ? { title: call.title } : {}),
+      ...record,
+      ...where,
+    };
+  }
   // INV-11: Gemini CLI asks without rawInput; pass title/content so policy sees arguments.
   const details = contentParts(call.content);
   return {
