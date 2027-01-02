@@ -53,7 +53,8 @@ recurring **Routines** and one-off **Scheduled** tasks.
   waits on child-task events or polls detached work in pure code and only wakes the model
   when state changes or a nudge fails.
 - `task_cancel` — stops a running, queued, approval-paused, or check-in-waiting task and
-  clears pending approvals, check-ins, and queued follow-ups.
+  clears pending approvals, check-ins, and queued follow-ups. Cancelling a task is never
+  blocked by settlement verification guards (post-merge integration or code readability).
 - `task_settle` — marks a task `settled` (with `outcome: "completed"` or `"not_completed"`),
   or keeps/reopens it as `working` when waiting on the user. Completing a task runs built-in
   zero-token verification guards: a post-merge integration check guard for merged multi-worker
@@ -164,10 +165,11 @@ watched supervision tasks) and ends its turn:
   `files_write` / `files_edit` and blocking `task_settle` (`completed`) if unresolved
   flattened HTML/JSX/CSS mega-lines, crammed `;`-chained multi-statement lines, or densely
   packed golfed code lines remain. It automatically ignores non-coding tasks, lockfiles,
-  data/JSON/SQL/doc files, minified/generated/vendor files, snapshots, fixtures, SVG paths,
-  data URIs, and long URLs, and clears findings as soon as the worker unpacks the lines or
-  runs formatters covering those file types (`skipReadabilityCheck: true` is available only
-  for documented generated/fixture exceptions).
+  data/JSON/SQL/doc files, minified/generated/vendor/cache files, snapshots, fixtures, SVG
+  paths, data URIs, and long URLs, and clears findings as soon as the worker unpacks the
+  lines, deletes the file (or its parent directory), or runs formatters covering those file
+  types — and skips local-host files that no longer exist on disk (`skipReadabilityCheck:
+  true` is available only for documented generated/fixture exceptions).
 
 ## Self-healing error recovery and Backup Brain failover
 

@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { ErrorCode, newId, type TraceStep } from "@bokybot/protocol";
+import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  type DeviceId,
+  ErrorCode,
+  newId,
+  type TraceStep,
+} from "@bokybot/protocol";
 import {
   memoryStorage,
   seedTenant,
@@ -20,6 +28,7 @@ import {
   formatWriteReadabilityWarning,
 } from "./readability-guard.ts";
 import { createProjectService } from "./service.ts";
+import { createProjectTools } from "./tools.ts";
 
 let cleanup: (() => void) | undefined;
 
@@ -36,6 +45,8 @@ function makeToolPair(
     status?: "ok" | "error";
     exitCode?: number;
     output?: string;
+    deviceId?: DeviceId;
+    runtime?: string;
   },
 ): TraceStep[] {
   const callId = newId("toolCall");
@@ -55,6 +66,8 @@ function makeToolPair(
       callId,
       tool,
       args,
+      ...(opts?.deviceId ? { deviceId: opts.deviceId } : {}),
+      ...(opts?.runtime ? { runtime: opts.runtime } : {}),
       risk: "write",
     },
     {
@@ -689,5 +702,465 @@ describe("code readability guard: chronological task trace & settlement integrat
     ]);
     expect(scoped.blocked).toBe(true);
     expect(scoped.findings.map((f) => f.file)).toEqual(["templates/b.html"]);
+  });
+
+  test("task_cancel is never blocked by readability guard and clears pending check-ins", async () => {
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice");
+    const stream = createEventStream({ storage, logger: silentLogger });
+    const nowMs = T0;
+    const svc = createProjectService({
+      db: storage.db,
+      stream,
+      bots: storage.bots,
+      conversations: storage.conversations,
+      messages: storage.messages,
+      runs: storage.runs,
+      runtimeSessions: storage.runtimeSessions,
+      users: storage.users,
+      isOwner: () => true,
+      stopConversation: () => 0,
+      send: async (userId, params) => {
+        const conversationId = params.conversationId ?? newId("conversation");
+        const run = storage.runs.create(userId, {
+          id: newId("run"),
+          conversationId,
+          botId: params.botId ?? alice.bot.id,
+          status: "running",
+          trigger: "user",
+          startedAt: nowMs,
+        });
+        return {
+          conversationId,
+          runId: run.id,
+          messageId: newId("message"),
+          done: Promise.resolve(run),
+        };
+      },
+      now: () => nowMs,
+      logger: silentLogger,
+    });
+    cleanup = () => {
+      svc.close();
+      storage.close();
+    };
+
+    const task = await svc.createTask(
+      alice.user.id,
+      { kind: "user" },
+      {
+        title: "Draw pixel avatar",
+        prompt: "Build avatar assets",
+        botId: alice.bot.id,
+      },
+    );
+    const run = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: task.conversationId,
+      botId: alice.bot.id,
+      status: "running",
+      trigger: "user",
+      startedAt: nowMs,
+    });
+    const callId = newId("toolCall");
+    storage.traceSteps.put(alice.user.id, {
+      id: newId("traceStep"),
+      runId: run.id,
+      conversationId: task.conversationId,
+      index: 0,
+      kind: "tool_call",
+      callId,
+      tool: "files_write",
+      args: {
+        path: "scripts/untidy.py",
+        content: "a = 1; b = 2\n",
+      },
+      risk: "write",
+      startedAt: nowMs,
+    });
+    storage.traceSteps.put(alice.user.id, {
+      id: newId("traceStep"),
+      runId: run.id,
+      conversationId: task.conversationId,
+      index: 1,
+      kind: "tool_result",
+      callId,
+      status: "ok",
+      exitCode: 0,
+      output: "ok",
+      truncated: false,
+      trust: "untrusted",
+      startedAt: nowMs,
+      endedAt: nowMs + 1,
+    });
+
+    // Attach a pending check-in to the task.
+    const withCheckin = svc.scheduleCheckin(
+      alice.user.id,
+      { kind: "bot", botId: alice.bot.id },
+      { taskId: task.id, delayMs: 60_000, note: "Wait for device reconnect" },
+    );
+    expect(withCheckin.checkinAt).toBeDefined();
+
+    // Bot task_settle(completed) is still blocked by the unresolved untidy file.
+    let settleErr: unknown;
+    try {
+      svc.updateTaskWithResult(
+        alice.user.id,
+        { kind: "bot", botId: alice.bot.id },
+        { taskId: task.id, state: "settled" },
+      );
+    } catch (err) {
+      settleErr = err;
+    }
+    expect((settleErr as { code?: number })?.code).toBe(ErrorCode.Conflict);
+
+    // Bot task_cancel MUST succeed and clear the pending check-in!
+    const projectTools = createProjectTools({
+      service: svc,
+      isOwner: (id) => id === alice.user.id,
+      isFeatureEnabled: () => true,
+    });
+    const cancelTool = projectTools.find(
+      (t) => t.def.spec.name === "task_cancel",
+    );
+    if (!cancelTool) throw new Error("missing task_cancel tool");
+    const cancelOut = await cancelTool.run(
+      { taskId: task.id },
+      {
+        userId: alice.user.id,
+        bot: alice.bot,
+        conversationId: task.conversationId,
+        runId: run.id,
+        signal: new AbortController().signal,
+        tainted: false,
+      },
+    );
+    expect(cancelOut.status).toBe("ok");
+    const parsedCancel = JSON.parse(cancelOut.output) as {
+      state: string;
+      cancelledCheckins: number;
+    };
+    expect(parsedCancel.state).toBe("settled");
+    expect(parsedCancel.cancelledCheckins).toBe(1);
+    const afterCancel = svc.getTask(alice.user.id, { kind: "user" }, task.id);
+    expect(afterCancel.state).toBe("settled");
+    expect(afterCancel.checkinAt).toBeUndefined();
+
+    // Reopen, schedule another check-in, and confirm not_completed settle also succeeds and clears it.
+    svc.updateTaskWithResult(
+      alice.user.id,
+      { kind: "user" },
+      { taskId: task.id, state: "working" },
+    );
+    svc.scheduleCheckin(
+      alice.user.id,
+      { kind: "bot", botId: alice.bot.id },
+      { taskId: task.id, delayMs: 60_000, note: "Second check-in" },
+    );
+    const notCompleted = svc.updateTaskWithResult(
+      alice.user.id,
+      { kind: "bot", botId: alice.bot.id },
+      { taskId: task.id, state: "settled", outcome: "not_completed" },
+    );
+    expect(notCompleted.task.state).toBe("settled");
+    expect(notCompleted.task.outcome).toBe("not_completed");
+    expect(notCompleted.task.checkinAt).toBeUndefined();
+    expect(notCompleted.cancelledCheckins).toBe(1);
+  });
+
+  test("deleted temp/script files clear readability findings across rm, parent-dir, glob, cd, home-prefix, patch, and inline cleanup while remaining real files still block", () => {
+    const devId = newId("device");
+
+    // 1. Cache directories (like ~/.cache/bokybot-xart/patch.py) are ignored outright.
+    expect(classifyAuditedFile("~/.cache/bokybot-xart/patch.py")).toBeNull();
+    expect(
+      formatWriteReadabilityWarning("files_write", {
+        path: "~/.cache/bokybot-xart/patch.py",
+        content: "a = 1; b = 2\n",
+      }),
+    ).toBe("");
+
+    // 2. Deleting parent directory (with or without trailing slash, ~ vs /home/user, ~ vs $HOME, long flags, redirections) clears child script findings.
+    const writeScratch = makeToolPair(
+      0,
+      "files_write",
+      {
+        path: "~/scratch/bokybot-xart/patch.py",
+        content: "a = 1; b = 2\n",
+      },
+      { deviceId: devId },
+    );
+    // While it still exists, it DOES trigger the guard.
+    expect(checkTaskReadability(writeScratch).blocked).toBe(true);
+
+    const deleteCommands = [
+      "rm -rf ~/scratch/bokybot-xart",
+      "rm -rf ~/scratch/bokybot-xart/",
+      "rm -rf /home/sarel/scratch/bokybot-xart",
+      'rm -rf "$HOME/scratch/bokybot-xart"',
+      "rm --recursive --force -- ~/scratch/bokybot-xart",
+      "echo done && rm -rf ~/scratch/bokybot-xart 2>/dev/null || true",
+      "rm -f ~/scratch/bokybot-xart/*.py",
+      "rm -rf ~/scratch/bokybot-xart/*",
+      "cd ~/scratch/bokybot-xart && rm -f patch.py",
+      "find ~/scratch/bokybot-xart -name '*.py' -delete",
+      "python3 -c 'import shutil; shutil.rmtree(\"/home/sarel/scratch/bokybot-xart\")'",
+    ];
+    for (const command of deleteCommands) {
+      const res = checkTaskReadability([
+        ...writeScratch,
+        ...makeToolPair(1, "shell", { command }, { deviceId: devId }),
+      ]);
+      expect(res).toEqual({ blocked: false, findings: [] });
+    }
+
+    // 3. Same-shell heredoc write followed by cleanup clears; delete BEFORE write STILL blocks!
+    const heredocThenDelete = checkTaskReadability([
+      ...makeToolPair(
+        0,
+        "shell",
+        {
+          command: [
+            "cat <<'EOF' > /tmp/xart_gen.py",
+            "x = 1; y = 2",
+            "EOF",
+            "python3 /tmp/xart_gen.py && rm -f /tmp/xart_gen.py",
+          ].join("\n"),
+        },
+        { deviceId: devId },
+      ),
+    ]);
+    expect(heredocThenDelete).toEqual({ blocked: false, findings: [] });
+
+    const deleteThenHeredoc = checkTaskReadability([
+      ...makeToolPair(
+        0,
+        "shell",
+        {
+          command: [
+            "rm -f src/bad.py",
+            "cat <<'EOF' > src/bad.py",
+            "x = 1; y = 2",
+            "EOF",
+          ].join("\n"),
+        },
+        { deviceId: devId },
+      ),
+    ]);
+    expect(deleteThenHeredoc.blocked).toBe(true);
+    expect(deleteThenHeredoc.findings[0]?.file).toBe("src/bad.py");
+
+    // 4. apply_patch Delete File and unified diff +++ /dev/null clear findings.
+    const patchDeleted = checkTaskReadability([
+      ...makeToolPair(
+        0,
+        "files_write",
+        { path: "scripts/tmp_patch.py", content: "a = 1; b = 2\n" },
+        { deviceId: devId },
+      ),
+      ...makeToolPair(1, "apply_patch", {
+        input:
+          "*** Begin Patch\n*** Delete File: scripts/tmp_patch.py\n*** End Patch\n",
+      }),
+    ]);
+    expect(patchDeleted).toEqual({ blocked: false, findings: [] });
+
+    // 5. Deleting a temp script does NOT suppress findings on a remaining real untidy source file!
+    const partialDelete = checkTaskReadability([
+      ...makeToolPair(
+        0,
+        "files_write",
+        { path: "/tmp/xart/temp_script.py", content: "a = 1; b = 2\n" },
+        { deviceId: devId },
+      ),
+      ...makeToolPair(
+        1,
+        "files_write",
+        { path: "src/real_module.py", content: "x = 1; y = 2\n" },
+        { deviceId: devId },
+      ),
+      ...makeToolPair(
+        2,
+        "shell",
+        { command: "rm -rf /tmp/xart" },
+        { deviceId: devId },
+      ),
+    ]);
+    expect(partialDelete.blocked).toBe(true);
+    expect(partialDelete.findings.map((f) => f.file)).toEqual([
+      "src/real_module.py",
+    ]);
+
+    // 6. Moving a real untidy file to another audited path keeps the guard active (no rename bypass).
+    const renamed = checkTaskReadability([
+      ...makeToolPair(
+        0,
+        "files_write",
+        { path: "src/old_mod.py", content: "x = 1; y = 2\n" },
+        { deviceId: devId },
+      ),
+      ...makeToolPair(
+        1,
+        "shell",
+        { command: "mv src/old_mod.py src/new_mod.py" },
+        { deviceId: devId },
+      ),
+    ]);
+    expect(renamed.blocked).toBe(true);
+    expect(renamed.findings.map((f) => f.file)).toEqual(["src/new_mod.py"]);
+  });
+
+  test("task_settle skips local-host files that no longer exist on disk while still blocking on remaining local files", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bokybot-readability-disk-"));
+    const tempScript = join(dir, "scratch_patch.py");
+    const realModule = join(dir, "real_module.py");
+    writeFileSync(tempScript, "a = 1; b = 2\n", "utf8");
+
+    const storage = memoryStorage();
+    const alice = seedTenant(storage, "alice");
+    const stream = createEventStream({ storage, logger: silentLogger });
+    const nowMs = T0;
+    const svc = createProjectService({
+      db: storage.db,
+      stream,
+      bots: storage.bots,
+      conversations: storage.conversations,
+      messages: storage.messages,
+      runs: storage.runs,
+      runtimeSessions: storage.runtimeSessions,
+      users: storage.users,
+      isOwner: () => true,
+      stopConversation: () => 0,
+      send: async (userId, params) => {
+        const conversationId = params.conversationId ?? newId("conversation");
+        const run = storage.runs.create(userId, {
+          id: newId("run"),
+          conversationId,
+          botId: params.botId ?? alice.bot.id,
+          status: "running",
+          trigger: "user",
+          startedAt: nowMs,
+        });
+        return {
+          conversationId,
+          runId: run.id,
+          messageId: newId("message"),
+          done: Promise.resolve(run),
+        };
+      },
+      now: () => nowMs,
+      logger: silentLogger,
+    });
+    cleanup = () => {
+      svc.close();
+      storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    };
+
+    const task = await svc.createTask(
+      alice.user.id,
+      { kind: "user" },
+      {
+        title: "Generate assets with local temp script",
+        prompt: "Run temp script and clean up",
+        botId: alice.bot.id,
+      },
+    );
+    const run = storage.runs.create(alice.user.id, {
+      id: newId("run"),
+      conversationId: task.conversationId,
+      botId: alice.bot.id,
+      status: "running",
+      trigger: "user",
+      startedAt: nowMs,
+    });
+
+    const recordLocalWrite = (idx: number, path: string, content: string) => {
+      const callId = newId("toolCall");
+      storage.traceSteps.put(alice.user.id, {
+        id: newId("traceStep"),
+        runId: run.id,
+        conversationId: task.conversationId,
+        index: idx * 2,
+        kind: "tool_call",
+        callId,
+        tool: "write_file",
+        args: { Path: path, Content: content },
+        runtime: "antigravity",
+        risk: "write",
+        startedAt: nowMs + idx,
+      });
+      storage.traceSteps.put(alice.user.id, {
+        id: newId("traceStep"),
+        runId: run.id,
+        conversationId: task.conversationId,
+        index: idx * 2 + 1,
+        kind: "tool_result",
+        callId,
+        status: "ok",
+        exitCode: 0,
+        output: "ok",
+        truncated: false,
+        trust: "untrusted",
+        startedAt: nowMs + idx,
+        endedAt: nowMs + idx + 1,
+      });
+    };
+
+    recordLocalWrite(0, tempScript, "a = 1; b = 2\n");
+
+    // While scratch_patch.py still exists on disk, bot settle MUST block.
+    let errWhilePresent: unknown;
+    try {
+      svc.updateTaskWithResult(
+        alice.user.id,
+        { kind: "bot", botId: alice.bot.id },
+        { taskId: task.id, state: "settled" },
+      );
+    } catch (err) {
+      errWhilePresent = err;
+    }
+    expect((errWhilePresent as { code?: number })?.code).toBe(
+      ErrorCode.Conflict,
+    );
+
+    // Delete scratch_patch.py directly on disk (no matching `rm` command in trace).
+    unlinkSync(tempScript);
+
+    // Now bot settle MUST succeed cleanly!
+    const settledAfterDelete = svc.updateTaskWithResult(
+      alice.user.id,
+      { kind: "bot", botId: alice.bot.id },
+      { taskId: task.id, state: "settled" },
+    );
+    expect(settledAfterDelete.task.state).toBe("settled");
+
+    // Reopen and write a REAL remaining untidy file on disk; settle MUST still block on it
+    // and must NOT mention the already-deleted tempScript!
+    svc.updateTaskWithResult(
+      alice.user.id,
+      { kind: "user" },
+      { taskId: task.id, state: "working" },
+    );
+    writeFileSync(realModule, "p = 1; q = 2\n", "utf8");
+    recordLocalWrite(1, realModule, "p = 1; q = 2\n");
+
+    let errRealRemaining: unknown;
+    try {
+      svc.updateTaskWithResult(
+        alice.user.id,
+        { kind: "bot", botId: alice.bot.id },
+        { taskId: task.id, state: "settled" },
+      );
+    } catch (err) {
+      errRealRemaining = err;
+    }
+    expect((errRealRemaining as { code?: number })?.code).toBe(
+      ErrorCode.Conflict,
+    );
+    const msg = String((errRealRemaining as Error)?.message);
+    expect(msg).toContain("real_module.py");
+    expect(msg).not.toContain("scratch_patch.py");
   });
 });

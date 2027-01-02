@@ -2397,7 +2397,12 @@ export function createProjectService(options: TaskServiceOptions) {
     actor: TaskAuthor,
     taskId: TaskId,
   ): CancelTaskResult =>
-    updateTaskWithResult(userId, actor, { taskId, state: "settled" });
+    updateTaskWithResult(userId, actor, {
+      taskId,
+      state: "settled",
+      skipIntegrationCheck: true,
+      skipReadabilityCheck: true,
+    });
 
   const handoffTask = async (
     userId: UserId,

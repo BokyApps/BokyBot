@@ -13,6 +13,9 @@
  * directories, snapshots, fixtures, SVG geometry, data URIs, base64 blobs,
  * comments, and long single string/URL literals.
  */
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { TraceStep } from "@bokybot/protocol";
 import { cleanUntrusted } from "../agent/untrusted.ts";
 import type { TaskTraceStepRow } from "./repo.ts";
@@ -34,6 +37,14 @@ export interface ReadabilityGuardResult {
   readonly blocked: boolean;
   readonly findings: readonly ReadabilityFinding[];
   readonly reason?: string | undefined;
+}
+
+export interface CheckTaskReadabilityOptions {
+  /**
+   * Optional existence check override for Hub-local absolute file paths.
+   * Defaults to checking the local filesystem via `existsSync`.
+   */
+  readonly pathExists?: (filePath: string) => boolean;
 }
 
 export interface AuditedLine {
@@ -145,6 +156,8 @@ const SKIPPED_DIR_SEGMENTS = new Set([
   "testdata",
   "migrations",
   "staticfiles",
+  ".cache",
+  "__pycache__",
 ]);
 
 const SKIPPED_FILE_SUFFIXES = [
@@ -308,6 +321,31 @@ const PATCH_TOOLS = new Set(["apply_patch", "patch_file"]);
 const SHELL_TOOLS = new Set([
   "shell",
   "sandbox",
+  "run_command",
+  "bash",
+  "runtime_bash",
+]);
+
+const DELETE_TOOLS = new Set([
+  "files_delete",
+  "delete_file",
+  "remove_file",
+  "unlink_file",
+  "rm_file",
+]);
+
+const LOCAL_RUNTIME_TOOLS = new Set([
+  "write_file",
+  "write_to_file",
+  "write",
+  "create_file",
+  "edit_file",
+  "edit",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "multiedit",
+  "apply_patch",
+  "patch_file",
   "run_command",
   "bash",
   "runtime_bash",
@@ -1248,6 +1286,8 @@ interface ParsedDiffFile {
   readonly file: string;
   readonly added: AuditedLine[];
   readonly removedTrimmed: Set<string>;
+  deleted: boolean;
+  movedTo?: string | undefined;
 }
 
 function stripUntrustedFences(text: string): string {
@@ -1269,6 +1309,7 @@ function parseUnifiedDiffFiles(diffText: string): ParsedDiffFile[] {
   const lines = stripUntrustedFences(bounded).split(/\r?\n/);
   const files = new Map<string, ParsedDiffFile>();
   let current: ParsedDiffFile | null = null;
+  let pendingOldFile: string | null = null;
   let newLineNum = 0;
 
   const ensureFile = (rawPath: string): ParsedDiffFile | null => {
@@ -1278,7 +1319,12 @@ function parseUnifiedDiffFiles(diffText: string): ParsedDiffFile[] {
     if (!norm) return null;
     let entry = files.get(norm);
     if (!entry) {
-      entry = { file: norm, added: [], removedTrimmed: new Set<string>() };
+      entry = {
+        file: norm,
+        added: [],
+        removedTrimmed: new Set<string>(),
+        deleted: false,
+      };
       files.set(norm, entry);
     }
     return entry;
@@ -1286,19 +1332,53 @@ function parseUnifiedDiffFiles(diffText: string): ParsedDiffFile[] {
 
   for (let i = 0; i < Math.min(lines.length, MAX_AUDITED_DIFF_LINES); i++) {
     const line = lines[i] ?? "";
+    const deleteHeader = /^\*\*\*\s+Delete\s+File:\s+(.+)$/.exec(line);
+    if (deleteHeader?.[1]) {
+      const entry = ensureFile(deleteHeader[1]);
+      if (entry) entry.deleted = true;
+      current = null;
+      pendingOldFile = null;
+      continue;
+    }
+    const moveHeader = /^\*\*\*\s+Move\s+to:\s+(.+)$/.exec(line);
+    if (moveHeader?.[1] && current) {
+      const normDest = normalizePath(moveHeader[1]);
+      if (normDest) current.movedTo = normDest;
+      continue;
+    }
     // Codex apply_patch style headers: `*** Update File: path` / `*** Add File: path`
     const patchHeader = /^\*\*\*\s+(?:Update|Add)\s+File:\s+(.+)$/.exec(line);
     if (patchHeader?.[1]) {
       current = ensureFile(patchHeader[1]);
+      if (current) current.deleted = false;
+      pendingOldFile = null;
       newLineNum = 1;
+      continue;
+    }
+    if (line.startsWith("diff --git ")) {
+      current = null;
+      pendingOldFile = null;
+      continue;
+    }
+    if (line.startsWith("--- ")) {
+      const oldRaw = line.slice(4).replace(/\t.*$/, "").trim();
+      pendingOldFile =
+        oldRaw && oldRaw !== "/dev/null" ? normalizePath(oldRaw) : null;
       continue;
     }
     if (line.startsWith("+++ ")) {
-      current = ensureFile(line.slice(4));
+      const newRaw = line.slice(4).replace(/\t.*$/, "").trim();
+      if (newRaw === "/dev/null" && pendingOldFile) {
+        const deletedEntry = ensureFile(pendingOldFile);
+        if (deletedEntry) deletedEntry.deleted = true;
+        current = null;
+        pendingOldFile = null;
+        continue;
+      }
+      current = ensureFile(newRaw);
+      if (current) current.deleted = false;
+      pendingOldFile = null;
       newLineNum = 1;
-      continue;
-    }
-    if (line.startsWith("--- ") || line.startsWith("diff --git ")) {
       continue;
     }
     if (line.startsWith("@@ ")) {
@@ -1533,6 +1613,11 @@ interface TrackedFinding {
   readonly rawTrimmed: string;
 }
 
+interface TrackedFileOrigin {
+  readonly rawPath: string;
+  readonly isLocalHost: boolean;
+}
+
 function extractShellCommand(
   args: Record<string, unknown>,
 ): string | undefined {
@@ -1545,68 +1630,430 @@ function extractShellCommand(
   return cmd?.trim() || undefined;
 }
 
-interface ShellHeredocWrite {
-  readonly path: string;
-  readonly content: string;
-  readonly append: boolean;
+function extractCwdArg(args: Record<string, unknown>): string | undefined {
+  const raw =
+    typeof args.cwd === "string"
+      ? args.cwd
+      : typeof args.Cwd === "string"
+        ? args.Cwd
+        : undefined;
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  return stripTrailingSlashes(normalizePath(trimmed)) || undefined;
 }
 
-function extractShellHeredocWrites(command: string): ShellHeredocWrite[] {
-  if (!command.includes("<<")) return [];
-  const writes: ShellHeredocWrite[] = [];
-  const lines = command.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const header = lines[i] ?? "";
+function stripTrailingSlashes(p: string): string {
+  if (p === "/") return "/";
+  return p.replace(/\/+$/, "");
+}
+
+function stripHomePrefix(p: string): string | null {
+  const homeMatch =
+    /^(?:~|\$HOME|\$\{HOME\}|\/home\/[^/]+|\/Users\/[^/]+|\/root|[A-Za-z]:\/Users\/[^/]+)\/(.+)$/.exec(
+      p,
+    );
+  return homeMatch?.[1] ? homeMatch[1] : null;
+}
+
+const HOME_BRACE_PREFIX_RE = /^\$\{HOME\}\//;
+
+function isAbsoluteOrHomePath(p: string): boolean {
+  return (
+    p.startsWith("/") ||
+    p.startsWith("~/") ||
+    p === "~" ||
+    p.startsWith("$HOME/") ||
+    HOME_BRACE_PREFIX_RE.test(p) ||
+    /^[A-Za-z]:\//.test(p)
+  );
+}
+
+function isAbsoluteHostPath(p: string): boolean {
+  return p.startsWith("/") || p.startsWith("~/") || /^[A-Za-z]:\//.test(p);
+}
+
+function defaultLocalPathExists(filePath: string): boolean {
+  const resolved = filePath.startsWith("~/")
+    ? join(homedir(), filePath.slice(2))
+    : filePath;
+  try {
+    return existsSync(resolved);
+  } catch {
+    return true;
+  }
+}
+
+function collapseRelativePath(joined: string): string {
+  let prefix = "";
+  let rest = joined;
+  if (rest.startsWith("~/")) {
+    prefix = "~/";
+    rest = rest.slice(2);
+  } else if (rest.startsWith("$HOME/")) {
+    prefix = "$HOME/";
+    rest = rest.slice(6);
+  } else if (HOME_BRACE_PREFIX_RE.test(rest)) {
+    prefix = rest.slice(0, 8);
+    rest = rest.slice(8);
+  } else if (/^[A-Za-z]:\//.test(rest)) {
+    prefix = rest.slice(0, 3);
+    rest = rest.slice(3);
+  } else if (rest.startsWith("/")) {
+    prefix = "/";
+    rest = rest.slice(1);
+  }
+  const parts: string[] = [];
+  for (const seg of rest.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (parts.length > 0 && parts[parts.length - 1] !== "..") {
+        parts.pop();
+      } else if (!prefix) {
+        parts.push("..");
+      }
+      continue;
+    }
+    parts.push(seg);
+  }
+  const body = parts.join("/");
+  if (!body) {
+    if (prefix === "/") return "/";
+    return prefix.replace(/\/$/, "");
+  }
+  return `${prefix}${body}`;
+}
+
+function joinShellPath(base: string | undefined, rawTarget: string): string {
+  const norm = stripTrailingSlashes(normalizePath(rawTarget));
+  if (!norm) return "";
+  if (isAbsoluteOrHomePath(norm) || !base) return norm;
+  if (norm === ".") return stripTrailingSlashes(base);
+  return collapseRelativePath(`${stripTrailingSlashes(base)}/${norm}`);
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function globToRegExpBody(pattern: string): string {
+  let body = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i] ?? "";
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        body += ".*";
+        i++;
+      } else {
+        body += "[^/]*";
+      }
+    } else if (ch === "?") {
+      body += "[^/]";
+    } else {
+      body += escapeRegExp(ch);
+    }
+  }
+  return body;
+}
+
+function singlePathMatchesTarget(
+  file: string,
+  target: string,
+  recursive: boolean,
+): boolean {
+  if (!file || !target) return false;
+  if (target.includes("*") || target.includes("?")) {
+    if (target.endsWith("/*")) {
+      const dirPrefix = stripTrailingSlashes(target.slice(0, -2));
+      if (dirPrefix && file.startsWith(`${dirPrefix}/`)) {
+        if (recursive) return true;
+        return !file.slice(dirPrefix.length + 1).includes("/");
+      }
+    }
+    const body = globToRegExpBody(target);
+    if (new RegExp(`^${body}$`).test(file)) return true;
+    if (!isAbsoluteOrHomePath(target) && target.includes("/")) {
+      if (new RegExp(`(?:^|/)${body}$`).test(file)) return true;
+    }
+    return false;
+  }
+  if (file === target) return true;
+  if (file.startsWith(`${target}/`)) return true;
+  if (!isAbsoluteOrHomePath(target)) {
+    if (file.endsWith(`/${target}`)) return true;
+    if (file.includes(`/${target}/`)) return true;
+  }
+  if (!isAbsoluteOrHomePath(file) && target.endsWith(`/${file}`)) {
+    return true;
+  }
+  return false;
+}
+
+function pathMatchesDeletionTarget(
+  fileKey: string,
+  rawTarget: string,
+  recursive = false,
+): boolean {
+  const file = stripTrailingSlashes(normalizePath(fileKey));
+  const target = stripTrailingSlashes(normalizePath(rawTarget));
+  if (!file || !target) return false;
+  if (singlePathMatchesTarget(file, target, recursive)) return true;
+  const fileHomeRel = stripHomePrefix(file);
+  const targetHomeRel = stripHomePrefix(target);
+  if (
+    fileHomeRel &&
+    targetHomeRel &&
+    singlePathMatchesTarget(fileHomeRel, targetHomeRel, recursive)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function clearTrackedMatching(
+  findingsByFile: Map<string, TrackedFinding[]>,
+  contentByFile: Map<string, string>,
+  fileOriginByKey: Map<string, TrackedFileOrigin>,
+  rawTarget: string,
+  recursive = false,
+): void {
+  const keys = new Set<string>([
+    ...findingsByFile.keys(),
+    ...contentByFile.keys(),
+    ...fileOriginByKey.keys(),
+  ]);
+  for (const key of keys) {
+    if (pathMatchesDeletionTarget(key, rawTarget, recursive)) {
+      findingsByFile.delete(key);
+      contentByFile.delete(key);
+      fileOriginByKey.delete(key);
+    }
+  }
+}
+
+function clearAllTracked(
+  findingsByFile: Map<string, TrackedFinding[]>,
+  contentByFile: Map<string, string>,
+  fileOriginByKey: Map<string, TrackedFileOrigin>,
+): void {
+  findingsByFile.clear();
+  contentByFile.clear();
+  fileOriginByKey.clear();
+}
+
+function splitShellSegments(line: string): string[] {
+  const segments: string[] = [];
+  let buf = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i] ?? "";
+    if (escaped) {
+      buf += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && !inSingle) {
+      buf += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      buf += ch;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      buf += ch;
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      if (ch === "#" && (buf.length === 0 || /\s$/.test(buf))) {
+        break;
+      }
+      if (ch === ";") {
+        if (buf.trim()) segments.push(buf.trim());
+        buf = "";
+        continue;
+      }
+      if (ch === "&" && line[i + 1] === "&") {
+        if (buf.trim()) segments.push(buf.trim());
+        buf = "";
+        i++;
+        continue;
+      }
+      if (ch === "|") {
+        if (buf.trim()) segments.push(buf.trim());
+        buf = "";
+        if (line[i + 1] === "|") i++;
+        continue;
+      }
+    }
+    buf += ch;
+  }
+  if (buf.trim()) segments.push(buf.trim());
+  return segments;
+}
+
+const SHELL_REDIR_OP_RE = /^(?:\d*(?:>>?|<<?|<>)|&>>?)$/;
+const SHELL_REDIR_WITH_TARGET_RE = /^(?:\d*(?:>>?|<<?|<>)|&>>?)\S+$/;
+const SHELL_ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+function tokenizeShellArgs(segment: string): string[] {
+  const rawTokens: string[] = [];
+  let buf = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let hasToken = false;
+
+  const flush = () => {
+    if (hasToken) {
+      rawTokens.push(buf);
+      buf = "";
+      hasToken = false;
+    }
+  };
+
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i] ?? "";
+    if (escaped) {
+      buf += ch;
+      escaped = false;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\" && !inSingle) {
+      escaped = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      hasToken = true;
+      continue;
+    }
+    if (!inSingle && !inDouble && /\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    buf += ch;
+    hasToken = true;
+  }
+  flush();
+
+  const cleaned: string[] = [];
+  for (let i = 0; i < rawTokens.length; i++) {
+    const tok = rawTokens[i] ?? "";
+    if (SHELL_REDIR_OP_RE.test(tok)) {
+      i++;
+      continue;
+    }
+    if (SHELL_REDIR_WITH_TARGET_RE.test(tok)) {
+      continue;
+    }
+    cleaned.push(tok);
+  }
+  return cleaned;
+}
+
+function unwrapCommandTokens(tokens: string[]): string[] {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx] ?? "";
+    if (SHELL_ENV_ASSIGN_RE.test(tok)) {
+      idx++;
+      continue;
+    }
+    const base = tok.split("/").pop()?.toLowerCase() ?? "";
+    if (base === "sudo" || base === "command" || base === "nohup") {
+      idx++;
+      while (idx < tokens.length && (tokens[idx] ?? "").startsWith("-")) {
+        const flag = tokens[idx] ?? "";
+        idx++;
+        if (
+          base === "sudo" &&
+          (flag === "-u" || flag === "-g" || flag === "-C")
+        ) {
+          idx++;
+        }
+      }
+      continue;
+    }
+    if (base === "env") {
+      idx++;
+      while (idx < tokens.length) {
+        const next = tokens[idx] ?? "";
+        if (next.startsWith("-") || SHELL_ENV_ASSIGN_RE.test(next)) {
+          idx++;
+        } else {
+          break;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  return tokens.slice(idx);
+}
+
+interface ParsedHeredocHeader {
+  readonly delim: string;
+  readonly targetPath: string;
+  readonly append: boolean;
+  readonly prefixSegments: string[];
+}
+
+function parseHeredocHeaderLine(header: string): ParsedHeredocHeader | null {
+  if (!header.includes("<<")) return null;
+  const segments = splitShellSegments(header);
+  for (let s = 0; s < segments.length; s++) {
+    const seg = segments[s] ?? "";
+    if (!seg.includes("<<")) continue;
     const catAfter =
       /\bcat\s+<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?\s*(>>?)\s*["']?([^\s"';&|]+)["']?/.exec(
-        header,
+        seg,
       );
     const catBefore =
       /\bcat\s*(>>?)\s*["']?([^\s"';&|]+)["']?\s+<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?/.exec(
-        header,
+        seg,
       );
     const teeMatch =
       /\btee\s+(-a\s+)?["']?([^\s"';&|]+)["']?\s+<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?/.exec(
-        header,
+        seg,
       );
-
-    let delim: string | undefined;
-    let targetPath: string | undefined;
-    let append = false;
     if (catAfter?.[1] && catAfter[2] && catAfter[3]) {
-      delim = catAfter[1];
-      append = catAfter[2] === ">>";
-      targetPath = catAfter[3];
-    } else if (catBefore?.[1] && catBefore[2] && catBefore[3]) {
-      append = catBefore[1] === ">>";
-      targetPath = catBefore[2];
-      delim = catBefore[3];
-    } else if (teeMatch?.[2] && teeMatch[3]) {
-      append = Boolean(teeMatch[1]);
-      targetPath = teeMatch[2];
-      delim = teeMatch[3];
+      return {
+        delim: catAfter[1],
+        append: catAfter[2] === ">>",
+        targetPath: catAfter[3],
+        prefixSegments: segments.slice(0, s),
+      };
     }
-    if (!delim || !targetPath) continue;
-
-    const bodyLines: string[] = [];
-    let closed = false;
-    for (let j = i + 1; j < lines.length; j++) {
-      if ((lines[j] ?? "").trim() === delim) {
-        i = j;
-        closed = true;
-        break;
-      }
-      bodyLines.push(lines[j] ?? "");
+    if (catBefore?.[1] && catBefore[2] && catBefore[3]) {
+      return {
+        append: catBefore[1] === ">>",
+        targetPath: catBefore[2],
+        delim: catBefore[3],
+        prefixSegments: segments.slice(0, s),
+      };
     }
-    if (closed) {
-      writes.push({
-        path: targetPath,
-        content: bodyLines.join("\n"),
-        append,
-      });
+    if (teeMatch?.[2] && teeMatch[3]) {
+      return {
+        append: Boolean(teeMatch[1]),
+        targetPath: teeMatch[2],
+        delim: teeMatch[3],
+        prefixSegments: segments.slice(0, s),
+      };
     }
   }
-  return writes;
+  return null;
 }
 
 function findTrackedKey(
@@ -1614,6 +2061,7 @@ function findTrackedKey(
   normPath: string,
 ): string {
   if (map.has(normPath)) return normPath;
+  const homeRel = stripHomePrefix(normPath);
   for (const existing of map.keys()) {
     if (
       existing.endsWith(`/${normPath}`) ||
@@ -1621,19 +2069,24 @@ function findTrackedKey(
     ) {
       return existing;
     }
+    if (homeRel) {
+      const existingHomeRel = stripHomePrefix(existing);
+      if (existingHomeRel && existingHomeRel === homeRel) {
+        return existing;
+      }
+    }
   }
   return normPath;
 }
 
-function extractFormatterTargets(segment: string): string[] | null {
+function extractFormatterTargets(
+  segment: string,
+  currentDir?: string,
+): string[] | null {
   // Split shell tokens after the formatter subcommand; if any token is `.` or
   // there are no explicit path tokens (e.g. `bun run fix`, `cargo fmt`),
   // return `null` to indicate whole-repo formatting for those extensions.
-  const tokens = segment
-    .trim()
-    .split(/\s+/)
-    .map((t) => t.replace(/^['"]|['"]$/g, ""))
-    .filter(Boolean);
+  const tokens = tokenizeShellArgs(segment);
   const paths: string[] = [];
   for (const tok of tokens) {
     if (tok === "." || tok === "./" || tok === "*") return null;
@@ -1645,75 +2098,476 @@ function extractFormatterTargets(segment: string): string[] | null {
     ) {
       continue;
     }
-    const norm = normalizePath(tok).replace(/\/+$/, "");
-    if (norm) paths.push(norm);
+    const resolved = joinShellPath(currentDir, tok);
+    if (resolved) paths.push(resolved);
   }
   return paths.length > 0 ? paths : null;
 }
 
 function pathMatchesTarget(fileKey: string, target: string): boolean {
-  if (fileKey === target) return true;
-  if (fileKey.endsWith(`/${target}`) || target.endsWith(`/${fileKey}`)) {
-    return true;
-  }
-  if (fileKey.startsWith(`${target}/`)) return true;
-  if (fileKey.includes(`/${target}/`)) return true;
-  return false;
+  return pathMatchesDeletionTarget(fileKey, target, true);
 }
 
-function clearFormattedFiles(
+function clearFormattedSegment(
   findingsByFile: Map<string, TrackedFinding[]>,
-  command: string,
+  segment: string,
+  currentDir?: string,
 ): void {
-  for (const segment of command.split(/[;\n|&]+/)) {
-    const seg = segment.trim();
-    if (!seg) continue;
-    const clearedExts = new Set<string>();
-    for (const rule of FORMATTER_RULES) {
-      if (rule.re.test(seg)) {
-        for (const ext of rule.exts) clearedExts.add(ext);
-      }
+  const seg = segment.trim();
+  if (!seg) return;
+  const clearedExts = new Set<string>();
+  for (const rule of FORMATTER_RULES) {
+    if (rule.re.test(seg)) {
+      for (const ext of rule.exts) clearedExts.add(ext);
     }
-    if (clearedExts.size === 0) continue;
-    const targets = extractFormatterTargets(seg);
-    for (const key of [...findingsByFile.keys()]) {
-      if (!clearedExts.has(fileExtension(key))) continue;
-      if (targets === null || targets.some((t) => pathMatchesTarget(key, t))) {
-        findingsByFile.delete(key);
-      }
+  }
+  if (clearedExts.size === 0) return;
+  const targets = extractFormatterTargets(seg, currentDir);
+  for (const key of [...findingsByFile.keys()]) {
+    if (!clearedExts.has(fileExtension(key))) continue;
+    if (targets === null || targets.some((t) => pathMatchesTarget(key, t))) {
+      findingsByFile.delete(key);
     }
   }
 }
 
-function clearRevertedOrDeletedFiles(
+const INLINE_DELETE_RE =
+  /(?:os\.(?:remove|unlink)|shutil\.rmtree|fs\.(?:unlink|rm)(?:Sync)?|unlinkSync|rmSync)\s*\(\s*['"]([^'"]+)['"]|Path\(\s*['"]([^'"]+)['"]\s*\)\.unlink\s*\(/g;
+
+function applyMoveOnTracked(
   findingsByFile: Map<string, TrackedFinding[]>,
-  command: string,
+  contentByFile: Map<string, string>,
+  fileOriginByKey: Map<string, TrackedFileOrigin>,
+  src: string,
+  dest: string,
+  multipleSources: boolean,
 ): void {
-  if (/\bgit\s+reset\s+--hard\b/i.test(command)) {
-    findingsByFile.clear();
-    return;
-  }
-  const revertMatch =
-    /\b(?:git\s+(?:checkout\s+--|restore|rm)|rm\s+(?:-[a-zA-Z]{1,8}\s+){0,8})([^\n;&|]+)/.exec(
-      command,
-    );
-  if (!revertMatch?.[1]) return;
-  const targets = revertMatch[1]
-    .trim()
-    .split(/\s+/)
-    .map((t) => t.replace(/^['"]|['"]$/g, ""))
-    .filter((t) => t && !t.startsWith("-"));
-  if (targets.length === 0) return;
-  if (targets.includes(".")) {
-    findingsByFile.clear();
-    return;
-  }
-  for (const target of targets) {
-    const norm = normalizePath(target);
-    if (!norm) continue;
-    const key = findTrackedKey(findingsByFile, norm);
+  const destIsDir =
+    multipleSources || dest.endsWith("/") || !fileExtension(dest);
+  const destNorm = stripTrailingSlashes(dest);
+  for (const key of [...findingsByFile.keys()]) {
+    if (!pathMatchesDeletionTarget(key, src, false)) continue;
+    const existingFindings = findingsByFile.get(key);
+    const existingContent = contentByFile.get(key);
+    const existingOrigin = fileOriginByKey.get(key);
     findingsByFile.delete(key);
+    contentByFile.delete(key);
+    fileOriginByKey.delete(key);
+    if (!existingFindings || destNorm === "/dev/null") continue;
+    const base = key.split("/").pop() ?? "";
+    const nextPath = destIsDir && base ? `${destNorm}/${base}` : destNorm;
+    if (!classifyAuditedFile(nextPath)) continue;
+    const label = sanitizeFileLabel(nextPath);
+    findingsByFile.set(
+      nextPath,
+      existingFindings.map((item) => ({
+        rawTrimmed: item.rawTrimmed,
+        finding: { ...item.finding, file: label },
+      })),
+    );
+    if (existingContent !== undefined) {
+      contentByFile.set(nextPath, existingContent);
+    }
+    if (existingOrigin) {
+      fileOriginByKey.set(nextPath, {
+        rawPath: nextPath,
+        isLocalHost: existingOrigin.isLocalHost && isAbsoluteHostPath(nextPath),
+      });
+    }
   }
+}
+
+function clearDeletedOrMovedSegment(
+  findingsByFile: Map<string, TrackedFinding[]>,
+  contentByFile: Map<string, string>,
+  fileOriginByKey: Map<string, TrackedFileOrigin>,
+  segment: string,
+  currentDir: string | undefined,
+): string | undefined {
+  const trimmed = segment.trim();
+  if (!trimmed) return currentDir;
+  const tokens = unwrapCommandTokens(tokenizeShellArgs(trimmed));
+  if (tokens.length === 0) return currentDir;
+
+  const cmd = (tokens[0] ?? "").split("/").pop()?.toLowerCase() ?? "";
+
+  // Track `cd <dir>` within a command so subsequent relative deletes resolve accurately.
+  if (cmd === "cd") {
+    let dest: string | undefined;
+    let afterDash = false;
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i] ?? "";
+      if (!afterDash && tok === "--") {
+        afterDash = true;
+        continue;
+      }
+      if (!afterDash && tok.startsWith("-") && tok !== "-") continue;
+      dest = tok;
+      break;
+    }
+    if (!dest) return "~";
+    if (dest === "-") return currentDir;
+    return joinShellPath(currentDir, dest) || currentDir;
+  }
+
+  // Inline Python / Node / Bun cleanup snippets (`os.remove(...)`, `shutil.rmtree(...)`, `fs.rmSync(...)`).
+  if (
+    cmd === "python" ||
+    cmd === "python3" ||
+    cmd === "node" ||
+    cmd === "bun"
+  ) {
+    INLINE_DELETE_RE.lastIndex = 0;
+    let match = INLINE_DELETE_RE.exec(trimmed);
+    while (match !== null) {
+      const literalPath = match[1] ?? match[2];
+      if (literalPath) {
+        const resolved = joinShellPath(currentDir, literalPath);
+        clearTrackedMatching(
+          findingsByFile,
+          contentByFile,
+          fileOriginByKey,
+          resolved,
+          true,
+        );
+      }
+      match = INLINE_DELETE_RE.exec(trimmed);
+    }
+    return currentDir;
+  }
+
+  // Git revert / delete / reset / stash commands.
+  if (cmd === "git") {
+    let gitDir = currentDir;
+    let i = 1;
+    while (i < tokens.length) {
+      const tok = tokens[i] ?? "";
+      if (tok === "-C" && i + 1 < tokens.length) {
+        gitDir = joinShellPath(gitDir, tokens[i + 1] ?? "") || gitDir;
+        i += 2;
+        continue;
+      }
+      if (tok === "-c" && i + 1 < tokens.length) {
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith("-")) {
+        i++;
+        continue;
+      }
+      break;
+    }
+    const sub = (tokens[i] ?? "").toLowerCase();
+    const rest = tokens.slice(i + 1);
+    if (sub === "reset" && rest.includes("--hard")) {
+      clearAllTracked(findingsByFile, contentByFile, fileOriginByKey);
+      return currentDir;
+    }
+    if (sub === "stash") {
+      const sub2 = (rest[0] ?? "").toLowerCase();
+      if (!sub2 || sub2 === "push" || sub2 === "save" || sub2.startsWith("-")) {
+        const dashIdx = rest.indexOf("--");
+        const pathArgs = dashIdx >= 0 ? rest.slice(dashIdx + 1) : [];
+        if (pathArgs.length === 0) {
+          clearAllTracked(findingsByFile, contentByFile, fileOriginByKey);
+        } else {
+          for (const target of pathArgs) {
+            clearTrackedMatching(
+              findingsByFile,
+              contentByFile,
+              fileOriginByKey,
+              joinShellPath(gitDir, target),
+              true,
+            );
+          }
+        }
+      }
+      return currentDir;
+    }
+    if (
+      sub === "checkout" ||
+      sub === "restore" ||
+      sub === "rm" ||
+      sub === "clean"
+    ) {
+      let targets: string[] = [];
+      if (sub === "checkout") {
+        const dashIdx = rest.indexOf("--");
+        if (dashIdx >= 0) targets = rest.slice(dashIdx + 1);
+      } else {
+        let afterDash = false;
+        for (const tok of rest) {
+          if (!afterDash && tok === "--") {
+            afterDash = true;
+            continue;
+          }
+          if (!afterDash && tok.startsWith("-")) continue;
+          targets.push(tok);
+        }
+      }
+      if (targets.length === 0) return currentDir;
+      if (sub !== "clean" && targets.includes(".") && !gitDir) {
+        clearAllTracked(findingsByFile, contentByFile, fileOriginByKey);
+        return currentDir;
+      }
+      for (const target of targets) {
+        const resolved = joinShellPath(gitDir, target);
+        if (resolved) {
+          clearTrackedMatching(
+            findingsByFile,
+            contentByFile,
+            fileOriginByKey,
+            resolved,
+            true,
+          );
+        }
+      }
+    }
+    return currentDir;
+  }
+
+  // Standard Unix file/directory deletion commands.
+  const isGioTrash =
+    cmd === "gio" && (tokens[1] ?? "").toLowerCase() === "trash";
+  if (
+    cmd === "rm" ||
+    cmd === "unlink" ||
+    cmd === "rmdir" ||
+    cmd === "trash" ||
+    cmd === "shred" ||
+    isGioTrash
+  ) {
+    const startIdx = isGioTrash ? 2 : 1;
+    let recursive = cmd === "rmdir" || cmd === "trash" || isGioTrash;
+    let shredDeletes = cmd !== "shred";
+    let afterDash = false;
+    const targets: string[] = [];
+    for (let i = startIdx; i < tokens.length; i++) {
+      const tok = tokens[i] ?? "";
+      if (!afterDash && tok === "--") {
+        afterDash = true;
+        continue;
+      }
+      if (!afterDash && tok.startsWith("-")) {
+        if (
+          tok === "--recursive" ||
+          (tok.startsWith("-") && !tok.startsWith("--") && /[rR]/.test(tok))
+        ) {
+          recursive = true;
+        }
+        if (
+          cmd === "shred" &&
+          (tok === "--remove" ||
+            tok.startsWith("--remove=") ||
+            (!tok.startsWith("--") && tok.includes("u")))
+        ) {
+          shredDeletes = true;
+        }
+        continue;
+      }
+      targets.push(tok);
+    }
+    if (!shredDeletes || targets.length === 0) return currentDir;
+    if (targets.includes(".") && !currentDir) {
+      clearAllTracked(findingsByFile, contentByFile, fileOriginByKey);
+      return currentDir;
+    }
+    for (const target of targets) {
+      const resolved = joinShellPath(currentDir, target);
+      if (resolved) {
+        clearTrackedMatching(
+          findingsByFile,
+          contentByFile,
+          fileOriginByKey,
+          resolved,
+          recursive,
+        );
+      }
+    }
+    return currentDir;
+  }
+
+  // PowerShell / Windows file deletion commands.
+  if (
+    cmd === "remove-item" ||
+    cmd === "del" ||
+    cmd === "erase" ||
+    cmd === "ri" ||
+    cmd === "rd"
+  ) {
+    const targets: string[] = [];
+    let recursive = cmd === "rd";
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i] ?? "";
+      const lower = tok.toLowerCase();
+      if (lower === "-recurse" || lower === "/s") {
+        recursive = true;
+        continue;
+      }
+      if (
+        lower === "-erroraction" ||
+        lower === "-ea" ||
+        lower === "-include" ||
+        lower === "-exclude"
+      ) {
+        i++;
+        continue;
+      }
+      if (lower === "-path" || lower === "-literalpath") {
+        continue;
+      }
+      if (tok.startsWith("-") || tok.startsWith("/")) continue;
+      targets.push(tok);
+    }
+    for (const target of targets) {
+      const resolved = joinShellPath(currentDir, target);
+      if (resolved) {
+        clearTrackedMatching(
+          findingsByFile,
+          contentByFile,
+          fileOriginByKey,
+          resolved,
+          recursive,
+        );
+      }
+    }
+    return currentDir;
+  }
+
+  // `find <roots...> ... -delete` or `-exec rm ...`
+  if (cmd === "find") {
+    let deletes = false;
+    const roots: string[] = [];
+    const namePatterns: string[] = [];
+    let pastRoots = false;
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i] ?? "";
+      if (!pastRoots) {
+        if (tok.startsWith("-") || tok === "(" || tok === "!") {
+          pastRoots = true;
+        } else {
+          roots.push(tok);
+          continue;
+        }
+      }
+      if (tok === "-delete") {
+        deletes = true;
+      } else if (
+        (tok === "-exec" || tok === "-execdir") &&
+        i + 1 < tokens.length
+      ) {
+        const execCmd = (tokens[i + 1] ?? "").split("/").pop()?.toLowerCase();
+        if (execCmd === "rm" || execCmd === "unlink") {
+          deletes = true;
+        }
+      } else if (
+        (tok === "-name" || tok === "-iname") &&
+        i + 1 < tokens.length
+      ) {
+        const pat = tokens[i + 1];
+        if (pat) namePatterns.push(pat);
+        i++;
+      }
+    }
+    if (deletes) {
+      const effectiveRoots = roots.length > 0 ? roots : ["."];
+      for (const root of effectiveRoots) {
+        const resolvedRoot = joinShellPath(currentDir, root);
+        if (namePatterns.length === 0) {
+          if (root === "." && !currentDir) {
+            clearAllTracked(findingsByFile, contentByFile, fileOriginByKey);
+          } else if (resolvedRoot) {
+            clearTrackedMatching(
+              findingsByFile,
+              contentByFile,
+              fileOriginByKey,
+              resolvedRoot,
+              true,
+            );
+          }
+        } else {
+          for (const pat of namePatterns) {
+            const globTarget =
+              resolvedRoot && resolvedRoot !== "."
+                ? `${resolvedRoot}/**/${pat}`
+                : pat;
+            clearTrackedMatching(
+              findingsByFile,
+              contentByFile,
+              fileOriginByKey,
+              globTarget,
+              true,
+            );
+            if (resolvedRoot && resolvedRoot !== ".") {
+              clearTrackedMatching(
+                findingsByFile,
+                contentByFile,
+                fileOriginByKey,
+                `${resolvedRoot}/${pat}`,
+                true,
+              );
+            }
+          }
+        }
+      }
+    }
+    return currentDir;
+  }
+
+  // `mv [flags] <src...> <dest>`: re-key if moved to an audited file, clear if moved to ignored/devnull.
+  if (cmd === "mv") {
+    let afterDash = false;
+    let targetDirFlag: string | undefined;
+    const operands: string[] = [];
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i] ?? "";
+      if (!afterDash && tok === "--") {
+        afterDash = true;
+        continue;
+      }
+      if (!afterDash && tok === "-t" && i + 1 < tokens.length) {
+        targetDirFlag = tokens[i + 1];
+        i++;
+        continue;
+      }
+      if (!afterDash && tok.startsWith("--target-directory=")) {
+        targetDirFlag = tok.slice("--target-directory=".length);
+        continue;
+      }
+      if (!afterDash && tok.startsWith("-")) continue;
+      operands.push(tok);
+    }
+    if (targetDirFlag && operands.length >= 1) {
+      const dest = joinShellPath(currentDir, targetDirFlag);
+      for (const src of operands) {
+        applyMoveOnTracked(
+          findingsByFile,
+          contentByFile,
+          fileOriginByKey,
+          joinShellPath(currentDir, src),
+          `${dest}/`,
+          true,
+        );
+      }
+    } else if (operands.length >= 2) {
+      const rawDest = operands[operands.length - 1] ?? "";
+      const dest = joinShellPath(currentDir, rawDest);
+      const sources = operands.slice(0, -1);
+      for (const src of sources) {
+        applyMoveOnTracked(
+          findingsByFile,
+          contentByFile,
+          fileOriginByKey,
+          joinShellPath(currentDir, src),
+          rawDest.endsWith("/") ? `${dest}/` : dest,
+          sources.length > 1,
+        );
+      }
+    }
+    return currentDir;
+  }
+
+  return currentDir;
 }
 
 function toTrackedFindings(
@@ -1753,6 +2607,7 @@ function formatSettlementReason(
  */
 export function checkTaskReadability(
   steps: readonly GuardStepInput[],
+  options?: CheckTaskReadabilityOptions,
 ): ReadabilityGuardResult {
   const succeededResults = new Map<string, string>();
   for (const step of steps) {
@@ -1775,7 +2630,22 @@ export function checkTaskReadability(
 
   const findingsByFile = new Map<string, TrackedFinding[]>();
   const contentByFile = new Map<string, string>();
+  const fileOriginByKey = new Map<string, TrackedFileOrigin>();
   let sawCodeMutation = false;
+
+  const isLocalHostCall = (
+    data: Record<string, unknown>,
+    args: Record<string, unknown>,
+    tool: string,
+    resolvedPath: string,
+  ): boolean => {
+    const hasRemoteDevice =
+      (typeof data.deviceId === "string" && data.deviceId.length > 0) ||
+      (typeof args.device === "string" && args.device.length > 0);
+    if (hasRemoteDevice || tool === "sandbox") return false;
+    if (!isAbsoluteHostPath(resolvedPath)) return false;
+    return typeof data.runtime === "string" || LOCAL_RUNTIME_TOOLS.has(tool);
+  };
 
   for (const step of steps) {
     if (step.kind !== "tool_call") continue;
@@ -1786,6 +2656,28 @@ export function checkTaskReadability(
     const tool = canonicalToolName(rawTool);
     const args = asRecord(data.args);
     if (!args) continue;
+
+    if (DELETE_TOOLS.has(tool)) {
+      const singlePath = extractPathArg(args);
+      const pathList = Array.isArray(args.paths)
+        ? args.paths.filter((p): p is string => typeof p === "string")
+        : [];
+      const targets = singlePath ? [singlePath, ...pathList] : pathList;
+      const cwd = extractCwdArg(args);
+      for (const target of targets) {
+        const resolved = joinShellPath(cwd, target);
+        if (resolved) {
+          clearTrackedMatching(
+            findingsByFile,
+            contentByFile,
+            fileOriginByKey,
+            resolved,
+            true,
+          );
+        }
+      }
+      continue;
+    }
 
     if (FULL_WRITE_TOOLS.has(tool)) {
       const rawPath = extractPathArg(args);
@@ -1804,8 +2696,11 @@ export function checkTaskReadability(
       const append = args.append === true || args.Append === true;
       if (!classifyAuditedFile(norm)) {
         findingsByFile.delete(key);
+        contentByFile.delete(key);
+        fileOriginByKey.delete(key);
         continue;
       }
+      const localHost = isLocalHostCall(data, args, tool, norm);
       if (append) {
         const prevContent = contentByFile.get(key) ?? "";
         const baseLine = prevContent
@@ -1826,7 +2721,10 @@ export function checkTaskReadability(
           0,
           MAX_FINDINGS_PER_FILE,
         );
-        if (combined.length > 0) findingsByFile.set(key, combined);
+        if (combined.length > 0) {
+          findingsByFile.set(key, combined);
+          fileOriginByKey.set(key, { rawPath: norm, isLocalHost: localHost });
+        }
         contentByFile.set(
           key,
           prevContent ? `${prevContent}\n${content}` : content,
@@ -1842,8 +2740,13 @@ export function checkTaskReadability(
           auditFileContent(norm, content),
           lineMap,
         );
-        if (nextFindings.length > 0) findingsByFile.set(key, nextFindings);
-        else findingsByFile.delete(key);
+        if (nextFindings.length > 0) {
+          findingsByFile.set(key, nextFindings);
+          fileOriginByKey.set(key, { rawPath: norm, isLocalHost: localHost });
+        } else {
+          findingsByFile.delete(key);
+          fileOriginByKey.delete(key);
+        }
       }
       continue;
     }
@@ -1905,8 +2808,16 @@ export function checkTaskReadability(
         }
       }
 
-      if (existing.length > 0) findingsByFile.set(key, existing);
-      else findingsByFile.delete(key);
+      if (existing.length > 0) {
+        findingsByFile.set(key, existing);
+        fileOriginByKey.set(key, {
+          rawPath: norm,
+          isLocalHost: isLocalHostCall(data, args, tool, norm),
+        });
+      } else {
+        findingsByFile.delete(key);
+        fileOriginByKey.delete(key);
+      }
       continue;
     }
 
@@ -1921,24 +2832,59 @@ export function checkTaskReadability(
               : undefined;
       if (!rawPatch) continue;
       sawCodeMutation = true;
+      const cwd = extractCwdArg(args);
       for (const parsed of parseUnifiedDiffFiles(rawPatch)) {
-        if (!classifyAuditedFile(parsed.file)) continue;
-        const key = findTrackedKey(findingsByFile, parsed.file);
+        const resolvedFile = joinShellPath(cwd, parsed.file) || parsed.file;
+        if (parsed.deleted) {
+          clearTrackedMatching(
+            findingsByFile,
+            contentByFile,
+            fileOriginByKey,
+            resolvedFile,
+            false,
+          );
+          continue;
+        }
+        if (parsed.movedTo) {
+          const resolvedDest =
+            joinShellPath(cwd, parsed.movedTo) || parsed.movedTo;
+          applyMoveOnTracked(
+            findingsByFile,
+            contentByFile,
+            fileOriginByKey,
+            resolvedFile,
+            resolvedDest,
+            false,
+          );
+        }
+        const effectiveFile = parsed.movedTo
+          ? joinShellPath(cwd, parsed.movedTo) || parsed.movedTo
+          : resolvedFile;
+        if (!classifyAuditedFile(effectiveFile)) continue;
+        const key = findTrackedKey(findingsByFile, effectiveFile);
         let existing = (findingsByFile.get(key) ?? []).filter(
           (item) =>
             !item.rawTrimmed || !parsed.removedTrimmed.has(item.rawTrimmed),
         );
         const lineMap = new Map(parsed.added.map((e) => [e.line, e.text]));
         const nextFindings = toTrackedFindings(
-          auditAddedLines(parsed.file, parsed.added),
+          auditAddedLines(effectiveFile, parsed.added),
           lineMap,
         );
         existing = [...existing, ...nextFindings].slice(
           0,
           MAX_FINDINGS_PER_FILE,
         );
-        if (existing.length > 0) findingsByFile.set(key, existing);
-        else findingsByFile.delete(key);
+        if (existing.length > 0) {
+          findingsByFile.set(key, existing);
+          fileOriginByKey.set(key, {
+            rawPath: effectiveFile,
+            isLocalHost: isLocalHostCall(data, args, tool, effectiveFile),
+          });
+        } else {
+          findingsByFile.delete(key);
+          fileOriginByKey.delete(key);
+        }
       }
       continue;
     }
@@ -1947,33 +2893,95 @@ export function checkTaskReadability(
       const cmd = extractShellCommand(args);
       if (!cmd) continue;
 
-      for (const hw of extractShellHeredocWrites(cmd)) {
-        sawCodeMutation = true;
-        const norm = normalizePath(hw.path);
-        const key = findTrackedKey(findingsByFile, norm);
-        if (!classifyAuditedFile(norm)) {
-          findingsByFile.delete(key);
+      let currentDir = extractCwdArg(args);
+      const lines = cmd.split(/\r?\n/);
+
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i] ?? "";
+        const heredoc = parseHeredocHeaderLine(line);
+        if (heredoc) {
+          for (const prefixSeg of heredoc.prefixSegments) {
+            clearFormattedSegment(findingsByFile, prefixSeg, currentDir);
+            currentDir = clearDeletedOrMovedSegment(
+              findingsByFile,
+              contentByFile,
+              fileOriginByKey,
+              prefixSeg,
+              currentDir,
+            );
+          }
+          const bodyLines: string[] = [];
+          let closed = false;
+          for (let j = i + 1; j < lines.length; j++) {
+            if ((lines[j] ?? "").trim() === heredoc.delim) {
+              i = j;
+              closed = true;
+              break;
+            }
+            bodyLines.push(lines[j] ?? "");
+          }
+          if (closed) {
+            sawCodeMutation = true;
+            const resolvedTarget =
+              joinShellPath(currentDir, heredoc.targetPath) ||
+              normalizePath(heredoc.targetPath);
+            const key = findTrackedKey(findingsByFile, resolvedTarget);
+            if (!classifyAuditedFile(resolvedTarget)) {
+              findingsByFile.delete(key);
+              contentByFile.delete(key);
+              fileOriginByKey.delete(key);
+            } else {
+              const content = bodyLines.join("\n");
+              const lineMap = new Map<number, string>();
+              for (let k = 0; k < bodyLines.length; k++) {
+                lineMap.set(k + 1, bodyLines[k] ?? "");
+              }
+              const nextFindings = toTrackedFindings(
+                auditFileContent(resolvedTarget, content),
+                lineMap,
+              );
+              const localHost = isLocalHostCall(
+                data,
+                args,
+                tool,
+                resolvedTarget,
+              );
+              if (heredoc.append) {
+                const combined = [
+                  ...(findingsByFile.get(key) ?? []),
+                  ...nextFindings,
+                ].slice(0, MAX_FINDINGS_PER_FILE);
+                if (combined.length > 0) {
+                  findingsByFile.set(key, combined);
+                  fileOriginByKey.set(key, {
+                    rawPath: resolvedTarget,
+                    isLocalHost: localHost,
+                  });
+                }
+              } else if (nextFindings.length > 0) {
+                findingsByFile.set(key, nextFindings);
+                fileOriginByKey.set(key, {
+                  rawPath: resolvedTarget,
+                  isLocalHost: localHost,
+                });
+              } else {
+                findingsByFile.delete(key);
+                fileOriginByKey.delete(key);
+              }
+            }
+          }
           continue;
         }
-        const rawLines = hw.content.split(/\r?\n/);
-        const lineMap = new Map<number, string>();
-        for (let i = 0; i < rawLines.length; i++) {
-          lineMap.set(i + 1, rawLines[i] ?? "");
-        }
-        const nextFindings = toTrackedFindings(
-          auditFileContent(norm, hw.content),
-          lineMap,
-        );
-        if (hw.append) {
-          const combined = [
-            ...(findingsByFile.get(key) ?? []),
-            ...nextFindings,
-          ].slice(0, MAX_FINDINGS_PER_FILE);
-          if (combined.length > 0) findingsByFile.set(key, combined);
-        } else if (nextFindings.length > 0) {
-          findingsByFile.set(key, nextFindings);
-        } else {
-          findingsByFile.delete(key);
+
+        for (const seg of splitShellSegments(line)) {
+          clearFormattedSegment(findingsByFile, seg, currentDir);
+          currentDir = clearDeletedOrMovedSegment(
+            findingsByFile,
+            contentByFile,
+            fileOriginByKey,
+            seg,
+            currentDir,
+          );
         }
       }
 
@@ -1981,16 +2989,23 @@ export function checkTaskReadability(
         sawCodeMutation = true;
       }
 
-      clearFormattedFiles(findingsByFile, cmd);
-      clearRevertedOrDeletedFiles(findingsByFile, cmd);
-
       // If this task mutated code and then ran a working-tree `git diff`,
       // use the fresh diff output to catch script-written files and refresh
-      // per-file status when fixed.
+      // per-file status when fixed or deleted.
       if (sawCodeMutation && WORKING_TREE_DIFF_RE.test(cmd)) {
         const output = succeededResults.get(callId) ?? "";
         if (output.includes("+++ ")) {
           for (const parsed of parseUnifiedDiffFiles(output)) {
+            if (parsed.deleted) {
+              clearTrackedMatching(
+                findingsByFile,
+                contentByFile,
+                fileOriginByKey,
+                parsed.file,
+                false,
+              );
+              continue;
+            }
             if (!classifyAuditedFile(parsed.file)) continue;
             const key = findTrackedKey(findingsByFile, parsed.file);
             const lineMap = new Map(parsed.added.map((e) => [e.line, e.text]));
@@ -2002,6 +3017,7 @@ export function checkTaskReadability(
               findingsByFile.set(key, nextFindings);
             } else {
               findingsByFile.delete(key);
+              fileOriginByKey.delete(key);
             }
           }
         }
@@ -2009,8 +3025,13 @@ export function checkTaskReadability(
     }
   }
 
+  const pathExists = options?.pathExists ?? defaultLocalPathExists;
   const allFindings: ReadabilityFinding[] = [];
-  for (const items of findingsByFile.values()) {
+  for (const [key, items] of findingsByFile) {
+    const origin = fileOriginByKey.get(key);
+    if (origin?.isLocalHost && !pathExists(origin.rawPath)) {
+      continue;
+    }
     for (const item of items) {
       allFindings.push(item.finding);
     }

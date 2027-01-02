@@ -230,6 +230,27 @@ describe("post-merge integration verification guard", () => {
     );
     expect(blocked.task.state).toBe("settled");
 
+    // Reopen, schedule a check-in, and confirm bot cancelTask is NEVER blocked by post-merge guard
+    // and clears pending check-ins.
+    svc.updateTaskWithResult(
+      alice.user.id,
+      { kind: "user" },
+      { taskId: task.id, state: "working" },
+    );
+    svc.scheduleCheckin(
+      alice.user.id,
+      { kind: "bot", botId: alice.bot.id },
+      { taskId: task.id, delayMs: 60_000, note: "Waiting on merge checks" },
+    );
+    const cancelled = svc.cancelTask(
+      alice.user.id,
+      { kind: "bot", botId: alice.bot.id },
+      task.id,
+    );
+    expect(cancelled.task.state).toBe("settled");
+    expect(cancelled.task.checkinAt).toBeUndefined();
+    expect(cancelled.cancelledCheckins).toBe(1);
+
     // Reopen, run a real passing integration test (`bun test`), then bot settle succeeds!
     svc.updateTaskWithResult(
       alice.user.id,
