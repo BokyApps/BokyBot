@@ -543,6 +543,13 @@ describe("createProjectService", () => {
       code: ErrorCode.Conflict,
       message: `Maximum of ${TASKS_MAX} active tasks reached`,
     });
+    expect(() =>
+      service.scheduleCheckin(
+        owner.user.id,
+        { kind: "user" },
+        { taskId: settledTaskId, delayMs: 60_000 },
+      ),
+    ).toThrow(`Maximum of ${TASKS_MAX} active tasks reached`);
 
     // Settling one active task immediately frees a slot for creating a new task.
     service.updateTask(

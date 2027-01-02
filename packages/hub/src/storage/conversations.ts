@@ -399,10 +399,38 @@ export function conversationsRepo(
 
     list(
       userId: UserId,
-      opts: { includeArchived?: boolean; limit?: number } = {},
+      opts: {
+        includeArchived?: boolean;
+        limit?: number;
+        prioritizeNonSettledTasks?: boolean;
+      } = {},
     ): Conversation[] {
+      const limit = pageSize(opts.limit);
+      if (opts.prioritizeNonSettledTasks) {
+        const rows = db
+          .query<ConversationRow, [string, number, number]>(
+            `SELECT id, user_id, bot_id, title, created_at, updated_at, archived_at, kind, expiry_days
+             FROM conversations
+             WHERE user_id = ? AND (? = 1 OR archived_at IS NULL)
+             ORDER BY
+               CASE
+                 WHEN EXISTS (
+                   SELECT 1 FROM tasks t
+                   WHERE t.conversation_id = conversations.id
+                     AND t.user_id = conversations.user_id
+                     AND t.state = 'settled'
+                 ) THEN 1
+                 ELSE 0
+               END,
+               updated_at DESC,
+               rowid DESC
+             LIMIT ?`,
+          )
+          .all(userId, opts.includeArchived ? 1 : 0, limit);
+        return hydrateMany(rows);
+      }
       return hydrateMany(
-        qList.all(userId, opts.includeArchived ? 1 : 0, pageSize(opts.limit)),
+        qList.all(userId, opts.includeArchived ? 1 : 0, limit),
       );
     },
 

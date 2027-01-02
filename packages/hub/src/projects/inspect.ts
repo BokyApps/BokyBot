@@ -359,11 +359,11 @@ export function inspectTaskSnapshot(
       opts?.traceLimit ?? DEFAULT_INSPECT_TRACE_LIMIT,
     ),
   );
+  const skipSettledListQueries = task.state === "settled" && !includeDetails;
 
-  const rawApprovals = deps.repo.pendingApprovals(
-    task.userId,
-    task.conversationId,
-  );
+  const rawApprovals = skipSettledListQueries
+    ? []
+    : deps.repo.pendingApprovals(task.userId, task.conversationId);
   const pendingApprovals: TaskPendingApproval[] = rawApprovals.map((a) => ({
     tool: cleanLine(a.tool, 80),
     risk: cleanLine(a.risk, 32),
@@ -375,63 +375,63 @@ export function inspectTaskSnapshot(
   }));
 
   const pendingPrompts: TaskPendingPrompt[] = [];
-  for (const h of deps.desktopHelp?.listForConversation(
-    task.userId,
-    task.conversationId,
-  ) ?? []) {
-    pendingPrompts.push({
-      kind: "desktop_help",
-      summary: cleanLine(
-        h.reason ||
-          (h.deviceId
-            ? `Desktop handoff on ${h.deviceId}`
-            : "Sandbox desktop handoff"),
-        200,
-      ),
-      status: cleanLine(h.status, 32),
-      ...(h.deviceId !== undefined ? { deviceId: h.deviceId } : {}),
-      waitingSeconds: Math.max(0, Math.floor((at - h.createdAt) / 1000)),
-      expiresAt: new Date(h.expiresAt).toISOString(),
-    });
-  }
-  for (const h of deps.browserHelp?.listForConversation(
-    task.userId,
-    task.conversationId,
-  ) ?? []) {
-    const label = h.host ? `${h.reason} (${h.host})` : h.reason;
-    pendingPrompts.push({
-      kind: "browser_help",
-      summary: cleanLine(label || `Browser handoff on ${h.deviceId}`, 200),
-      status: cleanLine(h.status, 32),
-      deviceId: h.deviceId,
-      waitingSeconds: Math.max(0, Math.floor((at - h.createdAt) / 1000)),
-      expiresAt: new Date(h.expiresAt).toISOString(),
-    });
-  }
-  for (const sr of deps.repo.pendingSecretRequests(
-    task.userId,
-    task.conversationId,
-  )) {
-    const desc = sr.purpose
-      ? `${sr.label}: ${sr.purpose}`
-      : sr.label || "Secret prompt";
-    pendingPrompts.push({
-      kind: "secret_request",
-      summary: cleanLine(desc, 200),
-      status: cleanLine(
-        sr.delivery === "submitting" ? "submitting" : sr.status,
-        32,
-      ),
-      waitingSeconds: Math.max(0, Math.floor((at - sr.createdAt) / 1000)),
-      expiresAt: new Date(sr.expiresAt).toISOString(),
-    });
+  if (!skipSettledListQueries) {
+    for (const h of deps.desktopHelp?.listForConversation(
+      task.userId,
+      task.conversationId,
+    ) ?? []) {
+      pendingPrompts.push({
+        kind: "desktop_help",
+        summary: cleanLine(
+          h.reason ||
+            (h.deviceId
+              ? `Desktop handoff on ${h.deviceId}`
+              : "Sandbox desktop handoff"),
+          200,
+        ),
+        status: cleanLine(h.status, 32),
+        ...(h.deviceId !== undefined ? { deviceId: h.deviceId } : {}),
+        waitingSeconds: Math.max(0, Math.floor((at - h.createdAt) / 1000)),
+        expiresAt: new Date(h.expiresAt).toISOString(),
+      });
+    }
+    for (const h of deps.browserHelp?.listForConversation(
+      task.userId,
+      task.conversationId,
+    ) ?? []) {
+      const label = h.host ? `${h.reason} (${h.host})` : h.reason;
+      pendingPrompts.push({
+        kind: "browser_help",
+        summary: cleanLine(label || `Browser handoff on ${h.deviceId}`, 200),
+        status: cleanLine(h.status, 32),
+        deviceId: h.deviceId,
+        waitingSeconds: Math.max(0, Math.floor((at - h.createdAt) / 1000)),
+        expiresAt: new Date(h.expiresAt).toISOString(),
+      });
+    }
+    for (const sr of deps.repo.pendingSecretRequests(
+      task.userId,
+      task.conversationId,
+    )) {
+      const desc = sr.purpose
+        ? `${sr.label}: ${sr.purpose}`
+        : sr.label || "Secret prompt";
+      pendingPrompts.push({
+        kind: "secret_request",
+        summary: cleanLine(desc, 200),
+        status: cleanLine(
+          sr.delivery === "submitting" ? "submitting" : sr.status,
+          32,
+        ),
+        waitingSeconds: Math.max(0, Math.floor((at - sr.createdAt) / 1000)),
+        expiresAt: new Date(sr.expiresAt).toISOString(),
+      });
+    }
   }
 
-  const latestRun = deps.repo.latestRun(
-    task.userId,
-    task.conversationId,
-    task.lastRunId,
-  );
+  const latestRun = skipSettledListQueries
+    ? null
+    : deps.repo.latestRun(task.userId, task.conversationId, task.lastRunId);
   const effectiveRunStatus = latestRun?.status ?? task.lastRunStatus;
 
   const shouldLoadSteps =
@@ -457,7 +457,7 @@ export function inspectTaskSnapshot(
       lastSubStepAt ?? 0,
       latestRun?.finishedAt ?? 0,
       latestRun?.startedAt ?? 0,
-      task.state === "working" ? 0 : task.updatedAt,
+      task.state === "working" ? 0 : (task.settledAt ?? task.updatedAt),
     ) || task.updatedAt;
   const idleMs = Math.max(0, at - lastActivityMs);
   const idleSeconds = Math.floor(idleMs / 1000);

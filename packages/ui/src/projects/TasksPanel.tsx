@@ -41,6 +41,8 @@ import {
   taskLaneLabel,
 } from "./task-state.ts";
 
+const SETTLED_PAGE_SIZE = 50;
+
 export type TaskStatusKind =
   | "attention"
   | "running"
@@ -374,6 +376,8 @@ export function TasksPanel({
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string>();
   const [settledOverride, setSettledOverride] = useState<boolean>();
+  const [settledVisibleCount, setSettledVisibleCount] =
+    useState(SETTLED_PAGE_SIZE);
   const [scheduledOverride, setScheduledOverride] = useState<boolean>();
   const [confirmCancelTaskId, setConfirmCancelTaskId] = useState<TaskId>();
   const [routinesOpen, setRoutinesOpen] = useState(true);
@@ -500,6 +504,20 @@ export function TasksPanel({
       workingTasks[0] ??
       scheduledTasks[0] ??
       settledTasks[0]);
+
+  const selectedSettledIndex = selectedTask
+    ? settledTasks.findIndex((t) => t.id === selectedTask.id)
+    : -1;
+  const effectiveSettledLimit = Math.max(
+    settledVisibleCount,
+    selectedSettledIndex >= 0 ? selectedSettledIndex + 1 : 0,
+  );
+  const visibleSettledTasks =
+    settledTasks.length > effectiveSettledLimit
+      ? settledTasks.slice(0, effectiveSettledLimit)
+      : settledTasks;
+  const remainingSettledCount =
+    settledTasks.length - visibleSettledTasks.length;
 
   const activeConvId =
     selectedRoutine?.conversationId ?? selectedTask?.conversationId;
@@ -932,16 +950,38 @@ export function TasksPanel({
           {settledOpen ? (
             <>
               <p className="px-1 text-[11px] text-muted">
-                Settled tasks are removed after 7 days unless reopened.
+                Settled tasks are kept for 180 days by default unless reopened.
               </p>
               {settledTasks.length === 0 ? (
                 <p className="px-1 py-1 text-xs text-muted">
                   No settled tasks.
                 </p>
               ) : (
-                <ul aria-label="Settled tasks" className="flex flex-col gap-1">
-                  {settledTasks.map((t) => renderTaskRow(t, "settled"))}
-                </ul>
+                <>
+                  <ul
+                    aria-label="Settled tasks"
+                    className="flex flex-col gap-1"
+                  >
+                    {visibleSettledTasks.map((t) =>
+                      renderTaskRow(t, "settled"),
+                    )}
+                  </ul>
+                  {remainingSettledCount > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSettledVisibleCount(
+                          (n) =>
+                            Math.max(n, effectiveSettledLimit) +
+                            SETTLED_PAGE_SIZE,
+                        )
+                      }
+                      className="min-h-11 rounded-card border border-border bg-bg px-2 py-1.5 text-xs font-medium text-muted hover:border-accent/50 hover:bg-surface-2 hover:text-fg md:min-h-8"
+                    >
+                      Show more ({remainingSettledCount} remaining)
+                    </button>
+                  ) : null}
+                </>
               )}
             </>
           ) : null}

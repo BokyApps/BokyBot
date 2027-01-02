@@ -304,6 +304,7 @@ export function buildClientBootstrap(
     const conversations = storage.conversations.list(userId, {
       includeArchived: false,
       limit: MAX_BOOTSTRAP_CONVERSATIONS,
+      prioritizeNonSettledTasks: true,
     });
 
     const recentMessages: Record<string, Message[]> = {};

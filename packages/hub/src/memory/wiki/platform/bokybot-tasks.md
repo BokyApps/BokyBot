@@ -15,6 +15,9 @@ owner-only: shared bots and member accounts cannot view, spawn, or control them.
 The Hub schedules background tasks across three priority lanes so slow jobs never block quick
 wins:
 
+- **Active task cap:** Each owner can hold up to **200** active (`working`) tasks at a time
+  (`TASKS_MAX`). Settled historical tasks never count toward this cap, so 180-day settled task
+  retention never blocks spawning or reopening new tasks.
 - **Concurrency cap:** Up to **8** concurrent active tasks by default across all bots
   (`BOKY_MAX_CONCURRENT_TASKS` raises or lowers the cap, up to a hard maximum of **32**).
 - **Three lanes:** Each task is assigned to `quick` (base priority 100), `normal` (50), or

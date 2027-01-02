@@ -6,6 +6,7 @@ import {
   newId,
   type Run,
   type RunId,
+  TASKS_MAX,
   type TaskId,
   type TrustSource,
   type UserId,
@@ -1456,5 +1457,73 @@ describe("createProjectTools", () => {
     const after = service.getTask(owner.user.id, { kind: "user" }, taskId);
     expect(after.tainted).toBe(true);
     expect(after.taintSources).toEqual(["web", "shell"]);
+  });
+
+  test("task_spawn succeeds past 200 settled tasks and task_list bounds settled history without truncating active tasks", async () => {
+    const { storage, owner, service, byName, toolCtx } = setup();
+    const spawn = must(byName.get("task_spawn"), "task_spawn");
+    const list = must(byName.get("task_list"), "task_list");
+
+    for (let i = 0; i < TASKS_MAX + 15; i++) {
+      const conv = storage.conversations.create(owner.user.id, {
+        id: newId("conversation"),
+        botId: owner.bot.id,
+        kind: "topic",
+        expiryDays: null,
+        title: `Old settled task ${i}`,
+        createdAt: T0 + i * 1_000,
+        updatedAt: T0 + i * 1_000,
+      });
+      service.repo.insert({
+        id: newId("task"),
+        userId: owner.user.id,
+        botId: owner.bot.id,
+        conversationId: conv.id,
+        title: `Old settled task ${i}`,
+        prompt: "done",
+        state: "settled",
+        lastRunStatus: "succeeded",
+        createdBy: { kind: "user" },
+        createdAt: T0 + i * 1_000,
+        updatedAt: T0 + i * 1_000,
+        settledAt: T0 + i * 1_000,
+      });
+    }
+
+    // Spawning via task_spawn succeeds even with 215 settled tasks already in SQLite.
+    const sp = await spawn.run(
+      { title: "Neon review", prompt: "Review the diff" },
+      toolCtx(),
+    );
+    expect(sp.status).toBe("ok");
+    if (sp.status !== "ok") throw new Error("spawn failed");
+    const { taskId } = JSON.parse(sp.output) as { taskId: TaskId };
+
+    // Default task_list includes the working task + 50 newest settled tasks + clear omission footer.
+    const allListed = await list.run({}, toolCtx());
+    expect(allListed.status).toBe("ok");
+    if (allListed.status === "ok") {
+      expect(allListed.truncated).toBe(false);
+      expect(allListed.output).toContain(taskId);
+      expect(allListed.output).toContain("Neon review");
+      expect(allListed.output).toContain(
+        `… and ${TASKS_MAX + 15 - 50} older settled tasks`,
+      );
+      expect(allListed.output.split("\n")).toHaveLength(52);
+    }
+
+    // Explicit state: "settled" with limit returns the requested count + footer.
+    const settledOnly = await list.run(
+      { state: "settled", limit: 10 },
+      toolCtx(),
+    );
+    expect(settledOnly.status).toBe("ok");
+    if (settledOnly.status === "ok") {
+      expect(settledOnly.output).not.toContain(taskId);
+      expect(settledOnly.output).toContain(
+        `… and ${TASKS_MAX + 15 - 10} older settled tasks`,
+      );
+      expect(settledOnly.output.split("\n")).toHaveLength(11);
+    }
   });
 });

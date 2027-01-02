@@ -637,7 +637,7 @@ export function tasksRepo(db: Database) {
         .all(userId, sourceConversationId)
         .map(rowToTask);
     },
-    /** Batch-lists all child tasks for a user (at most TASKS_MAX rows), avoiding N+1 queries on task.list. */
+    /** Batch-lists all child tasks for a user, avoiding N+1 queries on task.list. */
     listChildTasksForUser(userId: UserId): Task[] {
       return db
         .query<TaskRow, [string]>(
@@ -646,7 +646,7 @@ export function tasksRepo(db: Database) {
         .all(userId)
         .map(rowToTask);
     },
-    /** Batch-loads recent runs (up to 8 per conversation) with model metadata for task agent hydration. */
+    /** Batch-loads recent runs (up to 12 per conversation) with model metadata for task agent hydration. */
     listRunsForConversations(
       userId: UserId,
       conversationIds: readonly ConversationId[],
@@ -667,13 +667,21 @@ export function tasksRepo(db: Database) {
       };
       const rows = db
         .query<RawRunRow, [string, string]>(
-          "SELECT id, conversation_id, bot_id, status, model, brain, resolved_model, parent_run_id, started_at, finished_at FROM runs WHERE user_id = ?1 AND conversation_id IN (SELECT value FROM json_each(?2)) ORDER BY started_at DESC, rowid DESC",
+          `WITH ranked AS (
+             SELECT id, conversation_id, bot_id, status, model, brain, resolved_model, parent_run_id, started_at, finished_at, rowid AS rid,
+                    ROW_NUMBER() OVER (PARTITION BY conversation_id ORDER BY started_at DESC, rowid DESC) AS rn
+             FROM runs
+             WHERE user_id = ?1 AND conversation_id IN (SELECT value FROM json_each(?2))
+           )
+           SELECT id, conversation_id, bot_id, status, model, brain, resolved_model, parent_run_id, started_at, finished_at
+           FROM ranked
+           WHERE rn <= 12
+           ORDER BY started_at DESC, rid DESC`,
         )
         .all(userId, JSON.stringify(conversationIds));
       for (const r of rows) {
         const convId = r.conversation_id as ConversationId;
         const list = grouped.get(convId) ?? [];
-        if (list.length >= 12) continue;
         const modelObj = parseJsonObject(r.model);
         const modelId =
           typeof modelObj.model === "string" && modelObj.model.trim()
@@ -695,7 +703,7 @@ export function tasksRepo(db: Database) {
       }
       return grouped;
     },
-    /** Batch-loads subagent/swarm tool_call trace steps and their paired tool_result steps for given runs. */
+    /** Batch-loads subagent/swarm tool_call trace steps (bounded per run so old settled tasks never starve newer runs) and their paired tool_result steps. */
     listAgentTraceStepsForRuns(
       userId: UserId,
       runIds: readonly RunId[],
@@ -714,7 +722,19 @@ export function tasksRepo(db: Database) {
       };
       const callsRaw = db
         .query<RawStepRow, [string, string, string]>(
-          "SELECT rowid AS rid, id, run_id, step_index, kind, started_at, ended_at, data FROM trace_steps WHERE user_id = ?1 AND run_id IN (SELECT value FROM json_each(?2)) AND kind = 'tool_call' AND LOWER(json_extract(data, '$.tool')) IN (SELECT value FROM json_each(?3)) ORDER BY rowid ASC LIMIT 1000",
+          `WITH ranked AS (
+             SELECT rowid AS rid, id, run_id, step_index, kind, started_at, ended_at, data,
+                    ROW_NUMBER() OVER (PARTITION BY run_id ORDER BY rowid DESC) AS rn
+             FROM trace_steps
+             WHERE user_id = ?1
+               AND run_id IN (SELECT value FROM json_each(?2))
+               AND kind = 'tool_call'
+               AND LOWER(json_extract(data, '$.tool')) IN (SELECT value FROM json_each(?3))
+           )
+           SELECT rid, id, run_id, step_index, kind, started_at, ended_at, data
+           FROM ranked
+           WHERE rn <= 200
+           ORDER BY rid ASC`,
         )
         .all(
           userId,
@@ -746,7 +766,7 @@ export function tasksRepo(db: Database) {
         matchedCallIds.length > 0
           ? db
               .query<RawStepRow, [string, string, string]>(
-                "SELECT rowid AS rid, id, run_id, step_index, kind, started_at, ended_at, data FROM trace_steps WHERE user_id = ?1 AND run_id IN (SELECT value FROM json_each(?2)) AND kind = 'tool_result' AND json_extract(data, '$.callId') IN (SELECT value FROM json_each(?3)) ORDER BY rowid ASC LIMIT 1000",
+                "SELECT rowid AS rid, id, run_id, step_index, kind, started_at, ended_at, data FROM trace_steps WHERE user_id = ?1 AND run_id IN (SELECT value FROM json_each(?2)) AND kind = 'tool_result' AND json_extract(data, '$.callId') IN (SELECT value FROM json_each(?3)) ORDER BY rowid ASC",
               )
               .all(
                 userId,

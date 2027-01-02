@@ -220,6 +220,29 @@ export function TasksTab({
   );
 
   const messages = useMessages(activeConvId);
+  const fetchedConvMessagesRef = useRef<{
+    client: HubClient;
+    ids: Set<string>;
+  }>({
+    client,
+    ids: new Set(),
+  });
+  useEffect(() => {
+    if (connection !== "live" || !activeConvId || messages.length > 0) return;
+    if (typeof client.conversationMessages !== "function") return;
+    if (fetchedConvMessagesRef.current.client !== client) {
+      fetchedConvMessagesRef.current = { client, ids: new Set() };
+    }
+    if (fetchedConvMessagesRef.current.ids.has(activeConvId)) return;
+    fetchedConvMessagesRef.current.ids.add(activeConvId);
+    void client
+      .conversationMessages({ conversationId: activeConvId })
+      .catch(() => {
+        if (fetchedConvMessagesRef.current.client === client) {
+          fetchedConvMessagesRef.current.ids.delete(activeConvId);
+        }
+      });
+  }, [client, connection, activeConvId, messages.length]);
   const activeRun = useActiveRun(activeConvId);
   const traceRun = useRun(traceRunId);
   const traceSteps = useTrace(traceRunId);

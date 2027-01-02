@@ -14,6 +14,7 @@ import {
 } from "../../testing/storage/testing.ts";
 import { turnedOff } from "../features.ts";
 import type { HubEnv } from "../http.ts";
+import { tasksRepo } from "../projects/repo.ts";
 import { secretsRepo } from "../secrets/repo.ts";
 import {
   type ClientBootstrapPayload,
@@ -322,6 +323,82 @@ describe("GET /api/client/bootstrap", () => {
       const disabledBody = (await disabledRes.json()) as ClientBootstrapPayload;
       expect(disabledBody.user.id).toBe(alice.user.id);
       expect(disabledBody.tasks).toEqual([]);
+    } finally {
+      storage.close();
+    }
+  });
+
+  test("keeps main and working-task conversations ahead of >500 settled task threads in bootstrap", async () => {
+    const { storage, alice, app, tasksByUser } = setup();
+    try {
+      const repo = tasksRepo(storage.db);
+      // Seed 520 newer settled task conversations (exceeding MAX_BOOTSTRAP_CONVERSATIONS = 500).
+      const allTasks: Task[] = [];
+      for (let i = 0; i < 520; i++) {
+        const ts = T0 + 10_000 + i * 1_000;
+        const conv = storage.conversations.create(alice.user.id, {
+          id: newId("conversation"),
+          botId: alice.bot.id,
+          kind: "topic",
+          expiryDays: null,
+          title: `Settled task ${i}`,
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        const t = repo.insert({
+          id: newId("task"),
+          userId: alice.user.id,
+          botId: alice.bot.id,
+          conversationId: conv.id,
+          title: `Settled task ${i}`,
+          prompt: "done",
+          state: "settled",
+          createdBy: { kind: "user" },
+          createdAt: ts,
+          updatedAt: ts,
+          settledAt: ts,
+        });
+        allTasks.push(t);
+      }
+
+      // Seed an older working task whose conversation is older than all 520 settled tasks.
+      const workingConv = storage.conversations.create(alice.user.id, {
+        id: newId("conversation"),
+        botId: alice.bot.id,
+        kind: "topic",
+        expiryDays: null,
+        title: "Active working task",
+        createdAt: T0 + 1,
+        updatedAt: T0 + 1,
+      });
+      const workingTask = repo.insert({
+        id: newId("task"),
+        userId: alice.user.id,
+        botId: alice.bot.id,
+        conversationId: workingConv.id,
+        title: "Active working task",
+        prompt: "still running",
+        state: "working",
+        createdBy: { kind: "user" },
+        createdAt: T0 + 1,
+        updatedAt: T0 + 1,
+      });
+      allTasks.push(workingTask);
+      tasksByUser.set(alice.user.id, allTasks);
+
+      const res = await app.request("/api/client/bootstrap", {
+        headers: { authorization: "Bearer alice-token-1234567890" },
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as ClientBootstrapPayload;
+
+      // All 521 tasks are returned, and neither Alice's older main chat nor the older working task
+      // conversation is evicted by the 520 newer settled task threads.
+      expect(body.tasks).toHaveLength(521);
+      const convIds = new Set(body.conversations.map((c) => c.id));
+      expect(convIds.has(alice.conversation.id)).toBe(true);
+      expect(convIds.has(workingConv.id)).toBe(true);
+      expect(body.conversations).toHaveLength(500);
     } finally {
       storage.close();
     }

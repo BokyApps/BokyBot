@@ -2861,6 +2861,9 @@ export function createProjectService(options: TaskServiceOptions) {
       );
     }
     const saved = commitTask(userId, input.taskId, (cur) => {
+      if (cur.state !== "working") {
+        assertActiveTaskCapacity(userId);
+      }
       const maxCheckins = maxCheckinsFor(cur, input.watch !== undefined);
       if ((cur.checkinCount ?? 0) >= maxCheckins) {
         throw new RpcError(

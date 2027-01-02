@@ -39,6 +39,8 @@ import type { CancelTaskResult, TaskService } from "./service.ts";
 import { isReadOnlyWatchProbeCommand } from "./watch.ts";
 
 const OUTPUT_MAX = 16_000;
+const DEFAULT_TASK_LIST_SETTLED_LIMIT = 50;
+const MAX_TASK_LIST_LIMIT = 200;
 
 export interface TaskToolsOptions {
   service: TaskService;
@@ -150,10 +152,11 @@ export const taskBrainsDef = defineTool({
 export const taskListDef = defineTool({
   name: "task_list",
   description:
-    "List your owner's background tasks with live state (running, queued, waiting_approval, waiting_person, stalled, checkin, scheduled, failed, idle, settled), idle duration, and active blockers. Optionally filter by state or bot.",
+    "List your owner's background tasks with live state (running, queued, waiting_approval, waiting_person, stalled, checkin, scheduled, failed, idle, settled), idle duration, and active blockers. Optionally filter by state or bot, or pass limit (1–200, default 50 for settled history; working tasks are always included in full).",
   params: z.object({
     state: TaskState.optional(),
     bot: z.string().min(1).max(200).optional(),
+    limit: z.number().int().min(1).max(MAX_TASK_LIST_LIMIT).optional(),
   }),
   targetable: false,
   risk: "read",
@@ -522,13 +525,35 @@ export function createProjectTools(options: TaskToolsOptions): HubTool[] {
               ...(botId !== undefined ? { botId } : {}),
             });
             if (items.length === 0) return okText("No tasks found.");
-            return okText(
-              items
-                .map(({ task, summary }) =>
-                  formatTaskListLine(task, summary, botNames),
-                )
-                .join("\n"),
+            const settledLimit = args.limit ?? DEFAULT_TASK_LIST_SETTLED_LIMIT;
+            let visibleItems = items;
+            let omittedSettled = 0;
+            if (args.state === "working") {
+              if (args.limit !== undefined && items.length > args.limit) {
+                visibleItems = items.slice(0, args.limit);
+              }
+            } else if (args.state === "settled") {
+              if (items.length > settledLimit) {
+                visibleItems = items.slice(0, settledLimit);
+                omittedSettled = items.length - settledLimit;
+              }
+            } else {
+              const working = items.filter((i) => i.task.state === "working");
+              const settled = items.filter((i) => i.task.state !== "working");
+              if (settled.length > settledLimit) {
+                visibleItems = [...working, ...settled.slice(0, settledLimit)];
+                omittedSettled = settled.length - settledLimit;
+              }
+            }
+            const lines = visibleItems.map(({ task, summary }) =>
+              formatTaskListLine(task, summary, botNames),
             );
+            if (omittedSettled > 0) {
+              lines.push(
+                `… and ${omittedSettled} older settled task${omittedSettled === 1 ? "" : "s"} (pass state: "settled" with limit up to ${MAX_TASK_LIST_LIMIT} to view more).`,
+              );
+            }
+            return okText(lines.join("\n"));
           },
         ),
     },

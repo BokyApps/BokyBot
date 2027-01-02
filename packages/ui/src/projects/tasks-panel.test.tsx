@@ -455,9 +455,10 @@ describe("TasksPanel", () => {
     expect(opened).toBe(1);
   });
 
-  test("shows 7-day auto-removal helper note inside expanded Settled section", () => {
+  test("shows 180-day default retention helper note inside expanded Settled section", () => {
     const { working, settled } = makeTasks();
-    const note = "Settled tasks are removed after 7 days unless reopened.";
+    const note =
+      "Settled tasks are kept for 180 days by default unless reopened.";
 
     // Collapsed initially when working tasks exist -> note hidden until expanded.
     const withWorking = rtl.render(
@@ -1364,4 +1365,69 @@ test("TasksPanel and TaskThreadPane display per-task brainOverride and activeBac
   expect(q.getByTestId("task-thread-backup-brain").textContent).toBe(
     "Backup: deepseek/deepseek-r1 · OpenRouter API",
   );
+});
+
+test("paginates >200 settled tasks with full count, Show more, and auto-expands to selected older task", () => {
+  const { working } = makeTasks();
+  const settledTasks: Task[] = [];
+  for (let i = 0; i < 210; i++) {
+    const suffix = String(i).padStart(4, "0");
+    settledTasks.push({
+      id: TaskId.parse(`tsk_0123456789abcdefghj${suffix}`),
+      userId: working.userId,
+      botId: fixtures.boss.id,
+      conversationId: ConversationId.parse(`cnv_0123456789abcdefghj${suffix}`),
+      title: `Settled history item ${i}`,
+      prompt: "done",
+      state: "settled",
+      lastRunStatus: "succeeded",
+      createdBy: { kind: "user" },
+      createdAt: NOW - (i + 1) * 60_000,
+      updatedAt: NOW - (i + 1) * 60_000,
+      settledAt: NOW - (i + 1) * 60_000,
+    });
+  }
+
+  const view = rtl.render(
+    <TasksPanel
+      tasks={[working, ...settledTasks]}
+      selectedTaskId={working.id}
+      onSelectTask={() => {}}
+      bots={[fixtures.boss]}
+      clock={() => NOW}
+    />,
+  );
+  const q = rtl.within(view.container);
+  const toggle = q.getByRole("button", { name: /Settled \(210\)/ });
+  rtl.fireEvent.click(toggle);
+
+  const list = q.getByRole("list", { name: "Settled tasks" });
+  expect(list.querySelectorAll("li")).toHaveLength(50);
+  const showMore = q.getByRole("button", {
+    name: "Show more (160 remaining)",
+  });
+  rtl.fireEvent.click(showMore);
+  expect(list.querySelectorAll("li")).toHaveLength(100);
+  expect(
+    q.getByRole("button", { name: "Show more (110 remaining)" }),
+  ).toBeTruthy();
+  rtl.cleanup();
+
+  // Selecting an older settled task beyond the first page keeps it rendered in the list.
+  const olderTask = settledTasks[120];
+  expect(olderTask).toBeDefined();
+  const deepView = rtl.render(
+    <TasksPanel
+      tasks={settledTasks}
+      selectedTaskId={olderTask?.id}
+      onSelectTask={() => {}}
+      bots={[fixtures.boss]}
+      clock={() => NOW}
+    />,
+  );
+  const dq = rtl.within(deepView.container);
+  const deepList = dq.getByRole("list", { name: "Settled tasks" });
+  expect(
+    rtl.within(deepList).getByText("Settled history item 120"),
+  ).toBeTruthy();
 });

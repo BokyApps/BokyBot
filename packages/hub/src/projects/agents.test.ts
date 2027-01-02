@@ -770,4 +770,121 @@ describe("task agents live integration (service + child tasks + live broadcasts 
 
     await restarted.close();
   });
+
+  test("preloadAgentBatch hydrates newer active tasks even when older settled tasks exceed 1,000 agent trace steps", async () => {
+    const env = setup();
+    const service = env.makeService();
+
+    // Seed 210 settled tasks with 5 subagent tool_calls each (1,050 total > legacy global LIMIT 1000).
+    for (let i = 0; i < 210; i++) {
+      const conv = env.storage.conversations.create(env.ownerId, {
+        id: newId("conversation"),
+        botId: env.coderBot.id,
+        kind: "topic",
+        expiryDays: null,
+        title: `Historical settled swarm ${i}`,
+        createdAt: env.now(),
+        updatedAt: env.now(),
+      });
+      const runId = newId("run");
+      env.storage.runs.create(env.ownerId, {
+        id: runId,
+        conversationId: conv.id,
+        botId: env.coderBot.id,
+        status: "succeeded",
+        trigger: "task",
+        startedAt: env.now(),
+        finishedAt: env.now(),
+      });
+      for (let j = 0; j < 5; j++) {
+        const callId = newId("toolCall") as ToolCallId;
+        env.storage.traceSteps.put(env.ownerId, {
+          id: newId("traceStep"),
+          runId,
+          conversationId: conv.id,
+          index: j * 2,
+          kind: "tool_call",
+          callId,
+          tool: "subagent",
+          args: { model: "flash_lite", role: `Worker ${j}` },
+          risk: "read",
+          startedAt: env.now(),
+          endedAt: env.now(),
+        });
+        env.storage.traceSteps.put(env.ownerId, {
+          id: newId("traceStep"),
+          runId,
+          conversationId: conv.id,
+          index: j * 2 + 1,
+          kind: "tool_result",
+          callId,
+          status: "ok",
+          output: "done",
+          truncated: false,
+          trust: "untrusted",
+          startedAt: env.now(),
+          endedAt: env.now(),
+        });
+      }
+      service.repo.insert({
+        id: newId("task"),
+        userId: env.ownerId,
+        botId: env.coderBot.id,
+        conversationId: conv.id,
+        title: `Historical settled swarm ${i}`,
+        prompt: "done",
+        state: "settled",
+        lastRunId: runId,
+        lastRunStatus: "succeeded",
+        createdBy: { kind: "user" },
+        createdAt: env.now(),
+        updatedAt: env.now(),
+        settledAt: env.now(),
+      });
+    }
+
+    // Now create a brand-new working task with its own active subagent.
+    const active = await service.createTask(
+      env.ownerId,
+      { kind: "user" },
+      {
+        title: "Fresh active swarm task",
+        prompt: "Review PR",
+        botId: env.coderBot.id,
+      },
+    );
+    const activeRun = env.runsByConv.get(active.conversationId);
+    expect(activeRun).toBeDefined();
+    env.storage.traceSteps.put(env.ownerId, {
+      id: newId("traceStep"),
+      runId: (activeRun as Run).id,
+      conversationId: active.conversationId,
+      index: 0,
+      kind: "tool_call",
+      callId: newId("toolCall") as ToolCallId,
+      tool: "runtime_invoke_subagent",
+      args: {
+        TypeName: "research",
+        Role: "Code Reviewer",
+        Prompt: "Review PR",
+        Model: "flash",
+      },
+      risk: "read",
+      runtime: "antigravity",
+      startedAt: env.now(),
+    });
+    await service.close();
+
+    // Cold-start reload must hydrate the newer active task's subagent without truncation.
+    const restarted = env.makeService();
+    const listed = restarted.listTasks(env.ownerId, { kind: "user" });
+    expect(listed).toHaveLength(211);
+    const reloadedActive = listed.find((t) => t.id === active.id);
+    expect(reloadedActive?.agents?.totalCount).toBe(1);
+    expect(reloadedActive?.agents?.activeCount).toBe(1);
+    expect(reloadedActive?.agents?.models.map((m) => m.model)).toEqual([
+      "Gemini Flash",
+    ]);
+    await restarted.close();
+  });
 });
