@@ -13,7 +13,12 @@
  */
 import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import {
+  assembleHub,
   createEventStream,
   createLogger,
   createMcpAuthClient,
@@ -23,6 +28,7 @@ import {
   MCP_CATALOGUE,
   mcpConnectorSlug,
   openVault,
+  startHub,
 } from "@bokybot/hub";
 import {
   BOKYDO_TOOLS,
@@ -30,6 +36,7 @@ import {
   memoryStorage,
   seedTenant,
   T0,
+  testConfig,
 } from "@bokybot/hub/testing";
 import type { Bot, Event, UserId } from "@bokybot/protocol";
 import type { PinnedFetch } from "../net/egress.ts";
@@ -2148,5 +2155,265 @@ describe("Google Workspace Official MCP presets and static confidential OAuth", 
       timeoutRes && "error" in timeoutRes ? timeoutRes.error.message : "",
     ).toContain("outcome is unknown");
     expect(createCalls).toBe(0);
+  });
+});
+
+describe("CN-01b: SameSite=Strict cross-site OAuth redirect handoff", () => {
+  async function runCallbackPage(opts: {
+    remote: ReturnType<typeof createRemoteMcp>;
+    callbackUrl: string;
+    cookie: () => string | null;
+  }) {
+    const parsedUrl = new URL(opts.callbackUrl);
+    const getRes = await opts.remote.callback(new Request(opts.callbackUrl));
+    expect(getRes.status).toBe(200);
+    const html = await getRes.text();
+    expect(html).toContain('<script src="/oauth/callback.js" type="module">');
+    expect(html).not.toContain("<script>");
+    const state = parsedUrl.searchParams.get("state") ?? "";
+    const code = parsedUrl.searchParams.get("code") ?? "";
+    if (state) expect(html).not.toContain(state);
+    if (code) expect(html).not.toContain(code);
+
+    const scriptRes = opts.remote.callbackScript();
+    expect(scriptRes.status).toBe(200);
+    expect(scriptRes.headers.get("content-type")).toContain(
+      "application/javascript",
+    );
+    const script = await scriptRes.text();
+
+    const titleEl = { textContent: "Finishing sign-in…" };
+    const messageEl = { textContent: "Completing your connection to BokyBot…" };
+    const actionsEl = { hidden: true };
+    let onRetry: (() => void) | undefined;
+    const retryButton = {
+      disabled: false,
+      addEventListener(event: string, fn: () => void) {
+        if (event === "click") onRetry = fn;
+      },
+    };
+    const elements: Record<string, unknown> = {
+      title: titleEl,
+      message: messageEl,
+      actions: actionsEl,
+      retry: retryButton,
+    };
+    const document = {
+      title: "Finishing sign-in…",
+      getElementById: (id: string) => elements[id] ?? null,
+    };
+    const historyCalls: string[] = [];
+    const fetchCalls: Array<{
+      path: string;
+      method: string;
+      credentials?: string | undefined;
+    }> = [];
+    let inflight: Promise<void> = Promise.resolve();
+
+    const sandboxFetch = (
+      path: string,
+      init?: {
+        method?: string;
+        credentials?: string;
+        headers?: Record<string, string>;
+        body?: string;
+      },
+    ) => {
+      fetchCalls.push({
+        path,
+        method: init?.method ?? "GET",
+        credentials: init?.credentials,
+      });
+      const headers = new Headers(init?.headers);
+      headers.set("origin", parsedUrl.origin);
+      headers.set("sec-fetch-site", "same-origin");
+      const currentCookie = opts.cookie();
+      if (currentCookie && init?.credentials === "same-origin") {
+        headers.set("cookie", currentCookie);
+      }
+      const resPromise = opts.remote.callback(
+        new Request(new URL(path, parsedUrl.origin).href, {
+          method: init?.method ?? "GET",
+          headers,
+          ...(init?.body !== undefined ? { body: init.body } : {}),
+        }),
+      );
+      inflight = resPromise.then(() => undefined);
+      return resPromise;
+    };
+
+    const flush = async () => {
+      await inflight;
+      for (let i = 0; i < 6; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    };
+
+    runInNewContext(script, {
+      URLSearchParams,
+      location: {
+        search: parsedUrl.search,
+        pathname: parsedUrl.pathname,
+      },
+      document,
+      history: {
+        replaceState: (_state: unknown, _title: string, url: string) => {
+          historyCalls.push(url);
+        },
+      },
+      fetch: sandboxFetch,
+    });
+    await flush();
+
+    return {
+      document,
+      titleEl,
+      messageEl,
+      actionsEl,
+      retryButton,
+      historyCalls,
+      fetchCalls,
+      clickRetry: async () => {
+        onRetry?.();
+        await flush();
+      },
+    };
+  }
+
+  test("cross-site OAuth redirect without SameSite=Strict cookie completes via same-origin POST and scrubs query params", async () => {
+    const h = setup();
+    const started = await h.remote.signIn(h.alice.user.id, {
+      catalogue: "bokydo",
+      address: "https://todo.example.com",
+    });
+    const callbackUrl = h.fake.consent(started.authorizeUrl);
+
+    // Browser withholds boky_session on cross-site GET, then attaches it on same-origin POST.
+    const page = await runCallbackPage({
+      remote: h.remote,
+      callbackUrl,
+      cookie: () => `boky_session=${ALICE_SESSION}`,
+    });
+
+    expect(page.fetchCalls).toEqual([
+      { path: "/oauth/callback", method: "POST", credentials: "same-origin" },
+    ]);
+    expect(page.document.title).toBe("Connected");
+    expect(page.titleEl.textContent).toBe("Connected");
+    expect(page.messageEl.textContent).toContain("BokyBot is connected");
+    expect(page.actionsEl.hidden).toBe(true);
+    expect(page.historyCalls).toEqual(["/oauth/callback"]);
+    expect(h.remote.list(h.alice.user.id)).toHaveLength(1);
+    expect(h.remote.list(h.alice.user.id)[0]?.status).toBe("connected");
+    expect(
+      h.events.filter((event) => event.type === "mcpServer.changed"),
+    ).toHaveLength(1);
+  });
+
+  test("truly signed-out browser shows Sign in first without consuming state, then succeeds on Retry after signing in", async () => {
+    const h = setup();
+    const started = await h.remote.signIn(h.alice.user.id, {
+      catalogue: "bokydo",
+      address: "https://todo.example.com",
+    });
+    const callbackUrl = h.fake.consent(started.authorizeUrl);
+
+    let sessionCookie: string | null = null;
+    const page = await runCallbackPage({
+      remote: h.remote,
+      callbackUrl,
+      cookie: () => sessionCookie,
+    });
+
+    // Not signed in: 401 leaves pending state untouched, keeps URL params, and offers Retry.
+    expect(page.titleEl.textContent).toBe("Sign in first");
+    expect(page.actionsEl.hidden).toBe(false);
+    expect(page.historyCalls).toEqual([]);
+    expect(h.fake.counts.token).toBe(0);
+    expect(h.remote.list(h.alice.user.id)).toEqual([]);
+
+    // User signs in to BokyBot in another tab and clicks Try again.
+    sessionCookie = `boky_session=${ALICE_SESSION}`;
+    await page.clickRetry();
+
+    expect(page.titleEl.textContent).toBe("Connected");
+    expect(page.actionsEl.hidden).toBe(true);
+    expect(page.historyCalls).toEqual(["/oauth/callback"]);
+    expect(h.fake.counts.token).toBe(1);
+    expect(h.remote.list(h.alice.user.id)[0]?.status).toBe("connected");
+  });
+
+  test("POST /oauth/callback with OAuth error param aborts cleanly and consumes pending row", async () => {
+    const h = setup();
+    const started = await h.remote.signIn(h.alice.user.id, {
+      catalogue: "bokydo",
+      address: "https://todo.example.com",
+    });
+    const state = new URL(started.authorizeUrl).searchParams.get("state") ?? "";
+    const cancelUrl = `${HUB}/oauth/callback?error=access_denied&state=${encodeURIComponent(state)}`;
+
+    const page = await runCallbackPage({
+      remote: h.remote,
+      callbackUrl: cancelUrl,
+      cookie: () => `boky_session=${ALICE_SESSION}`,
+    });
+
+    expect(page.titleEl.textContent).toBe("Sign-in cancelled");
+    expect(page.messageEl.textContent).toBe("Nothing was connected.");
+    expect(page.historyCalls).toEqual(["/oauth/callback"]);
+    expect(h.fake.counts.token).toBe(0);
+    expect(h.storage.db.query("SELECT * FROM mcp_oauth_pending").all()).toEqual(
+      [],
+    );
+  });
+
+  test("assembled Hub serves GET /oauth/callback, GET /oauth/callback.js, and POST /oauth/callback with strict security headers", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "oauth-cb-"));
+    const logger = createLogger({ level: "error", sink: () => {} });
+    const config = testConfig({ dataDir: dir });
+    const assembled = await assembleHub(config, { logger });
+    const server = await startHub(config, {
+      logger,
+      handler: assembled.handler,
+      authenticator: assembled.authenticator,
+      routes: assembled.routes,
+    });
+    try {
+      const getRes = await fetch(
+        `${server.url}/oauth/callback?state=demo&code=secret_code`,
+      );
+      expect(getRes.status).toBe(200);
+      expect(getRes.headers.get("cache-control")).toBe("no-store");
+      expect(getRes.headers.get("content-security-policy")).toContain(
+        "script-src 'self'",
+      );
+      const html = await getRes.text();
+      expect(html).toContain('<script src="/oauth/callback.js" type="module">');
+      expect(html).not.toContain("secret_code");
+
+      const jsRes = await fetch(`${server.url}/oauth/callback.js`);
+      expect(jsRes.status).toBe(200);
+      expect(jsRes.headers.get("content-type")).toContain(
+        "application/javascript",
+      );
+      expect(jsRes.headers.get("cache-control")).toBe("no-store");
+      expect(await jsRes.text()).toContain('fetch("/oauth/callback"');
+
+      // POST without session cookie is refused with 401.
+      const postUnauthed = await fetch(`${server.url}/oauth/callback`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: server.url,
+        },
+        body: JSON.stringify({ state: "demo", code: "secret_code" }),
+      });
+      expect(postUnauthed.status).toBe(401);
+      expect(postUnauthed.headers.get("cache-control")).toBe("no-store");
+    } finally {
+      await server.stop();
+      await assembled.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

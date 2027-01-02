@@ -184,13 +184,160 @@ describe("CN-01b: a sign-in state is single use and belongs to one user", () => 
     expect(h.remote.list(h.alice.user.id)).toHaveLength(1);
   });
 
-  test("a callback with no signed-in session is refused before anything is consumed", async () => {
+  test("a callback with no signed-in session never consumes state: GET returns static handoff, bad cookie and unauthenticated POST return 401", async () => {
     const { h, started } = await start();
     const callbackUrl = h.fake.consent(started.authorizeUrl);
-    const page = await h.remote.callback(new Request(callbackUrl));
-    expect(page.status).toBe(401);
+    const parsed = new URL(callbackUrl);
+    const state = parsed.searchParams.get("state") ?? "";
+    const code = parsed.searchParams.get("code") ?? "";
+
+    // Cross-site GET omits SameSite=Strict cookie: returns static handoff page without consuming or reflecting params.
+    const handoff = await h.remote.callback(new Request(callbackUrl));
+    expect(handoff.status).toBe(200);
+    const handoffHtml = await handoff.text();
+    expect(handoffHtml).toContain(
+      '<script src="/oauth/callback.js" type="module">',
+    );
+    expect(handoffHtml).not.toContain(state);
+    expect(handoffHtml).not.toContain(code);
     expect(h.fake.counts.token).toBe(0);
+
+    // A stale/invalid session cookie on GET is refused with 401 before anything is consumed.
+    const badCookie = await h.remote.callback(
+      new Request(callbackUrl, {
+        headers: { cookie: "boky_session=invalid-session" },
+      }),
+    );
+    expect(badCookie.status).toBe(401);
+    expect(h.fake.counts.token).toBe(0);
+
+    // Same-origin POST without a signed-in session is refused with 401 before anything is consumed.
+    const unauthedPost = await h.remote.callback(
+      new Request(`${HUB}/oauth/callback`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: HUB,
+          "sec-fetch-site": "same-origin",
+        },
+        body: JSON.stringify({ state, code }),
+      }),
+    );
+    expect(unauthedPost.status).toBe(401);
+    expect(h.fake.counts.token).toBe(0);
+
+    // Nothing was consumed: the signed-in owner can still complete the flow.
     expect((await h.callback(callbackUrl)).status).toBe(200);
+  });
+
+  test("POST /oauth/callback refuses forged, missing, sibling-subdomain, or cross-site Origin/Sec-Fetch-Site before consuming state", async () => {
+    const { h, started } = await start();
+    const callbackUrl = h.fake.consent(started.authorizeUrl);
+    const parsed = new URL(callbackUrl);
+    const body = JSON.stringify({
+      state: parsed.searchParams.get("state") ?? "",
+      code: parsed.searchParams.get("code") ?? "",
+    });
+    const baseHeaders = {
+      "content-type": "application/json",
+      cookie: `boky_session=${ALICE_SESSION}`,
+    };
+
+    const badOrigins: Record<string, string>[] = [
+      {},
+      { origin: "null" },
+      { origin: "https://evil.example" },
+      { origin: "https://evil.hub.example.com" },
+      { origin: "http://hub.example.com" },
+      { origin: `${HUB}/` },
+      { origin: HUB, "sec-fetch-site": "cross-site" },
+      { origin: HUB, "sec-fetch-site": "same-site" },
+    ];
+    for (const extra of badOrigins) {
+      const res = await h.remote.callback(
+        new Request(`${HUB}/oauth/callback`, {
+          method: "POST",
+          headers: { ...baseHeaders, ...extra },
+          body,
+        }),
+      );
+      expect(res.status).toBe(403);
+    }
+
+    // Non-JSON Content-Type (e.g. HTML form CSRF) is refused with 400.
+    const formPost = await h.remote.callback(
+      new Request(`${HUB}/oauth/callback`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          cookie: `boky_session=${ALICE_SESSION}`,
+          origin: HUB,
+          "sec-fetch-site": "same-origin",
+        },
+        body: "state=x&code=y",
+      }),
+    );
+    expect(formPost.status).toBe(400);
+
+    // Oversized POST body is refused with 413 before parsing.
+    const oversized = await h.remote.callback(
+      new Request(`${HUB}/oauth/callback`, {
+        method: "POST",
+        headers: {
+          ...baseHeaders,
+          origin: HUB,
+          "sec-fetch-site": "same-origin",
+        },
+        body: JSON.stringify({ state: "a", code: "x".repeat(20_000) }),
+      }),
+    );
+    expect(oversized.status).toBe(413);
+
+    expect(h.fake.counts.token).toBe(0);
+    expect(h.remote.list(h.alice.user.id)).toEqual([]);
+
+    // Valid same-origin POST from the signed-in owner succeeds.
+    const ok = await h.remote.callback(
+      new Request(`${HUB}/oauth/callback`, {
+        method: "POST",
+        headers: {
+          ...baseHeaders,
+          origin: HUB,
+          "sec-fetch-site": "same-origin",
+        },
+        body,
+      }),
+    );
+    expect(ok.status).toBe(200);
+    expect(h.remote.list(h.alice.user.id)).toHaveLength(1);
+  });
+
+  test("login CSRF over POST /oauth/callback: an attacker's state in the owner's browser is refused with 403", async () => {
+    const h = setup();
+    const bobs = await h.remote.signIn(h.bob.user.id, {
+      catalogue: "bokydo",
+      address: "https://todo.example.com",
+    });
+    const planted = new URL(h.fake.consent(bobs.authorizeUrl));
+    const res = await h.remote.callback(
+      new Request(`${HUB}/oauth/callback`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie: `boky_session=${ALICE_SESSION}`,
+          origin: HUB,
+          "sec-fetch-site": "same-origin",
+        },
+        body: JSON.stringify({
+          state: planted.searchParams.get("state") ?? "",
+          code: planted.searchParams.get("code") ?? "",
+        }),
+      }),
+    );
+    expect(res.status).toBe(403);
+    expect(h.fake.counts.token).toBe(0);
+    expect(h.remote.list(h.alice.user.id)).toEqual([]);
+    expect(h.remote.list(h.bob.user.id)).toEqual([]);
   });
 
   test("login CSRF: an attacker's finished callback, opened in the owner's browser, connects nothing", async () => {

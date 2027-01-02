@@ -341,6 +341,7 @@ export interface RemoteMcp {
     params: McpSignInParams,
   ): Promise<{ authorizeUrl: string }>;
   callback(request: Request): Promise<Response>;
+  callbackScript(): Response;
   refresh(userId: UserId, id: string): Promise<McpConnectorView>;
   remove(userId: UserId, id: string): boolean;
   setRisk(
@@ -1096,6 +1097,104 @@ const escapeHtml = (text: string) =>
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
 
+const MAX_CALLBACK_BODY_BYTES = 16_384;
+
+type CallbackOutcome = { status: number; title: string; message: string };
+
+const CALLBACK_HANDOFF_HTML = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Finishing sign-in…</title>
+</head>
+<body>
+  <h1 id="title">Finishing sign-in…</h1>
+  <p id="message">Completing your connection to BokyBot…</p>
+  <p id="actions" hidden><a href="/" target="_blank" rel="noopener noreferrer">Open BokyBot</a> <button id="retry" type="button">Try again</button></p>
+  <noscript><p>JavaScript is needed to finish signing in automatically. Reload this page while signed in to BokyBot.</p></noscript>
+  <script src="/oauth/callback.js" type="module"></script>
+</body>
+</html>`;
+
+const CALLBACK_HANDOFF_JS = `const params = new URLSearchParams(location.search);
+const payload = {
+  state: params.get("state") ?? "",
+  code: params.get("code") ?? "",
+  ...(params.has("error") ? { error: params.get("error") ?? "" } : {}),
+};
+const titleEl = document.getElementById("title");
+const messageEl = document.getElementById("message");
+const actionsEl = document.getElementById("actions");
+const retryButton = document.getElementById("retry");
+
+function show(title, message, showActions) {
+  document.title = title;
+  if (titleEl) titleEl.textContent = title;
+  if (messageEl) messageEl.textContent = message;
+  if (actionsEl) actionsEl.hidden = !showActions;
+}
+
+let inFlight = false;
+
+async function complete() {
+  if (inFlight) return;
+  inFlight = true;
+  if (retryButton) retryButton.disabled = true;
+  try {
+    const res = await fetch("/oauth/callback", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.status === 401) {
+      show(
+        typeof data?.title === "string" ? data.title : "Sign in first",
+        typeof data?.message === "string"
+          ? data.message
+          : "Sign in to BokyBot in this browser, then click Try again or reload this page.",
+        true,
+      );
+      return;
+    }
+    try {
+      history.replaceState(null, "", location.pathname);
+    } catch {
+      // Ignore if history replacement is unavailable.
+    }
+    show(
+      typeof data?.title === "string"
+        ? data.title
+        : res.ok
+          ? "Connected"
+          : "Sign-in failed",
+      typeof data?.message === "string"
+        ? data.message
+        : res.ok
+          ? "BokyBot is connected. You can close this tab and go back to Settings → Connectors."
+          : "Sign-in could not be completed. Start again in Settings → Connectors.",
+      false,
+    );
+  } catch {
+    show(
+      "Sign-in failed",
+      "Could not reach BokyBot to finish signing in. Check your connection and try again.",
+      true,
+    );
+  } finally {
+    inFlight = false;
+    if (retryButton) retryButton.disabled = false;
+  }
+}
+
+retryButton?.addEventListener("click", () => {
+  void complete();
+});
+void complete();
+`;
+
 const htmlPage = (status: number, title: string, line: string) =>
   new Response(
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title></head><body><h1>${escapeHtml(title)}</h1><p>${escapeHtml(line)}</p></body></html>`,
@@ -1109,6 +1208,122 @@ const htmlPage = (status: number, title: string, line: string) =>
       },
     },
   );
+
+const handoffPage = () =>
+  new Response(CALLBACK_HANDOFF_HTML, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+    },
+  });
+
+const callbackScriptResponse = () =>
+  new Response(CALLBACK_HANDOFF_JS, {
+    status: 200,
+    headers: {
+      "content-type": "application/javascript; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+
+const jsonOutcome = ({ status, title, message }: CallbackOutcome) =>
+  new Response(
+    JSON.stringify({
+      ok: status >= 200 && status < 300,
+      title,
+      message,
+    }),
+    {
+      status,
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff",
+      },
+    },
+  );
+
+const callbackOriginAllowed = (
+  request: Request,
+  url: URL,
+  publicOrigin: string | undefined,
+): boolean => {
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if (fetchSite !== null && fetchSite !== "same-origin") return false;
+  const origin = request.headers.get("origin");
+  if (!origin) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (parsed.origin !== origin) return false;
+  if (publicOrigin !== undefined) return origin === publicOrigin;
+  const host = request.headers.get("host") ?? url.host;
+  return host !== "" && parsed.host === host;
+};
+
+const readCallbackBody = async (
+  request: Request,
+): Promise<
+  { state: string; code: string; hasError: boolean } | { error: 400 | 413 }
+> => {
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().startsWith("application/json")) {
+    return { error: 400 };
+  }
+  const contentLengthHeader = request.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const contentLength = Number(contentLengthHeader);
+    if (
+      Number.isFinite(contentLength) &&
+      contentLength > MAX_CALLBACK_BODY_BYTES
+    ) {
+      return { error: 413 };
+    }
+  }
+  if (request.body === null) return { error: 400 };
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_CALLBACK_BODY_BYTES) {
+        await reader.cancel().catch(() => {});
+        return { error: 413 };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    await reader.cancel().catch(() => {});
+    return { error: 400 };
+  } finally {
+    reader.releaseLock();
+  }
+  try {
+    const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { error: 400 };
+    }
+    const obj = parsed as Record<string, unknown>;
+    return {
+      state: typeof obj.state === "string" ? obj.state : "",
+      code: typeof obj.code === "string" ? obj.code : "",
+      hasError: typeof obj.error === "string",
+    };
+  } catch {
+    return { error: 400 };
+  }
+};
 const parseQuotaProject = (
   raw: string | null | undefined,
 ): string | null | undefined => {
@@ -2015,7 +2230,7 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
     userId: UserId,
     pending: PendingRow,
     tokens: { accessToken: string; refreshToken?: string; expiresAt: number },
-  ): Promise<Response> => {
+  ): Promise<CallbackOutcome> => {
     const releaseAccess = logger.addSecret(tokens.accessToken);
     const releaseRefresh =
       tokens.refreshToken !== undefined
@@ -2111,70 +2326,59 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
       emit(userId, row);
       options.onChange?.();
       if (status === "error" && lastError !== null) {
-        return htmlPage(
-          200,
-          "Almost connected — action needed",
-          `${lastError} Close this tab and check Settings → Connectors.`,
-        );
+        return {
+          status: 200,
+          title: "Almost connected — action needed",
+          message: `${lastError} Close this tab and check Settings → Connectors.`,
+        };
       }
-      return htmlPage(
-        200,
-        "Connected",
-        "BokyBot is connected. You can close this tab and go back to Settings → Connectors.",
-      );
+      return {
+        status: 200,
+        title: "Connected",
+        message:
+          "BokyBot is connected. You can close this tab and go back to Settings → Connectors.",
+      };
     } finally {
       releaseRefresh();
       releaseAccess();
     }
   };
 
-  const callback = async (request: Request): Promise<Response> => {
-    let url: URL;
-    try {
-      url = new URL(request.url);
-    } catch {
-      return htmlPage(400, "Sign-in failed", "That request couldn't be read.");
-    }
-    if (!vault || !options.sessionUser)
-      return htmlPage(
-        404,
-        "Sign-in failed",
-        "This Hub doesn't accept sign-ins.",
-      );
-    const { sessionCookie } = readSessionCookie(request.headers.get("cookie"));
-    const userId = sessionCookie ? options.sessionUser(sessionCookie) : null;
-    if (!userId)
-      return htmlPage(
-        401,
-        "Sign in first",
-        "Sign in to BokyBot in this browser, then open the sign-in link again.",
-      );
-    const state = url.searchParams.get("state") ?? "";
+  const completeCallback = async (
+    userId: UserId,
+    input: { state: string; code: string; hasError: boolean },
+  ): Promise<CallbackOutcome> => {
+    const { state, code, hasError } = input;
     if (!state || state.length > 512)
-      return htmlPage(
-        400,
-        "Sign-in failed",
-        "That sign-in link isn't complete.",
-      );
+      return {
+        status: 400,
+        title: "Sign-in failed",
+        message: "That sign-in link isn't complete.",
+      };
     const pending = repo.pendingGet(stateHash(state));
     if (!pending)
-      return htmlPage(
-        400,
-        "Sign-in failed",
-        "That sign-in has expired or was already used. Start again in Settings → Connectors.",
-      );
+      return {
+        status: 400,
+        title: "Sign-in failed",
+        message:
+          "That sign-in has expired or was already used. Start again in Settings → Connectors.",
+      };
     if (pending.user_id !== userId)
-      return htmlPage(
-        403,
-        "Sign-in failed",
-        "That sign-in belongs to a different account.",
-      );
+      return {
+        status: 403,
+        title: "Sign-in failed",
+        message: "That sign-in belongs to a different account.",
+      };
     repo.pendingDelete(pending.state_hash);
     const verifier = readVaultRef(userId, pending.verifier_ref);
     deleteVaultRef(userId, pending.verifier_ref);
-    const abort = (status: number, title: string, line: string) => {
+    const abort = (
+      status: number,
+      title: string,
+      message: string,
+    ): CallbackOutcome => {
       deleteVaultRef(userId, pending.client_secret_ref);
-      return htmlPage(status, title, line);
+      return { status, title, message };
     };
     if (now() > pending.expires_at || verifier === null)
       return abort(
@@ -2182,9 +2386,8 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
         "Sign-in failed",
         "That sign-in has expired. Start again in Settings → Connectors.",
       );
-    if (url.searchParams.get("error") !== null)
+    if (hasError)
       return abort(400, "Sign-in cancelled", "Nothing was connected.");
-    const code = url.searchParams.get("code") ?? "";
     if (!code || code.length > 4096)
       return abort(400, "Sign-in failed", "That sign-in link isn't complete.");
     let clientSecret: string | undefined;
@@ -2209,11 +2412,12 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
       ) {
         const loaded = readVaultRef(userId, existing.oauth_client_secret_ref);
         if (loaded === null)
-          return htmlPage(
-            400,
-            "Sign-in failed",
-            "The saved OAuth client secret is missing. Re-enter it in Settings → Connectors.",
-          );
+          return {
+            status: 400,
+            title: "Sign-in failed",
+            message:
+              "The saved OAuth client secret is missing. Re-enter it in Settings → Connectors.",
+          };
         clientSecret = loaded;
       }
     }
@@ -2257,6 +2461,98 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
         "The sign-in worked, but the server couldn't be saved. Try again.",
       );
     }
+  };
+
+  const callback = async (request: Request): Promise<Response> => {
+    const method = request.method.toUpperCase();
+    let url: URL;
+    try {
+      url = new URL(request.url);
+    } catch {
+      return method === "POST"
+        ? jsonOutcome({
+            status: 400,
+            title: "Sign-in failed",
+            message: "That request couldn't be read.",
+          })
+        : htmlPage(400, "Sign-in failed", "That request couldn't be read.");
+    }
+    if (method === "POST") {
+      if (!vault || !options.sessionUser) {
+        return jsonOutcome({
+          status: 404,
+          title: "Sign-in failed",
+          message: "This Hub doesn't accept sign-ins.",
+        });
+      }
+      if (!callbackOriginAllowed(request, url, options.publicOrigin?.())) {
+        logger.warn("rejected oauth callback from disallowed origin");
+        return jsonOutcome({
+          status: 403,
+          title: "Sign-in failed",
+          message: "Requests must come from this Hub's own page.",
+        });
+      }
+      const contentType = request.headers.get("content-type") ?? "";
+      if (!contentType.toLowerCase().startsWith("application/json")) {
+        return jsonOutcome({
+          status: 400,
+          title: "Sign-in failed",
+          message: "That request couldn't be read.",
+        });
+      }
+      const { sessionCookie } = readSessionCookie(
+        request.headers.get("cookie"),
+      );
+      const userId = sessionCookie ? options.sessionUser(sessionCookie) : null;
+      if (!userId) {
+        return jsonOutcome({
+          status: 401,
+          title: "Sign in first",
+          message:
+            "Sign in to BokyBot in this browser, then click Try again or reload this page.",
+        });
+      }
+      const body = await readCallbackBody(request);
+      if ("error" in body) {
+        return jsonOutcome({
+          status: body.error,
+          title: "Sign-in failed",
+          message: "That request couldn't be read.",
+        });
+      }
+      return jsonOutcome(await completeCallback(userId, body));
+    }
+    if (method !== "GET") {
+      return new Response("method not allowed", {
+        status: 405,
+        headers: { allow: "GET, POST", "cache-control": "no-store" },
+      });
+    }
+    if (!vault || !options.sessionUser)
+      return htmlPage(
+        404,
+        "Sign-in failed",
+        "This Hub doesn't accept sign-ins.",
+      );
+    const { sessionCookie } = readSessionCookie(request.headers.get("cookie"));
+    // Cross-site OAuth redirects (e.g. from accounts.google.com) withhold the
+    // SameSite=Strict session cookie. Serve a same-origin handoff page whose
+    // script POSTs the callback params back to /oauth/callback with the cookie.
+    if (!sessionCookie) return handoffPage();
+    const userId = options.sessionUser(sessionCookie);
+    if (!userId)
+      return htmlPage(
+        401,
+        "Sign in first",
+        "Sign in to BokyBot in this browser, then open the sign-in link again.",
+      );
+    const outcome = await completeCallback(userId, {
+      state: url.searchParams.get("state") ?? "",
+      code: url.searchParams.get("code") ?? "",
+      hasError: url.searchParams.get("error") !== null,
+    });
+    return htmlPage(outcome.status, outcome.title, outcome.message);
   };
 
   const addOrSignIn = async (
@@ -2752,6 +3048,7 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
     addOrSignIn,
     signIn: startSignIn,
     callback,
+    callbackScript: callbackScriptResponse,
     refresh,
     remove,
     setRisk,

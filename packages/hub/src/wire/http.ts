@@ -417,6 +417,8 @@ export function wireRoutes(deps: WireRoutesDeps): (app: HubApp) => void {
       })(app);
     }
     app.get("/oauth/callback", (c) => deps.remoteMcp.callback(c.req.raw));
+    app.post("/oauth/callback", (c) => deps.remoteMcp.callback(c.req.raw));
+    app.get("/oauth/callback.js", () => deps.remoteMcp.callbackScript());
     chatVoiceRoutes({
       sessionUser,
       storage,
