@@ -22,6 +22,8 @@ import {
 import { App } from "../App.tsx";
 import {
   ActiveTasksPill,
+  classifyTaskHealth,
+  dotToneForTaskHealth,
   selectActiveBotTasks,
   summarizeActiveTasksPill,
 } from "./ActiveTasksPill.tsx";
@@ -233,7 +235,9 @@ describe("selectActiveBotTasks & summarizeActiveTasksPill", () => {
       }),
     );
     expect(oneRunning.label).toBe("1 task running");
-    expect(oneRunning.tone).toBe("accent");
+    expect(oneRunning.health).toBe("running");
+    expect(oneRunning.tone).toBe("ok");
+    expect(oneRunning.pulsing).toBe(true);
     expect(oneRunning.needsAttention).toBe(false);
 
     const threeRunning = summarizeActiveTasksPill(
@@ -245,7 +249,9 @@ describe("selectActiveBotTasks & summarizeActiveTasksPill", () => {
       }),
     );
     expect(threeRunning.label).toBe("3 tasks running");
-    expect(threeRunning.tone).toBe("accent");
+    expect(threeRunning.health).toBe("running");
+    expect(threeRunning.tone).toBe("ok");
+    expect(threeRunning.pulsing).toBe(true);
 
     const approvalOne = makeTask({
       id: TaskId.parse("tsk_lbl00004"),
@@ -261,7 +267,9 @@ describe("selectActiveBotTasks & summarizeActiveTasksPill", () => {
       }),
     );
     expect(threeWithOneApproval.label).toBe("3 tasks · 1 needs approval");
+    expect(threeWithOneApproval.health).toBe("idle");
     expect(threeWithOneApproval.tone).toBe("warning");
+    expect(threeWithOneApproval.pulsing).toBe(false);
     expect(threeWithOneApproval.needsAttention).toBe(true);
 
     const approvalTwo = makeTask({
@@ -333,7 +341,9 @@ describe("selectActiveBotTasks & summarizeActiveTasksPill", () => {
       ),
     ).toMatchObject({
       label: "1 task · stalled",
-      tone: "warning",
+      health: "problem",
+      tone: "danger",
+      pulsing: false,
       needsAttention: true,
     });
     expect(
@@ -347,13 +357,396 @@ describe("selectActiveBotTasks & summarizeActiveTasksPill", () => {
       ),
     ).toMatchObject({
       label: "2 tasks · 1 stalled",
-      tone: "warning",
+      health: "problem",
+      tone: "danger",
+      pulsing: false,
       needsAttention: true,
     });
+  });
+
+  test("maps every TaskProgressLiveState to the exact green / yellow / red dot health model", () => {
+    // Green (ok): actively running full steam ahead
+    expect(classifyTaskHealth("running")).toBe("running");
+    expect(dotToneForTaskHealth(classifyTaskHealth("running"))).toBe("ok");
+
+    // Yellow/amber (warning): idle, paused, queued, check-in, approval, waiting on user, scheduled
+    const yellowStates = [
+      "idle",
+      "queued",
+      "waiting_checkin",
+      "waiting_approval",
+      "waiting_person",
+      "scheduled",
+      "cancelled",
+    ] as const;
+    for (const state of yellowStates) {
+      expect(classifyTaskHealth(state)).toBe("idle");
+      expect(dotToneForTaskHealth(classifyTaskHealth(state))).toBe("warning");
+    }
+
+    // Red (danger): failure, stall, error, or not_completed
+    const redStates = ["failed", "stalled", "not_completed"] as const;
+    for (const state of redStates) {
+      expect(classifyTaskHealth(state)).toBe("problem");
+      expect(dotToneForTaskHealth(classifyTaskHealth(state))).toBe("danger");
+    }
+    // Stalled flag always escalates to red even if raw liveState says running
+    expect(classifyTaskHealth("running", true)).toBe("problem");
+    expect(dotToneForTaskHealth(classifyTaskHealth("running", true))).toBe(
+      "danger",
+    );
+  });
+
+  test("enforces strict red > yellow > green precedence and pulsing rules across all task combinations", () => {
+    const runningA = makeTask({
+      id: TaskId.parse("tsk_hlth0001"),
+      conversationId: ConversationId.parse("cnv_hlth0001"),
+      title: "Build container image",
+      lastRunStatus: "running",
+    });
+    const runningB = makeTask({
+      id: TaskId.parse("tsk_hlth0002"),
+      conversationId: ConversationId.parse("cnv_hlth0002"),
+      title: "Run integration suite",
+      lastRunStatus: "running",
+    });
+    const idleTask = makeTask({
+      id: TaskId.parse("tsk_hlth0003"),
+      conversationId: ConversationId.parse("cnv_hlth0003"),
+      title: "Open idle task",
+      lastRunId: undefined,
+      lastRunStatus: "succeeded",
+    });
+    const queuedTask = makeTask({
+      id: TaskId.parse("tsk_hlth0004"),
+      conversationId: ConversationId.parse("cnv_hlth0004"),
+      title: "Queued deploy",
+      queuedAt: NOW - 15_000,
+      queuePosition: 1,
+      lastRunId: undefined,
+      lastRunStatus: undefined,
+    });
+    const checkinTask = makeTask({
+      id: TaskId.parse("tsk_hlth0005"),
+      conversationId: ConversationId.parse("cnv_hlth0005"),
+      title: "Waiting for CI check-in",
+      checkinAt: NOW + 180_000,
+      lastRunId: undefined,
+      lastRunStatus: "succeeded",
+    });
+    const approvalTask = makeTask({
+      id: TaskId.parse("tsk_hlth0006"),
+      conversationId: ConversationId.parse("cnv_hlth0006"),
+      title: "Approve migration",
+      lastRunStatus: "awaiting_approval",
+    });
+    const personTask = makeTask({
+      id: TaskId.parse("tsk_hlth0007"),
+      conversationId: ConversationId.parse("cnv_hlth0007"),
+      title: "Waiting on user secret",
+      progress: {
+        mode: "indeterminate",
+        completedSteps: 0,
+        totalSteps: 0,
+        liveState: "waiting_person",
+        activeDetail: "Waiting for your input",
+        activityCount: 1,
+        startedAt: NOW - 60_000,
+        updatedAt: NOW - 5_000,
+        steps: [],
+      },
+    });
+    const stalledTask = makeTask({
+      id: TaskId.parse("tsk_hlth0008"),
+      conversationId: ConversationId.parse("cnv_hlth0008"),
+      title: "Stalled worker",
+      progress: {
+        mode: "indeterminate",
+        completedSteps: 0,
+        totalSteps: 0,
+        liveState: "stalled",
+        stalled: true,
+        activeDetail: "No recent activity",
+        activityCount: 2,
+        startedAt: NOW - 300_000,
+        updatedAt: NOW - 120_000,
+        steps: [],
+      },
+    });
+    const failedTask = makeTask({
+      id: TaskId.parse("tsk_hlth0009"),
+      conversationId: ConversationId.parse("cnv_hlth0009"),
+      title: "Crashed migration",
+      lastRunStatus: "failed",
+    });
+    const failedProgressTask = makeTask({
+      id: TaskId.parse("tsk_hlth0010"),
+      conversationId: ConversationId.parse("cnv_hlth0010"),
+      title: "Errored sync",
+      progress: {
+        mode: "indeterminate",
+        completedSteps: 0,
+        totalSteps: 0,
+        liveState: "failed",
+        activeDetail: "Run failed",
+        activityCount: 1,
+        startedAt: NOW - 90_000,
+        updatedAt: NOW - 10_000,
+        steps: [],
+      },
+    });
+
+    const summarize = (tasks: readonly Task[]) =>
+      summarizeActiveTasksPill(
+        selectActiveBotTasks({
+          tasks,
+          botId: f.boss.id,
+          currentUserId: f.ids.owner,
+          now: NOW,
+        }),
+      );
+
+    // 1. All running → green (ok) + pulsing
+    expect(summarize([runningA])).toMatchObject({
+      health: "running",
+      tone: "ok",
+      pulsing: true,
+      runningCount: 1,
+      idleCount: 0,
+      problemCount: 0,
+    });
+    expect(summarize([runningA, runningB])).toMatchObject({
+      health: "running",
+      tone: "ok",
+      pulsing: true,
+      runningCount: 2,
+      idleCount: 0,
+      problemCount: 0,
+    });
+
+    // 2. Any idle / queued / check-in / waiting without problems → yellow (warning) + steady
+    for (const waitingTask of [
+      idleTask,
+      queuedTask,
+      checkinTask,
+      approvalTask,
+      personTask,
+    ]) {
+      expect(summarize([waitingTask])).toMatchObject({
+        health: "idle",
+        tone: "warning",
+        pulsing: false,
+        problemCount: 0,
+      });
+      expect(summarize([runningA, waitingTask])).toMatchObject({
+        health: "idle",
+        tone: "warning",
+        pulsing: false,
+        runningCount: 1,
+        idleCount: 1,
+        problemCount: 0,
+      });
+    }
+
+    // 3. Any failed / stalled alongside running and/or idle/waiting → red (danger) + steady
+    for (const problemTask of [stalledTask, failedTask, failedProgressTask]) {
+      expect(summarize([problemTask])).toMatchObject({
+        health: "problem",
+        tone: "danger",
+        pulsing: false,
+        needsAttention: true,
+        problemCount: 1,
+      });
+      expect(summarize([runningA, problemTask])).toMatchObject({
+        health: "problem",
+        tone: "danger",
+        pulsing: false,
+        needsAttention: true,
+      });
+      expect(
+        summarize([runningA, idleTask, queuedTask, approvalTask, problemTask]),
+      ).toMatchObject({
+        health: "problem",
+        tone: "danger",
+        pulsing: false,
+        needsAttention: true,
+      });
+    }
+
+    // Failed label formatting and priority ordering (failed task sorts into tier 0)
+    expect(summarize([failedTask])).toMatchObject({
+      label: "1 task · failed",
+      failedCount: 1,
+    });
+    expect(summarize([runningA, failedTask, failedProgressTask])).toMatchObject(
+      {
+        label: "3 tasks · 2 failed",
+        failedCount: 2,
+        tone: "danger",
+      },
+    );
+    const ordered = selectActiveBotTasks({
+      tasks: [queuedTask, runningA, failedTask],
+      botId: f.boss.id,
+      currentUserId: f.ids.owner,
+      now: NOW,
+    });
+    expect(ordered[0]?.task.id).toBe(failedTask.id);
   });
 });
 
 describe("ActiveTasksPill UI & interaction", () => {
+  test("renders matching green / yellow / red dots, pulse state, and accessible status labels on pill and popover rows", () => {
+    const runningTask = makeTask({
+      id: TaskId.parse("tsk_dot00001"),
+      conversationId: ConversationId.parse("cnv_dot00001"),
+      title: "Compile release",
+      lastRunStatus: "running",
+      updatedAt: NOW - 1_000,
+    });
+    const checkinTask = makeTask({
+      id: TaskId.parse("tsk_dot00002"),
+      conversationId: ConversationId.parse("cnv_dot00002"),
+      title: "Wait for CI check-in",
+      checkinAt: NOW + 120_000,
+      lastRunId: undefined,
+      lastRunStatus: "succeeded",
+      updatedAt: NOW - 2_000,
+    });
+    const queuedTask = makeTask({
+      id: TaskId.parse("tsk_dot00003"),
+      conversationId: ConversationId.parse("cnv_dot00003"),
+      title: "Queued follow-up",
+      queuedAt: NOW - 5_000,
+      queuePosition: 1,
+      lastRunId: undefined,
+      lastRunStatus: undefined,
+      updatedAt: NOW - 3_000,
+    });
+    const failedTask = makeTask({
+      id: TaskId.parse("tsk_dot00004"),
+      conversationId: ConversationId.parse("cnv_dot00004"),
+      title: "Broken deploy",
+      lastRunStatus: "failed",
+      updatedAt: NOW - 4_000,
+    });
+    const stalledTask = makeTask({
+      id: TaskId.parse("tsk_dot00005"),
+      conversationId: ConversationId.parse("cnv_dot00005"),
+      title: "Stalled job",
+      progress: {
+        mode: "indeterminate",
+        completedSteps: 0,
+        totalSteps: 0,
+        liveState: "stalled",
+        stalled: true,
+        activeDetail: "No recent activity",
+        activityCount: 1,
+        startedAt: NOW - 180_000,
+        updatedAt: NOW - 90_000,
+        steps: [],
+      },
+      updatedAt: NOW - 5_000,
+    });
+
+    const select = (tasks: readonly Task[]) =>
+      selectActiveBotTasks({
+        tasks,
+        botId: f.boss.id,
+        currentUserId: f.ids.owner,
+        now: NOW,
+      });
+
+    // Green state: all tasks running → pulsing green dot
+    const view = rtl.render(
+      <ActiveTasksPill items={select([runningTask])} clock={() => NOW} />,
+    );
+    const q = rtl.within(view.container);
+    const greenPill = q.getByTestId("active-tasks-pill");
+    const greenDot = q.getByTestId("active-tasks-pill-dot");
+    expect(greenPill.getAttribute("data-health")).toBe("running");
+    expect(greenPill.getAttribute("data-tone")).toBe("ok");
+    expect(greenPill.getAttribute("aria-label")).toContain("actively running");
+    expect(greenDot.getAttribute("data-tone")).toBe("ok");
+    expect(greenDot.getAttribute("data-pulsing")).toBe("true");
+    expect(greenDot.querySelector('[data-dot-ring="true"]')).not.toBeNull();
+    expect(
+      greenDot.querySelector('[data-dot-core="true"]')?.className,
+    ).toContain("bg-ok");
+    expect(greenPill.querySelectorAll("svg")).toHaveLength(0);
+
+    // Yellow state: running + waiting_checkin + queued → steady amber pill dot;
+    // popover rows show green (pulsing) for running and amber (steady) for check-in & queued.
+    view.rerender(
+      <ActiveTasksPill
+        items={select([runningTask, checkinTask, queuedTask])}
+        clock={() => NOW}
+      />,
+    );
+    const yellowPill = q.getByTestId("active-tasks-pill");
+    const yellowDot = q.getByTestId("active-tasks-pill-dot");
+    expect(yellowPill.getAttribute("data-health")).toBe("idle");
+    expect(yellowPill.getAttribute("data-tone")).toBe("warning");
+    expect(yellowPill.getAttribute("aria-label")).toContain(
+      "some idle or waiting",
+    );
+    expect(yellowDot.getAttribute("data-tone")).toBe("warning");
+    expect(yellowDot.getAttribute("data-pulsing")).toBe("false");
+    expect(yellowDot.querySelector('[data-dot-ring="true"]')).toBeNull();
+    expect(
+      yellowDot.querySelector('[data-dot-core="true"]')?.className,
+    ).toContain("bg-warning");
+
+    rtl.fireEvent.click(yellowPill);
+    const runRowDot = q.getByTestId(`active-task-row-dot-${runningTask.id}`);
+    const checkinRowDot = q.getByTestId(
+      `active-task-row-dot-${checkinTask.id}`,
+    );
+    const queuedRowDot = q.getByTestId(`active-task-row-dot-${queuedTask.id}`);
+    expect(runRowDot.getAttribute("data-tone")).toBe("ok");
+    expect(runRowDot.getAttribute("data-pulsing")).toBe("true");
+    expect(checkinRowDot.getAttribute("data-tone")).toBe("warning");
+    expect(checkinRowDot.getAttribute("data-pulsing")).toBe("false");
+    expect(queuedRowDot.getAttribute("data-tone")).toBe("warning");
+    expect(queuedRowDot.getAttribute("data-pulsing")).toBe("false");
+
+    // Red state: mix including failed + stalled → steady red pill dot + danger styling;
+    // popover rows use red for failed/stalled, yellow for check-in, green for running.
+    view.rerender(
+      <ActiveTasksPill
+        items={select([runningTask, checkinTask, stalledTask, failedTask])}
+        clock={() => NOW}
+      />,
+    );
+    const redPill = q.getByTestId("active-tasks-pill");
+    const redDot = q.getByTestId("active-tasks-pill-dot");
+    expect(redPill.getAttribute("data-health")).toBe("problem");
+    expect(redPill.getAttribute("data-tone")).toBe("danger");
+    expect(redPill.getAttribute("aria-label")).toContain("problem detected");
+    expect(redPill.className).toContain("border-danger/50");
+    expect(redDot.getAttribute("data-tone")).toBe("danger");
+    expect(redDot.getAttribute("data-pulsing")).toBe("false");
+    expect(redDot.querySelector('[data-dot-ring="true"]')).toBeNull();
+    expect(redDot.querySelector('[data-dot-core="true"]')?.className).toContain(
+      "bg-danger",
+    );
+
+    const failedRowDot = q.getByTestId(`active-task-row-dot-${failedTask.id}`);
+    const stalledRowDot = q.getByTestId(
+      `active-task-row-dot-${stalledTask.id}`,
+    );
+    expect(failedRowDot.getAttribute("data-tone")).toBe("danger");
+    expect(failedRowDot.getAttribute("data-pulsing")).toBe("false");
+    expect(stalledRowDot.getAttribute("data-tone")).toBe("danger");
+    expect(stalledRowDot.getAttribute("data-pulsing")).toBe("false");
+    expect(
+      q.getByTestId(`active-task-row-${failedTask.id}`).textContent,
+    ).toContain("Failed");
+    expect(
+      q.getByTestId(`active-task-row-${stalledTask.id}`).textContent,
+    ).toContain("Stalled");
+  });
+
   test("renders nothing when 0 active tasks", () => {
     const view = rtl.render(<ActiveTasksPill items={[]} clock={() => NOW} />);
     expect(view.container.innerHTML).toBe("");

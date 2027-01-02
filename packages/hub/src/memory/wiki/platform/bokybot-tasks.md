@@ -207,9 +207,13 @@ Tasks stream live progress bars to the **Tasks** UI, task list summaries, and th
   to run a command") and never expose raw shell commands, file paths, or environment variables.
 - **In-chat active tasks pill:** While chatting with a bot in its main or topical chats, a
   compact pill right above the composer shows how many owner-owned background tasks that bot
-  currently has active (highlighting approval, input, or stall attention in warm amber).
-  Hovering on desktop or tapping on mobile expands the live progress list with zero extra
-  polling, and clicking any row opens that exact task in **Tasks** (see [[bokybot-chat]]).
+  currently has active. Its live status dot (and each row dot inside the expanded popover)
+  reflects live health at a glance with **red > yellow > green** precedence: pulsing **green**
+  when all tasks are actively running, steady **yellow/amber** when no task has a problem and
+  at least one is idle, queued, waiting for check-in, or waiting for approval/input, and
+  steady **red** whenever any task is stalled, failed, or errored. Hovering on desktop or
+  tapping on mobile expands the live progress list with zero extra polling, and clicking any
+  row opens that exact task in **Tasks** (see [[bokybot-chat]]).
 - **Sidebar avatar task count badge:** Each bot avatar in the sidebar displays a matching
   live count in its top-left corner whenever that bot has active background tasks owned by
   you (hidden at 0, switching to warm amber when any task needs attention). Clicking or

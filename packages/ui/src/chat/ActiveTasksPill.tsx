@@ -119,7 +119,10 @@ function toList<T>(
 }
 
 function priorityTier(item: ActiveBotTaskItem): number {
+  if (item.display.stalled) return 0;
   switch (item.display.liveState) {
+    case "failed":
+    case "not_completed":
     case "waiting_approval":
     case "waiting_person":
     case "stalled":
@@ -344,15 +347,79 @@ export function botTaskBadgeLabel(
   return `${badge.count} ${noun}${scope}${attention} — view active tasks`;
 }
 
+export type ActiveTaskHealth = "running" | "idle" | "problem";
+export type ActiveTaskDotTone = Extract<
+  ProgressBarTone,
+  "ok" | "warning" | "danger"
+>;
+
+/**
+ * Maps one task's live state onto the 3-color live health model shared by the
+ * composer pill and every row inside its popover:
+ * - `"problem"` (red / `"danger"`): failed, stalled, or not completed
+ * - `"idle"` (yellow-amber / `"warning"`): idle, queued, waiting on check-in /
+ *   approval / user input, scheduled, or cancelled
+ * - `"running"` (green / `"ok"`): actively running full steam ahead
+ */
+export function classifyTaskHealth(
+  liveState: TaskProgressLiveState,
+  stalled = false,
+): ActiveTaskHealth {
+  if (stalled) return "problem";
+  switch (liveState) {
+    case "failed":
+    case "stalled":
+    case "not_completed":
+      return "problem";
+    case "running":
+      return "running";
+    case "idle":
+    case "queued":
+    case "waiting_checkin":
+    case "waiting_approval":
+    case "waiting_person":
+    case "scheduled":
+    case "cancelled":
+    case "completed":
+      return "idle";
+  }
+}
+
+export function dotToneForTaskHealth(
+  health: ActiveTaskHealth,
+): ActiveTaskDotTone {
+  switch (health) {
+    case "problem":
+      return "danger";
+    case "idle":
+      return "warning";
+    case "running":
+      return "ok";
+  }
+}
+
+export function activeTaskItemHealth(
+  item: ActiveBotTaskItem,
+): ActiveTaskHealth {
+  return classifyTaskHealth(item.display.liveState, item.display.stalled);
+}
+
 export interface ActiveTasksPillSummary {
   readonly total: number;
   readonly approvalCount: number;
   readonly personCount: number;
   readonly stalledCount: number;
+  readonly failedCount: number;
+  readonly problemCount: number;
+  readonly idleCount: number;
+  readonly runningCount: number;
   readonly needsAttention: boolean;
-  readonly tone: ProgressBarTone;
+  readonly health: ActiveTaskHealth;
+  readonly tone: ActiveTaskDotTone;
   readonly pulsing: boolean;
   readonly label: string;
+  readonly statusLabel: string;
+  readonly ariaLabel: string;
 }
 
 export function summarizeActiveTasksPill(
@@ -362,32 +429,55 @@ export function summarizeActiveTasksPill(
   let approvalCount = 0;
   let personCount = 0;
   let stalledCount = 0;
+  let failedCount = 0;
+  let problemCount = 0;
+  let idleCount = 0;
   let runningCount = 0;
 
   for (const item of items) {
-    switch (item.display.liveState) {
-      case "waiting_approval":
-        approvalCount++;
-        break;
-      case "waiting_person":
-        personCount++;
-        break;
-      case "stalled":
-        stalledCount++;
-        break;
-      case "running":
-        runningCount++;
-        break;
-      default:
-        break;
+    const itemHealth = activeTaskItemHealth(item);
+    if (itemHealth === "problem") {
+      problemCount++;
+    } else if (itemHealth === "running") {
+      runningCount++;
+    } else {
+      idleCount++;
+    }
+
+    if (item.display.liveState === "waiting_approval") {
+      approvalCount++;
+    } else if (item.display.liveState === "waiting_person") {
+      personCount++;
+    } else if (item.display.liveState === "stalled" || item.display.stalled) {
+      stalledCount++;
+    } else if (
+      item.display.liveState === "failed" ||
+      item.display.liveState === "not_completed"
+    ) {
+      failedCount++;
     }
   }
 
-  const needsAttention = approvalCount + personCount + stalledCount > 0;
+  // Strict precedence: red (problem) > yellow (idle/waiting) > green (all running).
+  const health: ActiveTaskHealth =
+    problemCount > 0
+      ? "problem"
+      : total > 0 && runningCount === total
+        ? "running"
+        : "idle";
+  const tone = dotToneForTaskHealth(health);
+  const pulsing = health === "running";
+  const needsAttention =
+    approvalCount + personCount + stalledCount + failedCount > 0;
   const noun = total === 1 ? "task" : "tasks";
 
   let label: string;
-  if (approvalCount > 0) {
+  if (failedCount > 0) {
+    label =
+      total === 1
+        ? "1 task · failed"
+        : `${total} tasks · ${failedCount} failed`;
+  } else if (approvalCount > 0) {
     label =
       total === 1
         ? "1 task · needs approval"
@@ -406,23 +496,71 @@ export function summarizeActiveTasksPill(
     label = `${total} ${noun} running`;
   }
 
+  const statusLabel =
+    health === "problem"
+      ? "problem detected"
+      : health === "running"
+        ? total === 1
+          ? "actively running"
+          : "all actively running"
+        : runningCount > 0
+          ? "some idle or waiting"
+          : "idle or waiting";
+
   return {
     total,
     approvalCount,
     personCount,
     stalledCount,
+    failedCount,
+    problemCount,
+    idleCount,
+    runningCount,
     needsAttention,
-    tone: needsAttention ? "warning" : "accent",
-    pulsing: runningCount > 0 || needsAttention || total > 0,
+    health,
+    tone,
+    pulsing,
     label,
+    statusLabel,
+    ariaLabel: `${label} — ${statusLabel}`,
   };
+}
+
+function pillSurfaceClass(summary: ActiveTasksPillSummary): string {
+  if (summary.health === "problem") {
+    return "border-danger/50 bg-danger/10 text-fg hover:border-danger/70 hover:bg-danger/15";
+  }
+  if (summary.needsAttention) {
+    return "border-warning/50 bg-warning/10 text-fg hover:border-warning/70 hover:bg-warning/15";
+  }
+  if (summary.health === "idle") {
+    return "border-border bg-surface-2/85 text-fg hover:border-warning/50 hover:bg-surface-2";
+  }
+  return "border-border bg-surface-2/85 text-fg hover:border-ok/45 hover:bg-surface-2";
 }
 
 function rowBadge(
   liveState: TaskProgressLiveState,
   task: Task,
+  stalled = false,
 ): { text: string; className: string } | undefined {
+  if (stalled || liveState === "stalled") {
+    return {
+      text: "Stalled",
+      className: "bg-danger/15 text-danger",
+    };
+  }
   switch (liveState) {
+    case "failed":
+      return {
+        text: "Failed",
+        className: "bg-danger/15 text-danger",
+      };
+    case "not_completed":
+      return {
+        text: "Not completed",
+        className: "bg-danger/15 text-danger",
+      };
     case "waiting_approval":
       return {
         text: "Needs approval",
@@ -431,11 +569,6 @@ function rowBadge(
     case "waiting_person":
       return {
         text: "Waiting on you",
-        className: "bg-warning/15 text-warning",
-      };
-    case "stalled":
-      return {
-        text: "Stalled",
         className: "bg-warning/15 text-warning",
       };
     case "queued":
@@ -449,7 +582,22 @@ function rowBadge(
     case "waiting_checkin":
       return {
         text: "Check-in",
-        className: "bg-surface-2 text-muted",
+        className: "bg-warning/15 text-warning",
+      };
+    case "scheduled":
+      return {
+        text: "Scheduled",
+        className: "bg-warning/15 text-warning",
+      };
+    case "idle":
+      return {
+        text: "Idle",
+        className: "bg-warning/15 text-warning",
+      };
+    case "cancelled":
+      return {
+        text: "Cancelled",
+        className: "bg-warning/15 text-warning",
       };
     default:
       return undefined;
@@ -668,7 +816,14 @@ export function ActiveTasksPopoverPanel({
       >
         {items.map((item) => {
           const title = visible(item.task.title);
-          const badge = rowBadge(item.display.liveState, item.task);
+          const rowHealth = activeTaskItemHealth(item);
+          const rowTone = dotToneForTaskHealth(rowHealth);
+          const rowPulsing = rowHealth === "running";
+          const badge = rowBadge(
+            item.display.liveState,
+            item.task,
+            item.display.stalled,
+          );
           const progressText =
             item.display.mode === "determinate" && item.display.percent !== null
               ? `${item.display.percent}%`
@@ -688,15 +843,18 @@ export function ActiveTasksPopoverPanel({
                 type="button"
                 data-active-task-row="true"
                 data-testid={`active-task-row-${item.task.id}`}
+                data-health={rowHealth}
+                data-tone={rowTone}
                 aria-label={rowAriaLabel}
                 onClick={() => onSelectTask(item.task.id)}
                 className={TASK_ROW_BUTTON_CLASS}
               >
                 <div className="flex w-full min-w-0 items-center gap-2">
                   <ProgressLiveDot
-                    tone={item.display.tone}
-                    pulsing={item.display.moving}
+                    tone={rowTone}
+                    pulsing={rowPulsing}
                     size="sm"
+                    testId={`active-task-row-dot-${item.task.id}`}
                   />
                   <span
                     dir="auto"
@@ -1138,20 +1296,20 @@ export function ActiveTasksPill({
           ref={triggerRef}
           type="button"
           data-testid="active-tasks-pill"
+          data-health={summary.health}
+          data-tone={summary.tone}
           data-attention={summary.needsAttention ? "true" : "false"}
+          aria-label={summary.ariaLabel}
           aria-expanded={open}
           aria-controls={open ? listId : undefined}
           onClick={handleTriggerClick}
-          className={`${PILL_BUTTON_BASE_CLASS} ${
-            summary.needsAttention
-              ? "border-warning/50 bg-warning/10 text-fg hover:border-warning/70 hover:bg-warning/15"
-              : "border-border bg-surface-2/85 text-fg hover:border-accent/45 hover:bg-surface-2"
-          }`}
+          className={`${PILL_BUTTON_BASE_CLASS} ${pillSurfaceClass(summary)}`}
         >
           <ProgressLiveDot
             tone={summary.tone}
             pulsing={summary.pulsing}
             size="sm"
+            testId="active-tasks-pill-dot"
           />
           <span className="min-w-0 truncate tabular-nums">{summary.label}</span>
           <span

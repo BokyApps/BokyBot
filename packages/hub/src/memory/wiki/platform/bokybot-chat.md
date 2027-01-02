@@ -44,13 +44,17 @@ conversations into clear thread types so long or automated work never clutters d
   [[bokybot-tasks]]).
 - **Active background tasks pill above the composer:** Whenever the currently open bot has
   one or more active background tasks owned by you (running, queued, waiting on approval or
-  input, waiting for check-in, or stalled — excluding settled and far-future scheduled
-  tasks), a compact pulsing pill appears right above the chat composer (for example,
-  `3 tasks running` or `3 tasks · 1 needs approval`). Hovering on desktop or tapping on
-  mobile/keyboard expands a live task list with each task's shared progress bar updated over
-  SSE, and clicking any task jumps straight to that task in the **Tasks** tab. Shared-bot
-  members never see another user's background tasks, and pressing Escape closes the popover
-  without stopping an active chat reply.
+  input, waiting for check-in, idle, stalled, or failed — excluding settled and far-future
+  scheduled tasks), a compact status pill appears right above the chat composer (for example,
+  `3 tasks running` or `3 tasks · 1 needs approval`). Its status dot — and each individual
+  row dot inside its popover — shows live task health with **red > yellow > green**
+  precedence: pulsing **green** when all tasks are actively running, steady **yellow/amber**
+  when at least one task is idle, queued, or waiting with no failures, and steady **red** if
+  any task is stalled or failed. Hovering on desktop or tapping on mobile/keyboard expands a
+  live task list with each task's shared progress bar updated over SSE, and clicking any task
+  jumps straight to that task in the **Tasks** tab. Shared-bot members never see another
+  user's background tasks, and pressing Escape closes the popover without stopping an active
+  chat reply.
 - **Sidebar bot avatar running-tasks badge:** Every bot avatar in the sidebar (expanded
   list, collapsed desktop icon rail, and mobile chats list/drawer) shows a compact numeric
   badge in its top-left corner whenever that bot has one or more active background tasks

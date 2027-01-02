@@ -51,24 +51,31 @@ export function ProgressLiveDot({
   tone = "accent",
   pulsing = true,
   size = "md",
+  testId,
 }: {
   tone?: ProgressBarTone;
   pulsing?: boolean;
   size?: "sm" | "md";
+  testId?: string | undefined;
 }) {
   const outer = size === "sm" ? "size-2.5" : "size-3";
   const inner = size === "sm" ? "size-1.5" : "size-2";
   return (
     <span
       aria-hidden="true"
+      data-testid={testId}
+      data-tone={tone}
+      data-pulsing={pulsing ? "true" : "false"}
       className={`relative flex ${outer} shrink-0 items-center justify-center`}
     >
       {pulsing ? (
         <span
+          data-dot-ring="true"
           className={`update-progress-dot-ring update-progress-dot-ring-active absolute inset-0 rounded-full ${TONE_RING_CLASS[tone]}`}
         />
       ) : null}
       <span
+        data-dot-core="true"
         className={`relative ${inner} rounded-full ${TONE_FILL_CLASS[tone]}`}
       />
     </span>
