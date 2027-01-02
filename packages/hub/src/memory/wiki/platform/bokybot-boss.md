@@ -1,7 +1,7 @@
 ---
 title: "Boss, the primary bot"
 summary: "What makes Boss special, what it may change, and why other bots send settings requests to it"
-updated: "2026-11-13"
+updated: "2027-01-02"
 sources: []
 ---
 # Boss, the primary bot
@@ -30,10 +30,12 @@ Hub, not the name. Two bots may share a name, and a bot merely called "Boss" gai
 - **Change BokyBot's settings for the owner.** On the Hub owner's account, Boss reads the
   settings with `read_settings` and changes them with `change_setting` or `change_power`:
   brains (turn one on or off, the Approval brain), bots' tools, devices, sandbox and sharing,
-  providers (rename, turn on or off, remove), device policies, the approval mode, routines,
-  budgets, MCP servers and the other Hub settings. Ask, for example, "remove
-  OpenCode as a usable brain". The tools run inside the Hub, so Boss's own sandbox doesn't
-  matter. Members do not manage bots or Hub settings.
+  providers (rename, turn on or off, remove), device policies, the approval mode, routines
+  for any of the owner's bots (and `routines` with `bot`/`botId`), budgets, MCP servers and
+  the other Hub settings. Ask, for example, "remove OpenCode as a usable brain". The tools
+  run inside the Hub, so Boss's own sandbox doesn't matter. Members do not manage bots or Hub
+  settings. Any bot can still create, list, update/pause, run, and delete its own routines
+  directly with `routines` without asking Boss.
 - **Keep working on your devices.** Boss has the general tools, and can delegate to Coder,
   Researcher, SysAdmin or a bot you made.
 
@@ -56,7 +58,9 @@ Hub, not the name. Two bots may share a name, and a bot merely called "Boss" gai
 Every bot's instructions name the primary bot from storage. A non-primary bot asked to change
 BokyBot's settings answers that **only Boss** (or whatever the primary bot is called) can do
 that, and tells you to ask it. It does not pretend it made the change. The name is read fresh
-for each run, so renaming Boss updates what the other bots say without a restart.
+for each run, so renaming Boss updates what the other bots say without a restart. Any owned
+bot can still set up and manage its **own** recurring routines directly with `routines`
+(strictly scoped to itself); only managing another bot's routines requires Boss.
 
 ## For a bot reading this
 

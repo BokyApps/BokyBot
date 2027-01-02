@@ -468,6 +468,9 @@ describe("SEC H-30: a routine run never raises an approval card", () => {
       reply({ text: "I couldn't wipe it." }),
     ]);
     h.storage.users.update(h.sarel.user.id, { approvalMode: "paranoid" });
+    h.storage.bots.update(h.sarel.user.id, h.sarel.bot.id, {
+      sandbox: { mode: "host" },
+    });
     h.storage.devices.update(h.sarel.user.id, h.sarel.device.id, {
       policy: {
         read: "auto",
@@ -514,6 +517,9 @@ describe("SEC H-30: a routine run never raises an approval card", () => {
     ];
     // Control: in Auto, the same turn in a user's own run is judged by Boss, and allowed.
     const user = setup(script);
+    user.storage.bots.update(user.sarel.user.id, user.sarel.bot.id, {
+      sandbox: { mode: "host" },
+    });
     const sent = await user.agent.send(user.sarel.user.id, {
       conversationId: user.sarel.conversation.id,
       text: "read and touch",
@@ -527,6 +533,9 @@ describe("SEC H-30: a routine run never raises an approval card", () => {
 
     const h = setup(script);
     h.storage.users.update(h.sarel.user.id, { approvalMode: "paranoid" });
+    h.storage.bots.update(h.sarel.user.id, h.sarel.bot.id, {
+      sandbox: { mode: "host" },
+    });
     h.storage.devices.update(h.sarel.user.id, h.sarel.device.id, {
       policy: {
         read: "auto",
@@ -878,24 +887,32 @@ describe("SEC H-30: nothing plants a routine (G4)", () => {
     ).toBe("succeeded");
     manageHub.approvals.close();
 
-    // 3. A bot WITHOUT "routines" permission is still strictly blocked from calling it.
-    const unpermitted = setup([
-      reply({ toolCalls: [plant] }),
-      reply({ text: "blocked" }),
-    ]);
-    unpermitted.storage.bots.update(
-      unpermitted.sarel.user.id,
-      unpermitted.sarel.bot.id,
-      { tools: ["read_web"] },
+    // 3. A guest on a shared bot (even completely untainted!) is strictly blocked from calling routines.
+    const untaintedShared = setup(
+      [reply({ toolCalls: [plant] }), reply({ text: "blocked" })],
+      { onApproval: () => "approve" },
     );
-    const blockedRun = await unpermitted.agent.send(unpermitted.sarel.user.id, {
-      conversationId: unpermitted.sarel.conversation.id,
-      text: "schedule a routine anyway",
-    });
+    untaintedShared.storage.bots.update(
+      untaintedShared.sarel.user.id,
+      untaintedShared.sarel.bot.id,
+      { visibility: "shared", sharedWith: [untaintedShared.anna.user.id] },
+    );
+    const blockedRun = await untaintedShared.agent.send(
+      untaintedShared.anna.user.id,
+      {
+        botId: untaintedShared.sarel.bot.id,
+        text: "schedule a routine on this shared bot",
+      },
+    );
     await blockedRun.done;
-    expect(unpermitted.routines.repo.count(unpermitted.sarel.user.id)).toBe(0);
-    expect(unpermitted.requestedApprovals).toHaveLength(0);
-    unpermitted.approvals.close();
+    expect(
+      untaintedShared.routines.repo.count(untaintedShared.anna.user.id),
+    ).toBe(0);
+    expect(
+      untaintedShared.routines.repo.count(untaintedShared.sarel.user.id),
+    ).toBe(0);
+    expect(untaintedShared.requestedApprovals).toHaveLength(0);
+    untaintedShared.approvals.close();
   });
 
   test("a routine's own run can't create, change or delete routines", async () => {
@@ -1033,6 +1050,266 @@ describe("SEC H-30: routines are their user's alone", () => {
         }),
       ).toThrow("every 5 minutes");
     }
+    h.approvals.close();
+  });
+});
+
+describe("SEC H-30: self-scoped routines for any bot and cross-bot/cross-user isolation", () => {
+  test("a non-Boss bot without stored routines permission can manage its own routines, respects Paranoid even when sandboxed, and fails closed on other bots", async () => {
+    let createdId = "";
+    const h = setup(
+      [
+        // Turn 1: Coder creates its own routine (Paranoid mode asks human even though Coder is sandboxed!).
+        reply({
+          toolCalls: [
+            {
+              name: "routines",
+              args: {
+                action: "create",
+                title: "Daily build check",
+                prompt: "Check CI status",
+                cron: "0 8 * * *",
+                timezone: "UTC",
+              },
+            },
+          ],
+        }),
+        reply({ text: "Created." }),
+        // Turn 2: Coder lists its own routines (read: no approval card) and pauses it (write: asks in Paranoid).
+        reply({ toolCalls: [{ name: "routines", args: { action: "list" } }] }),
+        () =>
+          reply({
+            toolCalls: [
+              {
+                name: "routines",
+                args: {
+                  action: "update",
+                  routineId: createdId,
+                  enabled: false,
+                },
+              },
+            ],
+          }),
+        reply({ text: "Paused." }),
+        // Turn 3: Coder tries to target Boss by name and Boss's routine by ID -> both fail closed with zero approval cards!
+        reply({
+          toolCalls: [
+            {
+              name: "routines",
+              args: {
+                action: "create",
+                bot: "Boss",
+                title: "Cross-bot hijack",
+                prompt: "Should fail",
+                cron: "0 9 * * *",
+                timezone: "UTC",
+              },
+            },
+          ],
+        }),
+        () =>
+          reply({
+            toolCalls: [
+              {
+                name: "routines",
+                args: {
+                  action: "delete",
+                  routineId: bossRoutine.id,
+                },
+              },
+            ],
+          }),
+        reply({ text: "Blocked." }),
+        // Turn 4: Coder deletes its own routine.
+        () =>
+          reply({
+            toolCalls: [
+              {
+                name: "routines",
+                args: { action: "delete", routineId: createdId },
+              },
+            ],
+          }),
+        reply({ text: "Deleted." }),
+      ],
+      { onApproval: () => "approve" },
+    );
+    h.storage.users.update(h.sarel.user.id, { approvalMode: "paranoid" });
+    const boss = h.storage.bots.create(h.sarel.user.id, {
+      id: "bot_bosssec0001" as never,
+      name: "Boss",
+      primary: true,
+      avatar: "preset:boss",
+      instructions: "Manage BokyBot.",
+      allowedDevices: "all",
+      createdAt: START,
+      updatedAt: START,
+    });
+    const coder = h.storage.bots.create(h.sarel.user.id, {
+      id: "bot_codersec001" as never,
+      name: "Coder",
+      avatar: "preset:coder",
+      instructions: "Write code.",
+      // Stored tool list deliberately omits "routines" to prove existing bots get it automatically.
+      tools: ["read_web"],
+      allowedDevices: "all",
+      sandbox: { mode: "sandboxed" },
+      createdAt: START,
+      updatedAt: START,
+    });
+    const { routine: bossRoutine } = h.call(h.sarel.user.id, "routine.create", {
+      botId: boss.id,
+      title: "Boss secret schedule",
+      prompt: "Boss private prompt",
+      cron: "0 7 * * *",
+      timezone: "UTC",
+    });
+
+    const t1 = await h.agent.send(h.sarel.user.id, {
+      botId: coder.id,
+      text: "Check CI every morning at 8 UTC",
+    });
+    await t1.done;
+    const coderRoutines = h.routines.repo
+      .list(h.sarel.user.id)
+      .filter((r) => r.botId === coder.id);
+    expect(coderRoutines).toHaveLength(1);
+    createdId = coderRoutines[0]?.id ?? "";
+    // Paranoid mode asked human for Coder's create even though Coder is sandboxed!
+    expect(h.requestedApprovals).toHaveLength(1);
+    expect(h.requestedApprovals[0]?.tool).toBe("routines");
+
+    const t2 = await h.agent.send(h.sarel.user.id, {
+      conversationId: t1.conversationId,
+      text: "List and pause it",
+    });
+    await t2.done;
+    expect(
+      h.routines.repo.get(h.sarel.user.id, createdId as never)?.enabled,
+    ).toBe(false);
+    // List asked nothing; pause asked once (total 2).
+    expect(h.requestedApprovals).toHaveLength(2);
+
+    const t3 = await h.agent.send(h.sarel.user.id, {
+      conversationId: t1.conversationId,
+      text: "Touch Boss's routines",
+    });
+    await t3.done;
+    // Zero approval cards raised for cross-bot attempts, and Boss's routine is untouched.
+    expect(h.requestedApprovals).toHaveLength(2);
+    expect(h.routines.repo.get(h.sarel.user.id, bossRoutine.id)?.title).toBe(
+      "Boss secret schedule",
+    );
+    expect(
+      h.routines.repo.list(h.sarel.user.id).filter((r) => r.botId === boss.id),
+    ).toHaveLength(1);
+
+    const t4 = await h.agent.send(h.sarel.user.id, {
+      conversationId: t1.conversationId,
+      text: "Delete my routine",
+    });
+    await t4.done;
+    expect(h.requestedApprovals).toHaveLength(3);
+    expect(h.routines.repo.get(h.sarel.user.id, createdId as never)).toBeNull();
+    await h.agent.close();
+    h.approvals.close();
+  });
+
+  test("Boss retains cross-bot routine management with explicit approval on cross-bot creation, and members stay strictly isolated to their own account", async () => {
+    const h = setup(
+      [
+        // Turn 1: Boss creates a routine for Coder -> pops mandatory human approval card.
+        reply({
+          toolCalls: [
+            {
+              name: "routines",
+              args: {
+                action: "create",
+                bot: "Coder",
+                title: "Boss scheduled for Coder",
+                prompt: "Run nightly tests",
+                cron: "0 1 * * *",
+                timezone: "UTC",
+              },
+            },
+          ],
+        }),
+        reply({ text: "Scheduled for Coder." }),
+        // Turn 2: Member Anna's own bot creates a routine for Anna, and tries to target Sarel's Coder -> blocked.
+        reply({
+          toolCalls: [
+            {
+              name: "routines",
+              args: {
+                action: "create",
+                title: "Anna own check",
+                prompt: "Check Anna notes",
+                cron: "0 10 * * *",
+                timezone: "UTC",
+              },
+            },
+          ],
+        }),
+        reply({
+          toolCalls: [
+            {
+              name: "routines",
+              args: {
+                action: "list",
+                botId: "bot_coderboss01",
+              },
+            },
+          ],
+        }),
+        reply({ text: "Done." }),
+      ],
+      { onApproval: () => "approve" },
+    );
+    const boss = h.storage.bots.create(h.sarel.user.id, {
+      id: "bot_bosscross01" as never,
+      name: "Boss",
+      primary: true,
+      avatar: "preset:boss",
+      instructions: "Manage BokyBot.",
+      tools: ["read_web"],
+      allowedDevices: "all",
+      createdAt: START,
+      updatedAt: START,
+    });
+    const coder = h.storage.bots.create(h.sarel.user.id, {
+      id: "bot_coderboss01" as never,
+      name: "Coder",
+      avatar: "preset:coder",
+      instructions: "Write code.",
+      tools: ["read_web"],
+      allowedDevices: "all",
+      createdAt: START,
+      updatedAt: START,
+    });
+
+    const bossTurn = await h.agent.send(h.sarel.user.id, {
+      botId: boss.id,
+      text: "Set up a nightly routine for Coder",
+    });
+    await bossTurn.done;
+    expect(h.requestedApprovals).toHaveLength(1);
+    expect(h.requestedApprovals[0]?.summary).toContain(
+      'Create routine "Boss scheduled for Coder" for Coder',
+    );
+    expect(
+      h.routines.repo.list(h.sarel.user.id).filter((r) => r.botId === coder.id),
+    ).toHaveLength(1);
+
+    const annaTurn = await h.agent.send(h.anna.user.id, {
+      conversationId: h.anna.conversation.id,
+      text: "Set up my own routine and check Sarel's Coder",
+    });
+    await annaTurn.done;
+    expect(h.routines.repo.list(h.anna.user.id)).toHaveLength(1);
+    expect(h.routines.repo.list(h.anna.user.id)[0]?.botId).toBe(h.anna.bot.id);
+    // Sarel's routine list is completely unaffected by Anna.
+    expect(h.routines.repo.list(h.sarel.user.id)).toHaveLength(1);
+    await h.agent.close();
     h.approvals.close();
   });
 });

@@ -5,9 +5,11 @@ import {
   seedTenant,
   T0,
 } from "../../../testing/storage/testing.ts";
+import { featureTool } from "../../features.ts";
 import { silentLogger } from "../../log.ts";
 import { createProjectService } from "../../projects/service.ts";
 import { createProjectTools } from "../../projects/tools.ts";
+import { createRoutines } from "../../routines/index.ts";
 import { createEventStream } from "../../stream/event-stream.ts";
 import { createToolCatalogue, prepareRunTools } from "./tools.ts";
 import type { AgentLoopOptions } from "./types.ts";
@@ -380,6 +382,141 @@ describe("prepareRunTools task ownership auto-offering", () => {
     );
 
     await projects.close();
+    storage.close();
+  });
+
+  test("auto-offers self-scoped routines to any owned bot while withholding on routine, unattended, delegated, external, shared-bot, and feature-off runs", async () => {
+    const storage = memoryStorage(() => T0);
+    const owner = seedTenant(storage, "Owner", "owner");
+    const member = seedTenant(storage, "Member", "member");
+    const stream = createEventStream({ storage, logger: silentLogger });
+    let routinesEnabled = true;
+    const routines = createRoutines({
+      storage,
+      stream,
+      send: async () => {
+        throw new Error("not used");
+      },
+      cancel: () => false,
+      active: () => routinesEnabled,
+      logger: silentLogger,
+      now: () => T0,
+    });
+    const options: AgentLoopOptions = {
+      storage,
+      stream,
+      router: {
+        call: async () => {
+          throw new Error("not used");
+        },
+      },
+      devices: () => ({
+        handles: [],
+        online: [],
+        prompt: () => "",
+        resolve: () => null,
+      }),
+      provider: () => null,
+      tools: [],
+      hubTools: [featureTool(routines.tool, "routines", () => routinesEnabled)],
+      authorize: () => ({ decision: "allow" }),
+      logger: silentLogger,
+    };
+    const tools = createToolCatalogue(options, []);
+
+    // Non-Boss bot whose stored tool list omits "routines" still receives self-scoped routines.
+    const coder = storage.bots.create(owner.user.id, {
+      id: newId("bot"),
+      name: "Coder",
+      avatar: "preset:coder",
+      instructions: "Code.",
+      tools: ["think"],
+      allowedDevices: "all",
+      visibility: "shared",
+      sharedWith: [member.user.id],
+      createdAt: T0,
+      updatedAt: T0,
+    });
+    const memberOwnBot = storage.bots.create(member.user.id, {
+      id: newId("bot"),
+      name: "MemberHelper",
+      avatar: "preset:default",
+      instructions: "Help member.",
+      tools: ["think"],
+      allowedDevices: "all",
+      createdAt: T0,
+      updatedAt: T0,
+    });
+
+    const namesFor = (
+      userId: UserId,
+      bot: typeof coder,
+      flags?: {
+        unattended?: boolean;
+        fromRoutine?: boolean;
+        delegated?: boolean;
+        external?: boolean;
+      },
+    ) =>
+      prepareRunTools({
+        options,
+        tools,
+        userId,
+        bot,
+        conversationId:
+          userId === owner.user.id
+            ? owner.conversation.id
+            : member.conversation.id,
+        allowedDevices: bot.allowedDevices,
+        unattended: flags?.unattended ?? false,
+        fromRoutine: flags?.fromRoutine ?? false,
+        delegation: flags?.delegated
+          ? {
+              task: "subtask",
+              allowedDevices: "all",
+              taint: [],
+              unattended: false,
+              turns: { used: 0 },
+              spend: { parent: () => 0, children: 0 },
+            }
+          : undefined,
+        fromHandoff: undefined,
+        handoffDepth: 0,
+        maxHandoffs: 3,
+        runtimeBrain: undefined,
+        external: flags?.external ?? false,
+      }).enabled.map((s) => s.name);
+
+    expect(namesFor(owner.user.id, coder)).toContain("routines");
+    expect(namesFor(member.user.id, memberOwnBot)).toContain("routines");
+
+    // Shared-bot guest never sees routines even if the bot has routines in its tools.
+    const sharedWithRoutines = { ...coder, tools: ["think", "routines"] };
+    expect(namesFor(member.user.id, sharedWithRoutines)).not.toContain(
+      "routines",
+    );
+
+    // Routine runs, unattended runs, delegations, and external runs do NOT auto-offer routines.
+    expect(namesFor(owner.user.id, coder, { fromRoutine: true })).not.toContain(
+      "routines",
+    );
+    expect(namesFor(owner.user.id, coder, { unattended: true })).not.toContain(
+      "routines",
+    );
+    expect(namesFor(owner.user.id, coder, { delegated: true })).not.toContain(
+      "routines",
+    );
+    expect(
+      namesFor(owner.user.id, sharedWithRoutines, { external: true }),
+    ).not.toContain("routines");
+
+    // Hub routines feature switch OFF suppresses routines everywhere.
+    routinesEnabled = false;
+    expect(namesFor(owner.user.id, sharedWithRoutines)).not.toContain(
+      "routines",
+    );
+
+    await routines.close();
     storage.close();
   });
 });

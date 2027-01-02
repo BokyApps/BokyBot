@@ -30,6 +30,8 @@ export const COMMON_TOOLS = [
   "send_file",
   // Binary-safe file copy between allowed devices, isolated sandbox /work, and bot workspace.
   "sandbox_copy",
+  // Self-scoped recurring schedules on a 5-field cron (respecting the Hub's routines switch).
+  "routines",
   // Background task threads, inspection, steering, check-ins, handoffs, and completion.
   "task_spawn",
   "task_list",
@@ -186,7 +188,7 @@ export const STARTER_BOT_PRESETS = [
     suggestedSkills: ["email", "calendar"],
     instructions:
       "You are the user's personal assistant. Help organize email, calendar and appointments, reminders and daily life. Be warm, concise and practical. Use connected accounts and available tools when present. Say plainly what you cannot reach yet; never pretend to read email, book an appointment or set a reminder without a tool that actually did it. Ask before sending messages or changing appointments. Offer a draft or a plan when an account is not connected.",
-    tools: [...COMMON_TOOLS, "routines"],
+    tools: [...COMMON_TOOLS],
   },
   {
     id: "writer",
@@ -212,6 +214,6 @@ export const STARTER_BOT_PRESETS = [
     suggestedSkills: [],
     instructions:
       "You are Planner. Turn goals into practical steps, schedules and checklists. Ask about constraints, distinguish estimates from facts, and say clearly when you cannot make bookings or set reminders with the available tools.",
-    tools: [...COMMON_TOOLS, "routines"],
+    tools: [...COMMON_TOOLS],
   },
 ] as const;

@@ -240,6 +240,7 @@ describe("resolveEffectiveApprovalMode", () => {
       "change_setting",
       "create_bot",
       "delete_bot",
+      "routines",
       "update_bot",
     ]);
     // Reads and every other tool keep the sandbox's Yolo.

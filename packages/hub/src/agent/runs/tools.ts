@@ -165,6 +165,7 @@ export const externalDenied = (name: string): boolean =>
   name === ORDER_TOOL ||
   name === HANDOFF_TOOL ||
   name === LIST_BOTS_TOOL ||
+  name === "routines" ||
   name.startsWith("task_") ||
   BOT_AUTHORING_TOOLS.has(name) ||
   BOSS_CONFIG_TOOLS.has(name) ||
@@ -288,6 +289,18 @@ export function prepareRunTools(params: {
     (!external || (externalReadScopes ?? []).includes("vault"))
   ) {
     for (const name of ALWAYS_OFFERED_TOOLS) addSpec(catalogue.get(name));
+  }
+
+  // Self-scoped routines: any owned bot may manage its own routines on attended,
+  // non-routine, non-delegated, non-external runs (respecting the Hub's routines switch).
+  if (
+    !unattended &&
+    !fromRoutine &&
+    !delegation &&
+    !external &&
+    bot.userId === userId
+  ) {
+    addSpec(catalogue.get("routines"));
   }
 
   // OB-01/DF-15/OB-52/OB-78c: primary flag grants order, authoring, config, and recipe tools.

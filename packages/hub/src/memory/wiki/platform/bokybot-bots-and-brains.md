@@ -382,7 +382,10 @@ person's, never the approval model's.
 
 Bots can work together: `delegate` hands a task to another bot and waits for its report,
 `order` asks another bot to act in its own chat with you, and a bot with `handoff` can pass a
-group conversation's turn to another participant.
+group conversation's turn to another participant. Any owned bot can also manage its own
+recurring schedules with `routines` (strictly scoped to itself and its owner, respecting the
+user's approval mode; shared-bot guests cannot use it), while only Boss can change Hub
+settings or manage another bot's routines.
 
 ## Bundled skills and coding discipline
 
