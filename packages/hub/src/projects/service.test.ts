@@ -447,8 +447,43 @@ describe("createProjectService", () => {
       ),
     ).rejects.toMatchObject({ code: ErrorCode.Forbidden });
 
-    // Fill repository to TASKS_MAX and verify Conflict on next insert.
-    for (let i = 0; i < TASKS_MAX; i++) {
+    // Settled tasks must NOT count against TASKS_MAX: 200+ settled tasks still allow new tasks.
+    let settledTaskId = newId("task");
+    for (let i = 0; i < TASKS_MAX + 5; i++) {
+      const conv = storage.conversations.create(owner.user.id, {
+        id: newId("conversation"),
+        botId: owner.bot.id,
+        kind: "topic",
+        expiryDays: null,
+        title: `Settled ${i}`,
+        createdAt: T0,
+        updatedAt: T0,
+      });
+      const id = newId("task");
+      if (i === 0) settledTaskId = id;
+      service.repo.insert({
+        id,
+        userId: owner.user.id,
+        botId: owner.bot.id,
+        conversationId: conv.id,
+        title: `Settled ${i}`,
+        prompt: "p",
+        state: "settled",
+        createdBy: { kind: "user" },
+        createdAt: T0,
+        updatedAt: T0,
+        settledAt: T0,
+      });
+    }
+    const createdBeyondSettled = await service.createTask(
+      owner.user.id,
+      { kind: "user" },
+      { prompt: "Allowed despite 205 settled tasks", botId: owner.bot.id },
+    );
+    expect(createdBeyondSettled.state).toBe("working");
+
+    // Fill remaining active ("working") slots up to TASKS_MAX and verify Conflict on next insert or reopen.
+    for (let i = 1; i < TASKS_MAX; i++) {
       const conv = storage.conversations.create(owner.user.id, {
         id: newId("conversation"),
         botId: owner.bot.id,
@@ -477,7 +512,50 @@ describe("createProjectService", () => {
         { kind: "user" },
         { prompt: "One too many", botId: owner.bot.id },
       ),
-    ).rejects.toThrow(RpcError);
+    ).rejects.toMatchObject({
+      code: ErrorCode.Conflict,
+      message: `Maximum of ${TASKS_MAX} active tasks reached`,
+    });
+    expect(() =>
+      service.updateTask(
+        owner.user.id,
+        { kind: "user" },
+        { taskId: settledTaskId, state: "working" },
+      ),
+    ).toThrow(`Maximum of ${TASKS_MAX} active tasks reached`);
+    await expect(
+      service.runTaskNow(
+        owner.user.id,
+        { kind: "user" },
+        { taskId: settledTaskId },
+      ),
+    ).rejects.toMatchObject({
+      code: ErrorCode.Conflict,
+      message: `Maximum of ${TASKS_MAX} active tasks reached`,
+    });
+    await expect(
+      service.steerTask(
+        owner.user.id,
+        { kind: "user" },
+        { taskId: settledTaskId, message: "Reopen me", restart: true },
+      ),
+    ).rejects.toMatchObject({
+      code: ErrorCode.Conflict,
+      message: `Maximum of ${TASKS_MAX} active tasks reached`,
+    });
+
+    // Settling one active task immediately frees a slot for creating a new task.
+    service.updateTask(
+      owner.user.id,
+      { kind: "user" },
+      { taskId: createdBeyondSettled.id, state: "settled" },
+    );
+    const createdAfterSettle = await service.createTask(
+      owner.user.id,
+      { kind: "user" },
+      { prompt: "Fits after settling one", botId: owner.bot.id },
+    );
+    expect(createdAfterSettle.state).toBe("working");
   });
 
   test("updateTask renames conversation, settles/reopens, and enforces scheduledAt mutation rules", async () => {

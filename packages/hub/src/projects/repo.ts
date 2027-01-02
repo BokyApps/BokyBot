@@ -388,6 +388,15 @@ export function tasksRepo(db: Database) {
           .get(userId)?.n ?? 0
       );
     },
+    countActive(userId: UserId): number {
+      return (
+        db
+          .query<{ n: number }, [string]>(
+            "SELECT COUNT(*) AS n FROM tasks WHERE user_id = ? AND state = 'working'",
+          )
+          .get(userId)?.n ?? 0
+      );
+    },
     get,
     getByConversation(
       userId: UserId,

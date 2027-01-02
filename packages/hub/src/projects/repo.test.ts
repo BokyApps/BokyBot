@@ -72,10 +72,29 @@ describe("tasksRepo", () => {
     expect(repo.get(alice.user.id, task.id)).toEqual(task);
     expect(repo.getByConversation(alice.user.id, conv.id)).toEqual(task);
     expect(repo.count(alice.user.id)).toBe(1);
+    expect(repo.countActive(alice.user.id)).toBe(1);
+
+    const settledConv = makeConv(alice.user.id, alice.bot.id, "Done task");
+    repo.insert({
+      id: newId("task"),
+      userId: alice.user.id,
+      botId: alice.bot.id,
+      conversationId: settledConv.id,
+      title: "Done task",
+      prompt: "Already finished",
+      state: "settled",
+      createdBy: { kind: "user" },
+      createdAt: T0 + 150,
+      updatedAt: T0 + 250,
+      settledAt: T0 + 250,
+    });
+    expect(repo.count(alice.user.id)).toBe(2);
+    expect(repo.countActive(alice.user.id)).toBe(1);
 
     expect(repo.get(bob.user.id, task.id)).toBeNull();
     expect(repo.getByConversation(bob.user.id, conv.id)).toBeNull();
     expect(repo.count(bob.user.id)).toBe(0);
+    expect(repo.countActive(bob.user.id)).toBe(0);
     expect(repo.list(bob.user.id)).toEqual([]);
   });
 

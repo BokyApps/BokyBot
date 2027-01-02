@@ -2064,6 +2064,15 @@ export function createProjectService(options: TaskServiceOptions) {
     });
   };
 
+  const assertActiveTaskCapacity = (userId: UserId): void => {
+    if (repo.countActive(userId) >= TASKS_MAX) {
+      throw new RpcError(
+        ErrorCode.Conflict,
+        `Maximum of ${TASKS_MAX} active tasks reached`,
+      );
+    }
+  };
+
   const createTask = async (
     userId: UserId,
     actor: TaskAuthor,
@@ -2110,12 +2119,7 @@ export function createProjectService(options: TaskServiceOptions) {
       throw new RpcError(ErrorCode.NotFound, "Source conversation not found");
     }
     const saved = options.stream.commit((emit) => {
-      if (repo.count(userId) >= TASKS_MAX) {
-        throw new RpcError(
-          ErrorCode.Conflict,
-          `Maximum of ${TASKS_MAX} tasks reached`,
-        );
-      }
+      assertActiveTaskCapacity(userId);
       const at = now();
       const conversation = options.conversations.create(userId, {
         id: newId("conversation"),
@@ -2294,6 +2298,9 @@ export function createProjectService(options: TaskServiceOptions) {
           }
         }
       }
+      if (current.state !== "working" && resolvedState === "working") {
+        assertActiveTaskCapacity(userId);
+      }
       const next: Task = {
         ...current,
         ...(nextTitle !== undefined ? { title: nextTitle } : {}),
@@ -2414,6 +2421,9 @@ export function createProjectService(options: TaskServiceOptions) {
         "Task is already assigned to that bot",
       );
     }
+    if (preCheck.state !== "working") {
+      assertActiveTaskCapacity(userId);
+    }
     if (!inTaskThread) {
       const wait = stopAndAwaitConversation(userId, preCheck.conversationId);
       if (wait) await wait;
@@ -2427,6 +2437,9 @@ export function createProjectService(options: TaskServiceOptions) {
           ErrorCode.InvalidParams,
           "Task is already assigned to that bot",
         );
+      }
+      if (cur.state !== "working") {
+        assertActiveTaskCapacity(userId);
       }
       const oldBotName = options.bots.get(userId, cur.botId)?.name ?? cur.botId;
       const updatedConv = options.conversations.reassignLead(
@@ -2530,6 +2543,9 @@ export function createProjectService(options: TaskServiceOptions) {
     if (preCheck.brainOverride) {
       validateTaskBrain(userId, preBot, preCheck.brainOverride);
     }
+    if (preCheck.state !== "working") {
+      assertActiveTaskCapacity(userId);
+    }
     const hadBackupBrain = preCheck.activeBackupBrain !== undefined;
     const wait = stopAndAwaitConversation(userId, preCheck.conversationId);
     if (wait) await wait;
@@ -2539,6 +2555,9 @@ export function createProjectService(options: TaskServiceOptions) {
     }
     const updated = commitTask(userId, input.taskId, (cur) => {
       requireValidBot(userId, cur.botId);
+      if (cur.state !== "working") {
+        assertActiveTaskCapacity(userId);
+      }
       const next: Task = {
         ...cur,
         ...(nextPrompt !== undefined ? { prompt: nextPrompt } : {}),
@@ -2608,6 +2627,9 @@ export function createProjectService(options: TaskServiceOptions) {
       if (preCheck.brainOverride) {
         validateTaskBrain(userId, preBot, preCheck.brainOverride);
       }
+      if (preCheck.state !== "working") {
+        assertActiveTaskCapacity(userId);
+      }
       const hadBackupBrain = preCheck.activeBackupBrain !== undefined;
       const hadCheckin =
         preCheck.checkinAt !== undefined ||
@@ -2642,6 +2664,9 @@ export function createProjectService(options: TaskServiceOptions) {
       scheduledBusyRetries.delete(preCheck.id);
       const reopened = commitTask(userId, preCheck.id, (cur) => {
         requireValidBot(userId, cur.botId);
+        if (cur.state !== "working") {
+          assertActiveTaskCapacity(userId);
+        }
         const taint = mergeTaskTaint(cur, runMeta);
         const next: Task = {
           ...cur,
@@ -2721,6 +2746,9 @@ export function createProjectService(options: TaskServiceOptions) {
     const mergedTaint = mergeTaskTaint(preCheck, runMeta);
     const prepared = commitTask(userId, preCheck.id, (cur) => {
       requireValidBot(userId, cur.botId);
+      if (cur.state !== "working") {
+        assertActiveTaskCapacity(userId);
+      }
       const taint = mergeTaskTaint(cur, runMeta);
       const next: Task = {
         ...cur,

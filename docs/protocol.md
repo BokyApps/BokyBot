@@ -730,7 +730,7 @@ What each side may **receive**: `ClientToHub` and `HubToClient`.
 | `usage.get` | request | `{ targetUserId?, days? (1..31, default 7) }` → `{ days: { day, requests, inputTokens, outputTokens }[], dailyTokens \| null }`: the caller's LLM proxy use per UTC day with any use, newest first, and their budget. Another user's only for the owner (NotFound otherwise) |
 | `usage.setBudget` | request | `{ targetUserId, dailyTokens \| null }` → `{ dailyTokens }`: a user's daily proxy token budget; null removes it. Owner only (Forbidden otherwise). Step-up |
 | `audit.list` | request | `{ botId?, kind?, runId?, deviceId?, tool?, since?, until?, beforeId?, limit? (1..500, default 100) }` → `{ entries: AuditEntry[] }`: the caller's own audit rows, newest first (≤500). `botId` and `kind` narrow it to one bot's activity and one kind (SB-07); they only ever narrow the caller's own rows. A row carries an optional `summary`: one readable line about what happened, written by the Hub, never an argument or a secret. No arguments, no `detail` |
-| `task.list` | request | `{ state?: "working" \| "settled", botId? }` → `{ tasks: Task[] }` (`TASKS_MAX = 200`): lists the owner's background tasks, working first then newest updated. Owner only; returns `Forbidden` if the caller is a member or the `projects` feature switch is off |
+| `task.list` | request | `{ state?: "working" \| "settled", botId? }` → `{ tasks: Task[] }` (`TASKS_MAX = 200` active `working` tasks; settled history is not counted against the cap): lists the owner's background tasks, working first then newest updated. Owner only; returns `Forbidden` if the caller is a member or the `projects` feature switch is off |
 | `task.get` | request | `{ taskId }` → `{ task: Task }`: fetches one background task thread by id (`NotFound` for unknown IDs) |
 | `task.create` | request | `{ title? (≤200, plain text; derived from prompt if omitted), prompt (≤8000), botId, scheduledAt? }` → `{ task }`: creates a dedicated `topic` conversation (`expiryDays: null`) and a `Task` authored by `{ kind: "user" }`. Runs asynchronously right away unless `scheduledAt` is in the future. Emits `conversation.created` and `task.updated` |
 | `task.update` | request | `{ taskId, title?, state?: "working" \| "settled", scheduledAt? \| null }` → `{ task }`: renames a task (updating its thread title), transitions between `"working"` and `"settled"` (`settledAt` set when settled), or updates/clears `scheduledAt` before the task has run (`Conflict` if `lastRunId` is already set). Emits `task.updated` |
@@ -1357,7 +1357,7 @@ task runs cap helper delegation at a single focused subagent (`allowSwarm` absen
     native runtime sessions on that thread, posts a `brain` context boundary divider, attributes
     `handedOffFromBotId`, and starts a run on the new bot (deferring until the active run settles when
     called from inside the task's own running turn).
-  - **Caps & untrusted text:** each user holds at most `TASKS_MAX` (`200`) tasks. Single-line `Task.title`
+  - **Caps & untrusted text:** each user holds at most `TASKS_MAX` (`200`) active (`working`) tasks; settled tasks do not count toward the cap. Single-line `Task.title`
     rejects control characters (including newlines), Unicode format (`Cf`) characters, and variation
     selectors; multi-line `Task.prompt` and handoff `note` (≤4000) permit newlines and tabs while
     rejecting other control, bidi override, and invisible characters. All user- and bot-written task text
