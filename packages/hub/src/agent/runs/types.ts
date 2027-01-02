@@ -180,6 +180,7 @@ export interface AgentLoopOptions {
         | "providers"
         | "brainShares"
         | "rooms"
+        | "compactions"
       >
     >;
   stream: Pick<EventStream, "commit" | "deleteConversation" | "emitLive">;
@@ -325,6 +326,10 @@ export interface AgentLoopOptions {
     dropped: LlmMessage[],
     signal: AbortSignal,
   ) => Promise<string | null>;
+  /** Override timeout (ms) for built-in LLM compaction summarization (defaults to 25s). */
+  summaryTimeoutMs?: number;
+  /** Override max LLM summarizations per run before falling back to deterministic trim (default 3). */
+  maxCompactionsPerRun?: number;
   maxActivePerUser?: number;
   maxActiveTasksPerUser?: number;
   taskForConversation?: (

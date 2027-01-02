@@ -1074,6 +1074,15 @@ const samples: Record<
       params: { conversationId: f.ids.conversation },
       result: { stopped: 1, cleared: 2 },
     },
+    "conversation.compact": {
+      params: { conversationId: f.ids.conversation },
+      result: {
+        compacted: true,
+        reason: "compacted",
+        compactedMessages: 8,
+        message: "Compacted earlier context into a summary.",
+      },
+    },
     "conversation.createTopic": {
       params: { botId: f.ids.boss, title: "Tax question", expiryDays: 3 },
       result: { conversation: f.conversation },

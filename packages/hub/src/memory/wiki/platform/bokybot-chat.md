@@ -1,7 +1,7 @@
 ---
 title: "Chat"
 summary: "Chat threads (main, topical, task, bridge, group), multi-user bot-to-bot rooms, mobile thread indicator, steering, traces, attachments, and X post cards"
-updated: "2027-01-01"
+updated: "2027-01-02"
 sources: []
 ---
 # Chat
@@ -285,7 +285,8 @@ means the provider's own default. The conversation's title is in the chat list.
 ## Slash commands
 
 - `/new` — open the New topical chat form for this bot (it does not create one by itself).
-- `/restart` — restart this bot as the Restart button does.
+- `/restart` — restart this bot as the Restart button does (also clears any saved API-brain compaction summary for that chat).
+- `/compact` — summarize earlier turns in an API-brain chat into a rolling summary checkpoint on demand so subsequent turns keep a smaller, cache-stable context prefix (harness brains manage their own compaction).
 
 Commands are handled in the message box and are not sent as text.
 

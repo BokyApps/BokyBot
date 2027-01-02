@@ -24,7 +24,7 @@ import {
   supportsAudioClip,
 } from "../../providers/index.ts";
 import type { HoldContext } from "../../quarantine/index.ts";
-import type { Storage } from "../../storage/index.ts";
+import type { ConversationCompaction, Storage } from "../../storage/index.ts";
 import {
   AUDIO_ATTACHMENT_TYPES,
   type AudioAttachmentRouting,
@@ -65,9 +65,14 @@ interface RehydratedToolBatch {
   taintSources: TrustSource[];
 }
 
+export interface HistoryMessageAnchor {
+  readonly messageId: MessageId;
+  readonly rowId: number;
+}
+
 export interface HistoryLoaderDeps {
   storage: Pick<Storage, "messages" | "runs"> &
-    Partial<Pick<Storage, "traceSteps">>;
+    Partial<Pick<Storage, "traceSteps" | "compactions">>;
   attachments: Pick<AttachmentStore, "read"> | undefined;
   historyLimit: number;
   toolOutputChars?: number;
@@ -101,7 +106,12 @@ export interface HistoryLoader {
     excludeMessageIds?: ReadonlySet<MessageId>,
     botId?: BotId,
     audioRouting?: AudioAttachmentRouting,
-  ): Promise<{ messages: LlmMessage[]; taint: TrustSource[] }>;
+  ): Promise<{
+    messages: LlmMessage[];
+    taint: TrustSource[];
+    anchors?: Array<HistoryMessageAnchor | undefined>;
+    activeCompaction?: ConversationCompaction | undefined;
+  }>;
   renderModelUserTurn(
     userId: UserId,
     message: Message,
@@ -390,14 +400,56 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     excludeMessageIds?: ReadonlySet<MessageId>,
     botId?: BotId,
     audioRouting?: AudioAttachmentRouting,
-  ): Promise<{ messages: LlmMessage[]; taint: TrustSource[] }> {
+  ): Promise<{
+    messages: LlmMessage[];
+    taint: TrustSource[];
+    anchors?: Array<HistoryMessageAnchor | undefined>;
+    activeCompaction?: ConversationCompaction | undefined;
+  }> {
+    const storedCompaction =
+      storage.compactions?.get(userId, conversationId) ?? null;
+    const restartRowId =
+      storage.messages.restartAnchorRowId?.(userId, conversationId) ?? 0;
+    const activeCompaction =
+      storedCompaction && storedCompaction.upToRowId > restartRowId
+        ? storedCompaction
+        : undefined;
     const all = storage.messages.historySince(userId, conversationId, {
       limit: historyLimit,
+      ...(activeCompaction ? { afterRowId: activeCompaction.upToRowId } : {}),
     });
     // OB-63: omit only user messages still queued in `waiting` to avoid duplicating fast steers.
     const excluded = excludeMessageIds ?? waitingMessageIds?.(conversationId);
     const taint = new Set<TrustSource>();
+    if (
+      activeCompaction &&
+      (activeCompaction.tainted || activeCompaction.taintSources.length > 0)
+    ) {
+      for (const src of activeCompaction.taintSources) taint.add(src);
+      if (activeCompaction.taintSources.length === 0) taint.add("model");
+    }
     const messages: LlmMessage[] = [];
+    const anchors: Array<HistoryMessageAnchor | undefined> = [];
+    const rowIds =
+      storage.messages.rowIdsFor?.(
+        userId,
+        conversationId,
+        all.map((m) => m.id),
+      ) ?? new Map<MessageId, number>();
+    const anchorOf = (m: Message): HistoryMessageAnchor | undefined => {
+      const rowId = rowIds.get(m.id);
+      return rowId !== undefined ? { messageId: m.id, rowId } : undefined;
+    };
+    const pushMessage = (
+      msg: LlmMessage,
+      anchor?: HistoryMessageAnchor,
+    ): void => {
+      messages.push(msg);
+      anchors.push(anchor);
+    };
+    const padAnchors = (anchor?: HistoryMessageAnchor): void => {
+      while (anchors.length < messages.length) anchors.push(anchor);
+    };
     const userIds: MessageId[] = [];
     for (const m of all) if (m.role === "user") userIds.push(m.id);
     const fromApps = storage.messages.externalAppsFor(userId, userIds);
@@ -632,17 +684,21 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
     for (const m of all) {
       if (m.boundary) continue;
       if (m.role === "user" && excluded?.has(m.id)) continue;
+      const anchor = anchorOf(m);
       if (m.role === "system") {
         // Unlabelled/missing source run fails closed as `model` taint (INV-15).
         const source = m.runId ? storage.runs.get(userId, m.runId) : null;
         addRunTaint(taint, source, true);
-        messages.push({
-          role: "user",
-          content: fenceUntrusted(
-            systemMessageFenceSource(m),
-            cleanUntrusted(m.text),
-          ),
-        });
+        pushMessage(
+          {
+            role: "user",
+            content: fenceUntrusted(
+              systemMessageFenceSource(m),
+              cleanUntrusted(m.text),
+            ),
+          },
+          anchor,
+        );
         continue;
       }
       const carriesFiles = (m.attachments?.length ?? 0) > 0;
@@ -651,15 +707,18 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
         const fromApp = fromApps.get(m.id);
         if (fromApp) {
           taint.add("model");
-          messages.push({
-            role: "user",
-            content: externalAppTurn(fromApp, m.text),
-          });
+          pushMessage(
+            {
+              role: "user",
+              content: externalAppTurn(fromApp, m.text),
+            },
+            anchor,
+          );
           continue;
         }
         const text = userText(userId, m, taint);
         if (m.id === triggerMessageId) {
-          messages.push({ role: "user", content: text });
+          pushMessage({ role: "user", content: text }, anchor);
           continue;
         }
         const loaded = carriesFiles
@@ -683,12 +742,15 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
           : "";
         const images = carriesFiles ? imagePartsOf(loaded) : [];
         const audio = carriesFiles ? audioPartsOf(loaded) : [];
-        messages.push({
-          role: "user",
-          content: section ? `${text}\n\n${section}` : text,
-          ...(images.length > 0 ? { images } : {}),
-          ...(audio.length > 0 ? { audio } : {}),
-        });
+        pushMessage(
+          {
+            role: "user",
+            content: section ? `${text}\n\n${section}` : text,
+            ...(images.length > 0 ? { images } : {}),
+            ...(audio.length > 0 ? { audio } : {}),
+          },
+          anchor,
+        );
         const failedForMsg = failedRunsByTrigger.get(m.id);
         if (failedForMsg) {
           for (const failedRun of failedForMsg) {
@@ -697,24 +759,31 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
             if (!runBatches || !includedToolRuns.has(failedRun.id)) continue;
             emittedToolRuns.add(failedRun.id);
             for (const batch of runBatches.batches) {
-              messages.push({
-                role: "assistant",
-                content: "",
-                toolCalls: batch.calls,
-              });
+              pushMessage(
+                {
+                  role: "assistant",
+                  content: "",
+                  toolCalls: batch.calls,
+                },
+                anchor,
+              );
               appendToolResults(messages, batch.calls, batch.results, {
                 scrub,
                 missing: () =>
                   refusal("missing_result", "tool result unavailable"),
               });
+              padAnchors(anchor);
             }
             const safeReason = safeErrorCode(
               failedRun.error?.code ?? failedRun.status,
             );
-            messages.push({
-              role: "assistant",
-              content: `[Previous attempt stopped (${safeReason}) after executing the tool calls above; no final answer was sent to the user.]`,
-            });
+            pushMessage(
+              {
+                role: "assistant",
+                content: `[Previous attempt stopped (${safeReason}) after executing the tool calls above; no final answer was sent to the user.]`,
+              },
+              anchor,
+            );
           }
         }
         continue;
@@ -737,30 +806,42 @@ export function createHistoryLoader(deps: HistoryLoaderDeps): HistoryLoader {
           ) {
             emittedToolRuns.add(source.id);
             for (const batch of runBatches.batches) {
-              messages.push({
-                role: "assistant",
-                content: "",
-                toolCalls: batch.calls,
-              });
+              pushMessage(
+                {
+                  role: "assistant",
+                  content: "",
+                  toolCalls: batch.calls,
+                },
+                anchor,
+              );
               appendToolResults(messages, batch.calls, batch.results, {
                 scrub,
                 missing: () =>
                   refusal("missing_result", "tool result unavailable"),
               });
+              padAnchors(anchor);
             }
           }
         }
         const images = carriesFiles
           ? await loadImages(userId, m.attachments)
           : [];
-        messages.push({
-          role: "assistant",
-          content: m.text,
-          ...(images.length > 0 ? { images } : {}),
-        });
+        pushMessage(
+          {
+            role: "assistant",
+            content: m.text,
+            ...(images.length > 0 ? { images } : {}),
+          },
+          anchor,
+        );
       }
     }
-    return { messages, taint: [...taint] };
+    return {
+      messages,
+      taint: [...taint],
+      anchors,
+      ...(activeCompaction ? { activeCompaction } : {}),
+    };
   }
 
   async function renderModelUserTurn(

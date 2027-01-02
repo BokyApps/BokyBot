@@ -1,7 +1,7 @@
 ---
 title: "Bots and brains"
 summary: "Bots, multi-user accounts, shareable API brains with spend caps, Vercel AI Gateway, peer bot sharing, live model discovery/pricing, and Backup Brain failover"
-updated: "2027-01-01"
+updated: "2027-01-02"
 sources: []
 ---
 # Bots and brains
@@ -211,11 +211,24 @@ long multi-step reliability, low token cost, and high prompt-cache hit rates:
   provider's `/models` catalog (with conservative family fallbacks instead of a fixed 32K
   ceiling or 4K Anthropic output cap), reserves serialized tool schemas and output headroom,
   anchors `max_tokens` to provider-reported usage, and refits cleanly on overflow or model switch.
-- **Cache-stable two-stage compaction:** Keeps the system prompt and message prefix byte-identical
-  below an 85% high-water mark (including run-scoped deterministic untrusted fences so live tool
-  outputs match cross-turn rehydrated history for KV prompt caching). When compaction triggers, it
-  drops oldest complete prior-turn chat units first before shortening older *already-read* tool
-  outputs with informative JSON stubs, and never elides the newest unread tool batch.
+- **Cache-stable LLM summary autocompact:** Keeps the system prompt and message prefix
+  byte-identical below an 85% high-water mark (including run-scoped deterministic untrusted
+  fences so live tool outputs match cross-turn rehydrated history for KV prompt caching). When
+  the prompt crosses 85% (or hits context-length overflow recovery), the harness summarizes the
+  oldest complete prior-turn chat units into a concise, structured rolling summary (preserving
+  goals, decisions, constraints, key facts/artifacts, completed work, and open next steps) while
+  keeping recent turns and the latest unread tool batch verbatim. Summaries are scrubbed of
+  secrets, fenced as untrusted reference data in the opening kept user turn (never promoted into
+  the system prompt), carry accumulated taint fail-closed across compaction boundaries, and are
+  persisted per conversation checkpoint so subsequent turns reuse the exact same prefix
+  byte-for-byte without re-summarizing on every turn (folding older summaries cleanly into newer
+  ones on subsequent compaction cycles). If summarization fails, times out, hits rate limits, or
+  produces an empty/oversized result (or hits per-run loop guardrails), it falls back cleanly to
+  deterministic two-stage trimming (dropping oldest prior turns before stubbing older
+  *already-read* tool outputs with informative JSON stubs, never eliding the newest unread tool
+  batch). Each committed summary checkpoint posts a subtle context divider in chat without
+  polluting model context or search, and users can also run `/compact` on API-brain chats to
+  compact earlier turns on demand (cleared automatically on `/restart`).
 - **Higher split step budgets, doom-loop protection, and graceful wrap-up:** Defaults to **40
   tool rounds** in normal chat and **120** inside background tasks, detects repeated or alternating
   tool loops, injects a wrap-up warning near the limit, runs a `toolChoice: "none"` synthesis

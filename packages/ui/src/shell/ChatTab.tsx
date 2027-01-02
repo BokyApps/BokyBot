@@ -1418,6 +1418,9 @@ export function ChatTab({
         onRestart={(conversationId) =>
           client.conversationRestart(conversationId)
         }
+        onCompact={(conversationId) =>
+          client.conversationCompact(conversationId)
+        }
         // OB-50: the header's Brain button saves through `bot.update`; the picker reads the
         // Hub's brain list from the same client. Only the caller's own bots show it.
         me={me}

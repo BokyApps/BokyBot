@@ -29,12 +29,22 @@ import { DEFAULT_MAX_IMAGES } from "../providers/images.ts";
 import type { LlmMessage } from "../providers/index.ts";
 import type { HoldContext } from "../quarantine/index.ts";
 import { sleepAbortable } from "../runtimes/stdio-rpc.ts";
+import type { ConversationCompaction } from "../storage/index.ts";
 import {
   type AudioAttachmentRouting,
   createAudioAttachmentRouting,
   createAudioTranscriptCache,
 } from "./attachments.ts";
-import { DEFAULT_TOOL_OUTPUT_CHARS } from "./context.ts";
+import { storeCompactionBoundary } from "./boundary.ts";
+import {
+  containsUntrustedFence,
+  generateCompactionSummary,
+  SUMMARY_TIMEOUT_MS,
+} from "./compaction.ts";
+import {
+  DEFAULT_TOOL_OUTPUT_CHARS,
+  formatCompactedSummaryPrefix,
+} from "./context.ts";
 import { createCostAccounting } from "./cost/tracker.ts";
 import {
   type AuditBase,
@@ -73,7 +83,12 @@ import {
 } from "./runs/delegation.ts";
 import { isEmailRun } from "./runs/email.ts";
 import { createHandoffCoordinator } from "./runs/handoff.ts";
-import { createHistoryLoader, trimAudio, trimImages } from "./runs/history.ts";
+import {
+  createHistoryLoader,
+  type HistoryMessageAnchor,
+  trimAudio,
+  trimImages,
+} from "./runs/history.ts";
 import {
   ABORT_REASON_SHUTDOWN,
   createRunFinisher,
@@ -480,6 +495,127 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     }
   }
 
+  async function compactConversation(
+    userId: UserId,
+    conversationId: ConversationId,
+  ) {
+    const conversation = storage.conversations.get(userId, conversationId);
+    if (!conversation) throw notFound();
+    const bot = storage.bots.getVisible(userId, conversation.botId);
+    if (!bot) throw notFound();
+    if (harnessOf(bot)) {
+      return {
+        compacted: false,
+        reason: "harness_managed" as const,
+        message:
+          "This bot uses a harness brain that manages its own compaction.",
+      };
+    }
+    const resolved = options.provider(bot, userId);
+    if (!resolved) {
+      return {
+        compacted: false,
+        reason: "no_model" as const,
+        message: "This bot has no API model configured.",
+      };
+    }
+    const loaded = await historyLoader.loadHistory(
+      userId,
+      conversationId,
+      undefined,
+      undefined,
+      bot.id,
+    );
+    const hasCompletedTurn = loaded.messages.some(
+      (m) => m.role === "assistant",
+    );
+    let latestAnchor: HistoryMessageAnchor | undefined;
+    const uniqueIds = new Set<string>();
+    for (const a of loaded.anchors ?? []) {
+      if (!a) continue;
+      uniqueIds.add(a.messageId);
+      if (!latestAnchor || a.rowId > latestAnchor.rowId) {
+        latestAnchor = a;
+      }
+    }
+    const prevRowId = loaded.activeCompaction?.upToRowId ?? 0;
+    if (
+      !hasCompletedTurn ||
+      !latestAnchor ||
+      latestAnchor.rowId <= prevRowId ||
+      loaded.messages.length === 0
+    ) {
+      return {
+        compacted: false,
+        reason: "nothing_to_compact" as const,
+        message: "Nothing to compact yet.",
+      };
+    }
+
+    const controller = new AbortController();
+    const outcome = await generateCompactionSummary({
+      model: resolved,
+      dropped: loaded.messages,
+      previousSummary: loaded.activeCompaction?.summaryText,
+      enforceShrink: false,
+      timeoutMs: options.summaryTimeoutMs ?? SUMMARY_TIMEOUT_MS,
+      signal: controller.signal,
+      scrub: sanitizers.scrub,
+      held: (text) =>
+        sanitizers.held(text, {
+          ownerId: userId,
+          botId: bot.id,
+          conversationId,
+          source: { kind: "message" },
+          exposed: true,
+        }),
+    });
+    if (!outcome.ok) {
+      return {
+        compacted: false,
+        reason: "failed" as const,
+        message:
+          "Could not compact right now; your conversation was left unchanged.",
+      };
+    }
+
+    const taintSet = new Set<TrustSource>([
+      ...(loaded.activeCompaction?.taintSources ?? []),
+      ...loaded.taint,
+    ]);
+    if (containsUntrustedFence(loaded.messages) && taintSet.size === 0) {
+      taintSet.add("model");
+    }
+    const isTainted =
+      Boolean(loaded.activeCompaction?.tainted) || taintSet.size > 0;
+    storage.compactions?.put(userId, {
+      conversationId,
+      summaryText: outcome.summary,
+      upToMessageId: latestAnchor.messageId,
+      upToRowId: latestAnchor.rowId,
+      compactedCount:
+        (loaded.activeCompaction?.compactedCount ?? 0) + uniqueIds.size,
+      tainted: isTainted,
+      taintSources: [...taintSet],
+      model: outcome.model,
+    });
+    stream.commit((emit) => {
+      storeCompactionBoundary({
+        storage,
+        emit,
+        userId,
+        conversationId,
+        at: now(),
+      });
+    });
+    return {
+      compacted: true,
+      reason: "compacted" as const,
+      compactedMessages: uniqueIds.size,
+      message: "Compacted earlier context into a summary.",
+    };
+  }
+
   const chat = createChatCoordinator({
     options,
     sanitizers,
@@ -494,6 +630,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     maxActiveTasksPerUser: limits.maxActiveTasksPerUser,
     now,
     finish,
+    compactConversation,
     executeChatRun,
   });
 
@@ -842,13 +979,20 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     const prepareApiHistory = async (
       attemptBot: Bot,
       audioRouting: AudioAttachmentRouting,
-    ): Promise<LlmMessage[]> => {
+    ): Promise<{
+      messages: LlmMessage[];
+      anchors: Array<HistoryMessageAnchor | undefined>;
+      activeCompaction?: ConversationCompaction | undefined;
+      historyTaint: TrustSource[];
+    }> => {
       const loaded = delegation
         ? {
             messages: [
               { role: "user", content: delegation.task } as LlmMessage,
             ],
-            taint: delegation.taint,
+            taint: [...delegation.taint],
+            anchors: [undefined] as Array<HistoryMessageAnchor | undefined>,
+            activeCompaction: undefined as ConversationCompaction | undefined,
           }
         : await historyLoader.loadHistory(
             userId,
@@ -858,6 +1002,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             attemptBot.id,
             audioRouting,
           );
+      const anchors: Array<HistoryMessageAnchor | undefined> = [
+        ...(loaded.anchors ?? loaded.messages.map(() => undefined)),
+      ];
       state.markTainted(loaded.taint);
       if (!delegation && run.triggerMessageId) {
         const trigger = storage.messages.get(userId, run.triggerMessageId);
@@ -899,6 +1046,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       }
       if (!delegation && fromProactive) {
         loaded.messages.push({ role: "user", content: fromProactive.prompt });
+        anchors.push(undefined);
       }
       // Re-render any messages steered during an earlier attempt using this attempt's audio capability
       // so failover to a non-audio Backup Brain never forwards raw audio bytes.
@@ -932,10 +1080,38 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
               }
             : {}),
         });
+        const steerRowId = storage.messages
+          .rowIdsFor?.(userId, conversationId, [steeredMessage.id])
+          .get(steeredMessage.id);
+        anchors.push(
+          steerRowId !== undefined
+            ? { messageId: steeredMessage.id, rowId: steerRowId }
+            : undefined,
+        );
       }
       trimImages(loaded.messages, DEFAULT_MAX_IMAGES);
       trimAudio(loaded.messages, DEFAULT_MAX_AUDIO);
-      return loaded.messages;
+      // Inject persisted compaction summary prefix AFTER trigger/attachment rendering so it
+      // is never overwritten and stays byte-for-byte identical across turns for KV prompt caching.
+      if (
+        !delegation &&
+        loaded.activeCompaction &&
+        loaded.messages[0]?.role === "user"
+      ) {
+        const firstMsg = loaded.messages[0];
+        loaded.messages[0] = {
+          ...firstMsg,
+          content: `${formatCompactedSummaryPrefix(loaded.activeCompaction.summaryText)}\n\n${firstMsg.content}`,
+        };
+      }
+      return {
+        messages: loaded.messages,
+        anchors,
+        ...(loaded.activeCompaction
+          ? { activeCompaction: loaded.activeCompaction }
+          : {}),
+        historyTaint: loaded.taint,
+      };
     };
 
     const { putStep, note } = createRunTraceWriters({
@@ -1355,7 +1531,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
               : ((apiOverride ?? options.provider(effectiveBot, userId))
                   ?.audioInput ?? NO_AUDIO_INPUT);
             const audioRouting = buildAudioRouting(effectiveBot, audioCap);
-            const apiPastMessages = await prepareApiHistory(
+            const apiHistory = await prepareApiHistory(
               effectiveBot,
               audioRouting,
             );
@@ -1442,7 +1618,12 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
               skillsSection: prepared.skillsSection,
               ...(pinnedWikiPrompt ? { pinnedWiki: pinnedWikiPrompt } : {}),
               groupHandoff: prepared.groupHandoff,
-              pastMessages: apiPastMessages,
+              pastMessages: apiHistory.messages,
+              pastMessageAnchors: apiHistory.anchors,
+              ...(apiHistory.activeCompaction
+                ? { activeCompaction: apiHistory.activeCompaction }
+                : {}),
+              historyTaint: apiHistory.historyTaint,
               ...(apiOverride ? { modelOverride: apiOverride } : {}),
               ...(opts.continuationPrompt
                 ? { continuationPrompt: opts.continuationPrompt }

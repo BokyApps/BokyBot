@@ -1191,6 +1191,16 @@ export class HubClient {
   }
 
   /**
+   * Compacts earlier API-brain conversation turns into a persisted rolling summary
+   * checkpoint so subsequent turns keep a cache-stable prefix within the context window.
+   */
+  conversationCompact(
+    conversationId: ConversationId,
+  ): Promise<ResultOf<typeof ClientToHub, "conversation.compact">> {
+    return this.#request("conversation.compact", { conversationId });
+  }
+
+  /**
    * OB-61: starts a topical (one-off) chat with a bot. Its title and expiry are the user's;
    * an absent expiry is a week. The Hub refuses a bot the caller can't see (NotFound).
    */

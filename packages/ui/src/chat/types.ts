@@ -299,6 +299,21 @@ export interface ChatViewProps {
         conversationId: Conversation["id"],
       ) => Promise<{ stopped: number; cleared: number }>)
     | undefined;
+  /** Manually compacts earlier API-brain history into a rolling summary (`/compact`). */
+  onCompact?:
+    | ((conversationId: Conversation["id"]) => Promise<{
+        compacted: boolean;
+        reason?:
+          | "compacted"
+          | "nothing_to_compact"
+          | "harness_managed"
+          | "no_model"
+          | "failed"
+          | undefined;
+        compactedMessages?: number | undefined;
+        message?: string | undefined;
+      }>)
+    | undefined;
   /**
    * AA-02: a share from the Android shell waiting for a chat. The list shows a
    * picker banner while none is open; the composer applies the text and files once

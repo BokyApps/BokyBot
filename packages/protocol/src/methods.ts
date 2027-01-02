@@ -1806,6 +1806,29 @@ export const ClientToHub = {
     }),
   ),
   /**
+   * Manually compacts earlier API-brain conversation history into a persisted rolling summary
+   * checkpoint so subsequent turns stay within budget with a cache-stable prefix.
+   * Refused with Conflict if a turn is currently running. Harness-backed bots return
+   * `compacted: false, reason: "harness_managed"`.
+   */
+  "conversation.compact": request(
+    z.object({ conversationId: ConversationId }),
+    z.object({
+      compacted: z.boolean(),
+      reason: z
+        .enum([
+          "compacted",
+          "nothing_to_compact",
+          "harness_managed",
+          "no_model",
+          "failed",
+        ])
+        .optional(),
+      compactedMessages: z.number().int().min(0).optional(),
+      message: z.string().optional(),
+    }),
+  ),
+  /**
    * OB-61: a one-off chat with a bot, with fresh context. `title` defaults to "New topic"
    * when empty; `expiryDays` defaults to `DEFAULT_TOPIC_EXPIRY_DAYS` (7), and `null` means
    * it never expires. NotFound for a bot the caller can't see.

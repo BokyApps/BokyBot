@@ -12,6 +12,7 @@ import {
   sanitizeUpstreamModelId,
   type ToolSpec,
   type TraceStep,
+  type TrustSource,
   type Usage,
   type UserId,
   validateArgs,
@@ -34,8 +35,17 @@ import {
   TASK_CONTEXT_SOFT_CAP,
 } from "../../providers/index.ts";
 import type { HoldContext } from "../../quarantine/index.ts";
+import type { ConversationCompaction } from "../../storage/index.ts";
 import { accessSection } from "../access.ts";
-import { fitContext, messageTokens } from "../context.ts";
+import { storeCompactionBoundary } from "../boundary.ts";
+import {
+  containsUntrustedFence,
+  droppedSliceFingerprint,
+  generateCompactionSummary,
+  MAX_SUMMARIZATIONS_PER_RUN,
+  SUMMARY_TIMEOUT_MS,
+} from "../compaction.ts";
+import { fitContext, messageTokens, SUMMARY_MAX_TOKENS } from "../context.ts";
 import type { RunCostTracker } from "../cost/tracker.ts";
 import { DELEGATE_PROMPT, DELEGATE_TOOL } from "../delegate.ts";
 import { appendToolResults } from "../dispatch/messages.ts";
@@ -65,6 +75,7 @@ import type { RunAccess } from "./access.ts";
 import type { ConverseFn, DelegationHandlers } from "./delegation.ts";
 import { DoomLoopTracker } from "./doom-loop.ts";
 import type { HandoffCoordinator } from "./handoff.ts";
+import type { HistoryMessageAnchor } from "./history.ts";
 import {
   createReasoningFlusher,
   createReplyStreamer,
@@ -175,6 +186,12 @@ export interface ExecuteApiConversationParams {
   pinnedWiki?: string;
   groupHandoff: boolean;
   pastMessages: LlmMessage[];
+  /** Message anchors aligned 1-to-1 with `pastMessages` for persisting compaction checkpoints. */
+  pastMessageAnchors?: Array<HistoryMessageAnchor | undefined> | undefined;
+  /** Active persisted compaction checkpoint loaded for this conversation, if any. */
+  activeCompaction?: ConversationCompaction | undefined;
+  /** Taint sources already computed from full pre-compaction history (fail-closed). */
+  historyTaint?: readonly TrustSource[] | undefined;
   /** Optional explicit resolved model (used for API Backup Brain failover). */
   modelOverride?: ResolvedModel | undefined;
   /** Optional continuation handoff appended on in-run self-healing retry / failover. */
@@ -225,6 +242,9 @@ export async function executeApiConversation(
     pinnedWiki,
     groupHandoff,
     pastMessages,
+    pastMessageAnchors,
+    activeCompaction,
+    historyTaint,
     now,
   } = params;
   const { storage, stream, logger } = options;
@@ -559,6 +579,10 @@ export async function executeApiConversation(
     return summarized.text;
   };
 
+  const MAX_OVERFLOW_RETRIES = 2;
+  const maxSummarizations =
+    options.maxCompactionsPerRun ?? MAX_SUMMARIZATIONS_PER_RUN;
+
   async function converse(
     msgs: LlmMessage[],
     tools: LlmToolDef[],
@@ -571,7 +595,16 @@ export async function executeApiConversation(
     let stepWarned = false;
     let emptyRetries = 0;
     let budgetScale = 1;
-    let overflowRetried = false;
+    let overflowRetries = 0;
+    let currentCompaction: ConversationCompaction | undefined =
+      o.depth === 0 && !delegation ? activeCompaction : undefined;
+    let msgAnchors: Array<HistoryMessageAnchor | undefined> =
+      o.depth === 0 && !delegation
+        ? [undefined, ...(pastMessageAnchors ?? [])]
+        : [];
+    let summarizationsThisRun = 0;
+    let summarizerDisabledForRun = false;
+    let lastSummarizedKey: string | undefined;
     let lastAnchor:
       | {
           model: string;
@@ -580,6 +613,10 @@ export async function executeApiConversation(
           msgCount: number;
         }
       | undefined;
+
+    const syncAnchorLength = () => {
+      while (msgAnchors.length < msgs.length) msgAnchors.push(undefined);
+    };
 
     const stripThinkingBlocksBefore = (
       list: LlmMessage[],
@@ -598,8 +635,11 @@ export async function executeApiConversation(
       stepTools: LlmToolDef[];
       toolChoice?: LlmToolChoice | undefined;
       streamToUser: boolean;
+      forceCompact?: boolean | undefined;
+      abortIfNoCompactionProgress?: boolean | undefined;
     }): Promise<
       | { kind: "stopped" }
+      | { kind: "no_progress" }
       | { kind: "failed"; error: { code: string; message: string } }
       | {
           kind: "turn";
@@ -613,20 +653,117 @@ export async function executeApiConversation(
           usedModel: ResolvedModel;
         }
     > => {
+      syncAnchorLength();
       const activeModel = llm.currentModel;
       const baseBudget = budgetForModel(activeModel, callOpts.stepTools);
       const effectiveBudget = Math.max(
         1_536,
         Math.floor(baseBudget * budgetScale),
       );
+      const summaryReserve = Math.min(
+        SUMMARY_MAX_TOKENS,
+        Math.floor(effectiveBudget / 4),
+      );
+      let summaryModelUsed: string | undefined;
+      let summaryFallbackNote: string | undefined;
+
+      const builtInSummarize = async (
+        dropped: LlmMessage[],
+      ): Promise<string | null> => {
+        if (summarizerDisabledForRun) return null;
+        if (summarizationsThisRun >= maxSummarizations) {
+          summarizerDisabledForRun = true;
+          summaryFallbackNote =
+            "reached per-run summary compaction limit; using deterministic trim";
+          return null;
+        }
+        const cutKey = droppedSliceFingerprint(
+          dropped,
+          currentCompaction?.summaryText,
+        );
+        if (cutKey === lastSummarizedKey) return null;
+        let droppedToks = 0;
+        for (const m of dropped) droppedToks += messageTokens(m);
+        const outcome = await generateCompactionSummary({
+          model: activeModel,
+          dropped,
+          previousSummary: currentCompaction?.summaryText,
+          maxSummaryChars: Math.max(256, summaryReserve * 4),
+          maxOutputTokens: Math.max(
+            128,
+            Math.min(SUMMARY_MAX_TOKENS, summaryReserve),
+          ),
+          droppedTokens: droppedToks,
+          enforceShrink: true,
+          timeoutMs: options.summaryTimeoutMs ?? SUMMARY_TIMEOUT_MS,
+          signal,
+          scrub,
+          held: (t) => held(t, foundIn({ kind: "message" }, { exposed: true })),
+          onUsage: (u) => {
+            costTracker.addUsage(
+              u.inputTokens,
+              u.outputTokens,
+              u.cachedInputTokens,
+              {
+                cacheWriteInputTokens: u.cacheWriteInputTokens,
+                reasoningTokens: u.reasoningTokens,
+                costUsd: u.costUsd,
+              },
+            );
+            try {
+              storage.runs.recordUsage?.(userId, runId, runUsage());
+            } catch {
+              // Best-effort incremental telemetry.
+            }
+          },
+        });
+        if (outcome.ok) {
+          summarizationsThisRun++;
+          lastSummarizedKey = cutKey;
+          summaryModelUsed = outcome.model;
+          return outcome.summary;
+        }
+        if (outcome.reason !== "aborted") {
+          summarizerDisabledForRun = true;
+          summaryFallbackNote = `summary compaction unavailable (${outcome.reason}); fell back to deterministic trim`;
+        }
+        return null;
+      };
+
+      const summarizeFn =
+        o.depth !== 0
+          ? undefined
+          : options.summarize
+            ? summaryFor
+            : !delegation
+              ? builtInSummarize
+              : undefined;
+
       const fitted = await fitContext(msgs, {
         budgetTokens: effectiveBudget,
         runStart: o.runStart,
-        summarize: options.summarize && o.depth === 0 ? summaryFor : undefined,
+        forceCompact: callOpts.forceCompact,
+        summarize: summarizeFn,
       });
+      if (signal.aborted) return { kind: "stopped" };
+      if (
+        callOpts.abortIfNoCompactionProgress &&
+        fitted.dropped === 0 &&
+        fitted.elided === 0
+      ) {
+        return { kind: "no_progress" };
+      }
       if (fitted.dropped > 0 || fitted.elided > 0) {
+        const droppedSlice =
+          fitted.dropped > 0 ? msgs.slice(1, fitted.cutIndex) : [];
+        const droppedAnchors =
+          fitted.dropped > 0 ? msgAnchors.slice(1, fitted.cutIndex) : [];
         const prevLen = msgs.length;
         msgs.splice(0, msgs.length, ...fitted.messages);
+        if (fitted.dropped > 0 && msgAnchors.length > 0) {
+          msgAnchors = [msgAnchors[0], ...msgAnchors.slice(fitted.cutIndex)];
+          syncAnchorLength();
+        }
         const delta = prevLen - msgs.length;
         if (delta > 0) {
           o.runStart = Math.max(1, o.runStart - delta);
@@ -637,12 +774,81 @@ export async function executeApiConversation(
           }
         }
         lastAnchor = undefined;
-        if (!trimNoted) {
-          trimNoted = true;
+
+        if (
+          fitted.summarized &&
+          fitted.summaryText &&
+          o.depth === 0 &&
+          !delegation
+        ) {
+          let latestAnchor: HistoryMessageAnchor | undefined;
+          const uniqueDroppedIds = new Set<string>();
+          for (const a of droppedAnchors) {
+            if (!a) continue;
+            uniqueDroppedIds.add(a.messageId);
+            if (!latestAnchor || a.rowId > latestAnchor.rowId) {
+              latestAnchor = a;
+            }
+          }
+          if (
+            latestAnchor &&
+            latestAnchor.rowId > (currentCompaction?.upToRowId ?? 0) &&
+            storage.compactions
+          ) {
+            const taintSet = new Set<TrustSource>([
+              ...(currentCompaction?.taintSources ?? []),
+              ...(historyTaint ?? []),
+            ]);
+            if (containsUntrustedFence(droppedSlice) && taintSet.size === 0) {
+              taintSet.add("model");
+            }
+            const isTainted =
+              Boolean(currentCompaction?.tainted) || taintSet.size > 0;
+            try {
+              currentCompaction = storage.compactions.put(userId, {
+                conversationId,
+                summaryText: fitted.summaryText,
+                upToMessageId: latestAnchor.messageId,
+                upToRowId: latestAnchor.rowId,
+                compactedCount:
+                  (currentCompaction?.compactedCount ?? 0) +
+                  uniqueDroppedIds.size,
+                tainted: isTainted,
+                taintSources: [...taintSet],
+                model: summaryModelUsed ?? activeModel.model,
+              });
+              stream.commit((emit) => {
+                storeCompactionBoundary({
+                  storage,
+                  emit,
+                  userId,
+                  conversationId,
+                  at: now(),
+                });
+              });
+            } catch (err) {
+              logger.warn("failed to persist compaction checkpoint", {
+                conversationId,
+                error: errorName(err),
+              });
+            }
+          }
           note(
             "info",
-            `to fit the context: ${fitted.dropped} earlier messages left out, ${fitted.elided} tool outputs elided`,
+            `compacted ${fitted.dropped} earlier message(s) into a rolling summary${fitted.elided > 0 ? ` (${fitted.elided} older tool output(s) elided)` : ""}`,
           );
+          trimNoted = true;
+        } else {
+          if (summaryFallbackNote) {
+            note("warn", summaryFallbackNote);
+          }
+          if (!trimNoted || summaryFallbackNote) {
+            trimNoted = true;
+            note(
+              "info",
+              `to fit the context: ${fitted.dropped} earlier messages left out, ${fitted.elided} tool outputs elided`,
+            );
+          }
         }
       }
 
@@ -975,20 +1181,40 @@ export async function executeApiConversation(
         o.depth === 0 && params.access ? params.access.enabled() : allowed;
 
       let stepRes = await runModelCall({ stepTools, streamToUser: true });
-      if (
+      while (
         stepRes.kind === "failed" &&
-        !overflowRetried &&
+        overflowRetries < MAX_OVERFLOW_RETRIES &&
         isContextOverflowError(stepRes.error.code, stepRes.error.message)
       ) {
-        overflowRetried = true;
-        budgetScale = 0.75;
+        const overflowError = stepRes.error;
+        overflowRetries++;
+        budgetScale = overflowRetries === 1 ? 0.75 : 0.5;
         note(
           "warn",
-          "context overflow from provider; compacting to 75% and retrying turn",
+          `context overflow from provider; compacting to ${Math.round(budgetScale * 100)}% and retrying turn`,
         );
-        stepRes = await runModelCall({ stepTools, streamToUser: true });
+        const retryRes = await runModelCall({
+          stepTools,
+          streamToUser: true,
+          forceCompact: true,
+          abortIfNoCompactionProgress: true,
+        });
+        if (retryRes.kind === "no_progress") {
+          stepRes = { kind: "failed", error: overflowError };
+          break;
+        }
+        stepRes = retryRes;
       }
       if (stepRes.kind === "stopped") return stepRes;
+      if (stepRes.kind === "no_progress") {
+        return {
+          kind: "failed",
+          error: {
+            code: "too_large",
+            message: "context could not be compacted further",
+          },
+        };
+      }
       if (stepRes.kind === "failed") {
         note("error", `the model failed: ${stepRes.error.message}`);
         return stepRes;

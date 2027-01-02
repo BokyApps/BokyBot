@@ -69,6 +69,25 @@ export function brainBoundary(
   };
 }
 
+export function compactionBoundary(
+  conversationId: ConversationId,
+  at: number,
+  label = "Compacted earlier context into a summary",
+): BoundaryRow {
+  return {
+    id: newId("message"),
+    conversationId,
+    role: "system",
+    text: "",
+    final: true,
+    boundary: {
+      kind: "brain",
+      label: cleanLabel(label) || "Compacted earlier context into a summary",
+    },
+    createdAt: at,
+  };
+}
+
 export function brainLabelOf(
   storage: Pick<Storage, "modelPresets">,
   userId: UserId,
@@ -116,6 +135,30 @@ export function storeRestartBoundary(options: {
   const message = storage.messages.create(
     userId,
     restartBoundary(conversationId, options.botName, options.at),
+  );
+  emit(userId, { type: "message.created", data: { message } });
+  return message;
+}
+
+export function storeCompactionBoundary(options: {
+  storage: Pick<Storage, "messages">;
+  emit: Emit;
+  userId: UserId;
+  conversationId: ConversationId;
+  at: number;
+  label?: string | undefined;
+}): Message | null {
+  const { storage, emit, userId, conversationId, at } = options;
+  const label =
+    cleanLabel(options.label ?? "Compacted earlier context into a summary") ||
+    "Compacted earlier context into a summary";
+  const latest = storage.messages.latest(userId, conversationId);
+  if (latest?.boundary?.kind === "brain" && latest.boundary.label === label) {
+    return null;
+  }
+  const message = storage.messages.create(
+    userId,
+    compactionBoundary(conversationId, at, label),
   );
   emit(userId, { type: "message.created", data: { message } });
   return message;

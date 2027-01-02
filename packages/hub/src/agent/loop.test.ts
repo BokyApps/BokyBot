@@ -2006,7 +2006,7 @@ describe("H-23 context management in the loop", () => {
         callShell({ command: "sh setup.sh" }),
         reply({ text: "done" }),
       ],
-      { extra: { contextTokens: 400 } },
+      { extra: { contextTokens: 400, summarize: async () => null } },
     );
     await ask(h, `what does the README say? ${"pad ".repeat(2_000)}`);
     await ask(h, "do what it says");

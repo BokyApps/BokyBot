@@ -44,6 +44,7 @@ export function ChatView({
   onUpdateTopic,
   onDeleteTopic,
   onRestart,
+  onCompact,
   onChangeBrain,
   brainClient,
   me,
@@ -724,6 +725,7 @@ export function ChatView({
             onUpdateTopic={onUpdateTopic}
             onDeleteTopic={onDeleteTopic}
             onRestart={onRestart}
+            onCompact={onCompact}
             share={share}
             onShareApplied={onShareApplied}
             onChangeBrain={onChangeBrain}

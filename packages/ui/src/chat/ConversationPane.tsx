@@ -180,6 +180,7 @@ export function ConversationPane({
   onUpdateTopic,
   onDeleteTopic,
   onRestart,
+  onCompact,
   share,
   onShareApplied,
   onChangeBrain,
@@ -226,6 +227,7 @@ export function ConversationPane({
   onUpdateTopic: ChatViewProps["onUpdateTopic"];
   onDeleteTopic: ChatViewProps["onDeleteTopic"];
   onRestart: ChatViewProps["onRestart"];
+  onCompact?: ChatViewProps["onCompact"];
   share: ChatViewProps["share"];
   onShareApplied: ChatViewProps["onShareApplied"];
   onChangeBrain: ChatViewProps["onChangeBrain"];
@@ -495,6 +497,9 @@ export function ConversationPane({
     | { state: "done"; stopped: number }
     | undefined
   >(undefined);
+  const [compactNote, setCompactNote] = useState<
+    { busy: boolean; text: string } | undefined
+  >(undefined);
   const running = isBubbleRun(activeRun);
   // OB-61: a topical chat's title and expiry are editable from its header too.
   const [topicEdit, setTopicEdit] = useState(false);
@@ -749,6 +754,39 @@ export function ConversationPane({
     if (running) setRestart({ state: "confirm" });
     else void restartNow();
   };
+  const compactNow = async () => {
+    if (!selected || !onCompact) {
+      setCompactNote({
+        busy: false,
+        text: "Nothing to compact yet.",
+      });
+      return;
+    }
+    if (running) {
+      setCompactNote({
+        busy: false,
+        text: "Wait for the current turn to finish before compacting.",
+      });
+      return;
+    }
+    setCompactNote({ busy: true, text: "Compacting earlier context…" });
+    try {
+      const r = await onCompact(selected.id);
+      setCompactNote({
+        busy: false,
+        text:
+          r.message ??
+          (r.compacted
+            ? "Compacted earlier context into a summary."
+            : "Nothing to compact yet."),
+      });
+    } catch {
+      setCompactNote({
+        busy: false,
+        text: "Could not compact right now. Try again.",
+      });
+    }
+  };
   const [replyTarget, setReplyTarget] = useState<ReplyTarget | undefined>(
     undefined,
   );
@@ -765,6 +803,7 @@ export function ConversationPane({
   useEffect(() => {
     setReplyTarget(undefined);
     setHighlightedMessageId(undefined);
+    setCompactNote(undefined);
     if (highlightTimer.current !== undefined) {
       clearTimeout(highlightTimer.current);
       highlightTimer.current = undefined;
@@ -869,6 +908,10 @@ export function ConversationPane({
     if (command === "/restart") {
       if (selected && onRestart) askRestart();
       else setRestart({ state: "fresh" });
+      return;
+    }
+    if (command === "/compact") {
+      void compactNow();
       return;
     }
     scroll.pinToLatest();
@@ -1561,6 +1604,24 @@ export function ConversationPane({
           onConfirm={() => void restartNow()}
           onDismiss={() => setRestart(undefined)}
         />
+      ) : null}
+      {compactNote ? (
+        <div
+          role="status"
+          className="flex flex-wrap items-center gap-2 border-b border-border bg-surface-2 px-3 py-2 text-sm"
+        >
+          <p className="min-w-0 flex-1">{compactNote.text}</p>
+          {!compactNote.busy ? (
+            <button
+              type="button"
+              onClick={() => setCompactNote(undefined)}
+              aria-label="Dismiss"
+              className="min-h-11 min-w-11 rounded-card text-muted"
+            >
+              ✕
+            </button>
+          ) : null}
+        </div>
       ) : null}
 
       {inheritedDeviceCount > 0 ? (

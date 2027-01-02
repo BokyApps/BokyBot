@@ -266,6 +266,14 @@ export function messagesRepo(db: Database) {
   >(
     "SELECT created_at, rowid AS rid FROM messages WHERE id = ? AND user_id = ? AND conversation_id = ?",
   );
+  const qRowIdsFor = db.query<
+    { id: string; rid: number },
+    [string, string, string]
+  >(
+    `SELECT id, rowid AS rid FROM messages
+     WHERE user_id = ? AND conversation_id = ?
+       AND id IN (SELECT value FROM json_each(?))`,
+  );
   const qRecentBefore = db.query<MessageRow, Bind[]>(
     `SELECT id, user_id, conversation_id, role, text, is_final, run_id, device_id, attachments, desktops, requested_by, boundary, email, created_at, reply_to_message_id, reply_to FROM (
        SELECT rowid AS rid, * FROM messages
@@ -511,18 +519,39 @@ export function messagesRepo(db: Database) {
       return row ? fromRow(row) : null;
     },
 
+    restartAnchorRowId(userId: UserId, conversationId: ConversationId): number {
+      return restartAnchor(userId, conversationId);
+    },
+
+    rowIdsFor(
+      userId: UserId,
+      conversationId: ConversationId,
+      ids: readonly MessageId[],
+    ): Map<MessageId, number> {
+      const out = new Map<MessageId, number>();
+      if (ids.length === 0) return out;
+      for (const row of qRowIdsFor.all(
+        userId,
+        conversationId,
+        JSON.stringify(ids),
+      )) {
+        out.set(row.id as MessageId, row.rid);
+      }
+      return out;
+    },
+
     historySince(
       userId: UserId,
       conversationId: ConversationId,
-      opts: { limit?: number } = {},
+      opts: { limit?: number; afterRowId?: number } = {},
     ): Message[] {
+      const restartRow = restartAnchor(userId, conversationId);
+      const minRow =
+        opts.afterRowId !== undefined && opts.afterRowId > restartRow
+          ? opts.afterRowId
+          : restartRow;
       return qHistorySince
-        .all(
-          userId,
-          conversationId,
-          restartAnchor(userId, conversationId),
-          pageSize(opts.limit, 1000, 1000),
-        )
+        .all(userId, conversationId, minRow, pageSize(opts.limit, 1000, 1000))
         .map(fromRow);
     },
 

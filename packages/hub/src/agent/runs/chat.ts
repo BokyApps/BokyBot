@@ -66,6 +66,18 @@ const MAX_RECENT_SENDS = 1000;
 const WS_RE = /\s+/gu;
 const LONE_HIGH_SURROGATE_RE = /[\uD800-\uDBFF]$/;
 
+export interface CompactConversationResult {
+  compacted: boolean;
+  reason?:
+    | "compacted"
+    | "nothing_to_compact"
+    | "harness_managed"
+    | "no_model"
+    | "failed";
+  compactedMessages?: number;
+  message?: string;
+}
+
 export interface ChatCoordinatorDeps {
   options: AgentLoopOptions;
   sanitizers: TextSanitizers;
@@ -80,6 +92,10 @@ export interface ChatCoordinatorDeps {
   maxActiveTasksPerUser?: number;
   now: () => number;
   finish: FinishRunFn;
+  compactConversation?: (
+    userId: UserId,
+    conversationId: ConversationId,
+  ) => Promise<CompactConversationResult>;
   executeChatRun: (
     userId: UserId,
     bot: Bot,
@@ -159,6 +175,7 @@ export function createChatCoordinator(
     maxActiveTasksPerUser = DEFAULT_MAX_ACTIVE_TASKS_PER_USER,
     now,
     finish,
+    compactConversation,
     executeChatRun,
   } = deps;
   const { storage, stream, logger } = options;
@@ -1025,6 +1042,7 @@ export function createChatCoordinator(
             userId,
             params.conversationId,
           );
+          storage.compactions?.clear(userId, params.conversationId);
           const convTask = options.taskForConversation?.(
             userId,
             conversation.id,
@@ -1053,6 +1071,27 @@ export function createChatCoordinator(
             });
           });
           return { stopped, cleared };
+        },
+        "conversation.compact": async (conn, params) => {
+          const userId = conn.identity.userId;
+          const conversation = requireConversation(
+            userId,
+            params.conversationId,
+          );
+          if (activeChatRunId(conversation.id) !== undefined) {
+            throw new RpcError(
+              ErrorCode.Conflict,
+              "wait for the current turn to finish before compacting",
+            );
+          }
+          if (!compactConversation) {
+            return {
+              compacted: false,
+              reason: "failed" as const,
+              message: "Compaction is not available.",
+            };
+          }
+          return compactConversation(userId, conversation.id);
         },
         "conversation.createTopic": (conn, params) => {
           const userId = conn.identity.userId;

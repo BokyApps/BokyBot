@@ -23,6 +23,13 @@ export {
   brainSpendWindows,
   type RecipientSpendRow,
 } from "./brain-shares.ts";
+export {
+  type CompactionsRepo,
+  type ConversationCompaction,
+  compactionsRepo,
+  MAX_COMPACTION_SUMMARY_CHARS,
+  type PutCompactionInput,
+} from "./compactions.ts";
 export type {
   ConversationHistoryListOptions,
   ConversationHistorySummary,
