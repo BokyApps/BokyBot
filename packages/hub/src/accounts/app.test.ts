@@ -72,6 +72,127 @@ describe("the app's sign-in page", () => {
     // The Hub's CSP allows no inline script: the page loads its own.
     expect(html).toContain('<script src="/app/login.js"');
     expect(html).not.toContain("<script>");
+    expect(html).toContain('id="pass-toggle"');
+    expect(html).toContain('type="button"');
+    expect(html).toContain('aria-label="Show password"');
+    expect(html).toContain('aria-pressed="false"');
+    expect(html).toContain('autocomplete="current-password"');
+  });
+
+  test("toggles password visibility, updates aria attributes, and resets on form reset or submit", async () => {
+    const { origin } = await hub();
+    const css = await (await fetch(`${origin}/app/login.css`)).text();
+    expect(css).toContain(".password-field");
+    expect(css).toContain(".password-toggle");
+    expect(css).toContain("prefers-color-scheme: light");
+
+    const script = await (await fetch(`${origin}/app/login.js`)).text();
+    const listeners = new Map<string, Array<(event?: unknown) => void>>();
+    const addListener = (key: string, fn: (event?: unknown) => void) => {
+      const list = listeners.get(key) ?? [];
+      list.push(fn);
+      listeners.set(key, list);
+    };
+    const attrs = new Map<string, string>([
+      ["aria-label", "Show password"],
+      ["aria-pressed", "false"],
+    ]);
+    const makeIcon = (initiallyHidden: boolean) => {
+      const icon = {
+        hidden: initiallyHidden,
+        setAttribute(name: string) {
+          if (name === "hidden") icon.hidden = true;
+        },
+        removeAttribute(name: string) {
+          if (name === "hidden") icon.hidden = false;
+        },
+      };
+      return icon;
+    };
+    const showIcon = makeIcon(false);
+    const hideIcon = makeIcon(true);
+    const loginInput = { value: "sarel" };
+    const passInput = { type: "password", value: "maple-river-cloud" };
+    const totpInput = { value: "" };
+    const passToggle = {
+      title: "Show password",
+      setAttribute: (name: string, value: string) => attrs.set(name, value),
+      querySelector: (selector: string) =>
+        selector === '[data-eye="show"]'
+          ? showIcon
+          : selector === '[data-eye="hide"]'
+            ? hideIcon
+            : null,
+      addEventListener: (event: string, fn: (event?: unknown) => void) =>
+        addListener(`toggle:${event}`, fn),
+    };
+    const form = {
+      addEventListener: (event: string, fn: (event?: unknown) => void) =>
+        addListener(`form:${event}`, fn),
+    };
+    const passkey = { disabled: false, addEventListener() {} };
+    const returnLink = { hidden: true, href: "" };
+    const status = { textContent: "" };
+    const calls: string[] = [];
+
+    await runInNewContext(script, {
+      document: {
+        querySelector: () => ({ content: "bokybot://auth" }),
+        getElementById: (id: string) => {
+          if (id === "status") return status;
+          if (id === "passkey") return passkey;
+          if (id === "password") return form;
+          if (id === "login") return loginInput;
+          if (id === "pass") return passInput;
+          if (id === "totp") return totpInput;
+          if (id === "pass-toggle") return passToggle;
+          if (id === "return-to-app") return returnLink;
+          return null;
+        },
+      },
+      location: {
+        pathname: "/app/login",
+        search: `?redirect=bokybot%3A%2F%2Fauth&state=${STATE}`,
+        replace: () => {},
+      },
+      URL,
+      URLSearchParams,
+      atob,
+      btoa,
+      fetch: async (path: string) => {
+        calls.push(path);
+        if (path === "/api/auth/state") {
+          return Response.json({ claimed: true, signedIn: false });
+        }
+        return Response.json({ error: "bad_credentials" }, { status: 401 });
+      },
+      navigator: {},
+    });
+
+    const toggleClick = listeners.get("toggle:click")?.[0];
+    expect(toggleClick).toBeDefined();
+    toggleClick?.();
+    expect(passInput.type).toBe("text");
+    expect(attrs.get("aria-pressed")).toBe("true");
+    expect(attrs.get("aria-label")).toBe("Hide password");
+    expect(showIcon.hidden).toBe(true);
+    expect(hideIcon.hidden).toBe(false);
+
+    // Form reset returns password to masked state.
+    listeners.get("form:reset")?.[0]?.();
+    expect(passInput.type).toBe("password");
+    expect(attrs.get("aria-pressed")).toBe("false");
+    expect(attrs.get("aria-label")).toBe("Show password");
+    expect(showIcon.hidden).toBe(false);
+    expect(hideIcon.hidden).toBe(true);
+
+    // Reveal again, then submit: hides password and posts login.
+    toggleClick?.();
+    expect(passInput.type).toBe("text");
+    listeners.get("form:submit")?.[0]?.({ preventDefault() {} });
+    expect(passInput.type).toBe("password");
+    expect(attrs.get("aria-pressed")).toBe("false");
+    expect(calls).toContain("/api/auth/login");
   });
 
   test("reauth prompts for a passkey even with a signed-in browser and leaves a return link", async () => {

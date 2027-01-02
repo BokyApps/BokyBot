@@ -113,31 +113,59 @@ describe("ForcePasswordChangeScreen", () => {
     const tempInput = q.getByLabelText(
       "Temporary passphrase",
     ) as HTMLInputElement;
+    const nextInput = q.getByLabelText("New password") as HTMLInputElement;
+    const confirmInput = q.getByLabelText(
+      "Confirm new password",
+    ) as HTMLInputElement;
     expect(tempInput.type).toBe("password");
-    const toggleBtn = q.getByRole("button", { name: "Show passwords" });
-    expect(toggleBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(nextInput.type).toBe("password");
+    expect(confirmInput.type).toBe("password");
+
+    const tempToggle = q.getByRole("button", {
+      name: "Show temporary passphrase",
+    }) as HTMLButtonElement;
+    const nextToggle = q.getByRole("button", {
+      name: "Show new password",
+    }) as HTMLButtonElement;
+    const confirmToggle = q.getByRole("button", {
+      name: "Show confirm new password",
+    }) as HTMLButtonElement;
+
+    expect(tempToggle.type).toBe("button");
+    expect(tempToggle.getAttribute("aria-pressed")).toBe("false");
     await rtl.act(async () => {
-      rtl.fireEvent.click(toggleBtn);
+      rtl.fireEvent.click(tempToggle);
     });
     expect(tempInput.type).toBe("text");
+    expect(nextInput.type).toBe("password");
     expect(
       q
-        .getByRole("button", { name: "Hide passwords" })
+        .getByRole("button", { name: "Hide temporary passphrase" })
         .getAttribute("aria-pressed"),
     ).toBe("true");
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(nextToggle);
+      rtl.fireEvent.click(confirmToggle);
+    });
+    expect(nextInput.type).toBe("text");
+    expect(confirmInput.type).toBe("text");
 
     rtl.fireEvent.change(tempInput, {
       target: { value: "maple-river-cloud" },
     });
-    rtl.fireEvent.change(q.getByLabelText("New password"), {
+    rtl.fireEvent.change(nextInput, {
       target: { value: "my brand new secure passphrase" },
     });
-    rtl.fireEvent.change(q.getByLabelText("Confirm new password"), {
+    rtl.fireEvent.change(confirmInput, {
       target: { value: "my brand new secure passphrase" },
     });
     await rtl.act(async () => {
       rtl.fireEvent.submit(tempInput.closest("form") as HTMLFormElement);
     });
+    expect(tempInput.type).toBe("password");
+    expect(nextInput.type).toBe("password");
+    expect(confirmInput.type).toBe("password");
 
     expect(sent[0]).toEqual({
       url: "/api/auth/password",

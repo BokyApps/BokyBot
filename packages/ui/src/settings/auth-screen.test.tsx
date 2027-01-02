@@ -301,4 +301,107 @@ describe("auth screens", () => {
     expect(triggered).toEqual(["desktop.openHubManager"]);
     view.unmount();
   });
+
+  test("sign-in password toggle reveals/hides without submitting and resets on submit", async () => {
+    const sent: Array<{ url: string; body: unknown }> = [];
+    const api = authApi({
+      fetch: async (url, init) => {
+        sent.push({ url, body: JSON.parse(String(init?.body)) });
+        return new Response("{}", { status: 200 });
+      },
+    });
+    let signedIn = 0;
+    const view = rtl.render(
+      <AuthScreen api={api} mode="signin" onSignedIn={() => signedIn++} />,
+    );
+    const q = rtl.within(view.container);
+    const loginInput = q.getByLabelText("Login name") as HTMLInputElement;
+    const passwordInput = q.getByLabelText("Password") as HTMLInputElement;
+    const toggleBtn = q.getByRole("button", {
+      name: "Show password",
+    }) as HTMLButtonElement;
+
+    expect(passwordInput.type).toBe("password");
+    expect(passwordInput.autocomplete).toBe("current-password");
+    expect(toggleBtn.type).toBe("button");
+    expect(toggleBtn.getAttribute("aria-pressed")).toBe("false");
+
+    rtl.fireEvent.change(loginInput, { target: { value: "sarel" } });
+    rtl.fireEvent.change(passwordInput, {
+      target: { value: "maple-river-cloud" },
+    });
+
+    await rtl.act(async () => {
+      rtl.fireEvent.click(toggleBtn);
+    });
+    expect(passwordInput.type).toBe("text");
+    expect(toggleBtn.getAttribute("aria-label")).toBe("Hide password");
+    expect(toggleBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(sent).toHaveLength(0);
+
+    await rtl.act(async () => {
+      rtl.fireEvent.submit(passwordInput.closest("form") as HTMLFormElement);
+    });
+    expect(passwordInput.type).toBe("password");
+    expect(toggleBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(sent).toEqual([
+      {
+        url: "/api/auth/login",
+        body: { loginName: "sarel", password: "maple-river-cloud" },
+      },
+    ]);
+    expect(signedIn).toBe(1);
+    view.unmount();
+  });
+
+  test("setup and invite screens include cohesive inline show/hide password toggles", async () => {
+    const setupView = rtl.render(
+      <AuthScreen api={offline} mode="setup" onSignedIn={() => {}} />,
+    );
+    const sq = rtl.within(setupView.container);
+    const setupPw = sq.getByLabelText("Password") as HTMLInputElement;
+    const setupConfirm = sq.getByLabelText(
+      "Confirm password",
+    ) as HTMLInputElement;
+    const pwToggle = sq.getByRole("button", {
+      name: "Show password",
+    }) as HTMLButtonElement;
+    const confirmToggle = sq.getByRole("button", {
+      name: "Show confirm password",
+    }) as HTMLButtonElement;
+
+    expect(pwToggle.type).toBe("button");
+    expect(confirmToggle.type).toBe("button");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(pwToggle);
+    });
+    expect(setupPw.type).toBe("text");
+    expect(setupConfirm.type).toBe("password");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(confirmToggle);
+    });
+    expect(setupConfirm.type).toBe("text");
+    setupView.unmount();
+
+    const inviteView = rtl.render(
+      <AuthScreen
+        api={offline}
+        mode="invite"
+        initialCode="tok_123"
+        onSignedIn={() => {}}
+      />,
+    );
+    const iq = rtl.within(inviteView.container);
+    const invitePw = iq.getByLabelText("Password") as HTMLInputElement;
+    const inviteToggle = iq.getByRole("button", {
+      name: "Show password",
+    }) as HTMLButtonElement;
+    expect(invitePw.type).toBe("password");
+    await rtl.act(async () => {
+      rtl.fireEvent.click(inviteToggle);
+    });
+    expect(invitePw.type).toBe("text");
+    expect(inviteToggle.getAttribute("aria-pressed")).toBe("true");
+    inviteView.unmount();
+  });
 });

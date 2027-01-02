@@ -7,13 +7,14 @@
  * Hub makes sure only one does. Passwords live only in this component's state while it is on
  * screen; the session they buy is an `HttpOnly` cookie the page never sees.
  */
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useId, useState } from "react";
 import {
   hasAndroidFeature,
   useAndroidBridge,
 } from "../android/android-bridge.ts";
 import { useDesktopBridge } from "../desktop/desktop-bridge.ts";
 import { BokyLogo } from "../shared/BokyLogo.tsx";
+import { PasswordInput } from "../shared/PasswordInput.tsx";
 import { type AuthApi, type AuthResult, authError } from "./auth-api";
 
 const input =
@@ -47,13 +48,25 @@ export function AuthScreen({
   const [loginName, setLoginName] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirm, setShowConfirm] = useState(false);
   const [totp, setTotp] = useState("");
   const [needTotp, setNeedTotp] = useState(false);
   const [error, setError] = useState<string>();
   const [androidNote, setAndroidNote] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const passwordId = useId();
+  const confirmId = useId();
+
+  useEffect(() => {
+    void mode;
+    setShowPassword(false);
+    setShowConfirm(false);
+  }, [mode]);
 
   const run = async (attempt: () => Promise<AuthResult>) => {
+    setShowPassword(false);
+    setShowConfirm(false);
     setBusy(true);
     setError(undefined);
     try {
@@ -166,33 +179,37 @@ export function AuthScreen({
               required
             />
           </label>
-          <label className="flex flex-col gap-1 text-sm">
-            Password
-            <input
-              className={input}
-              type="password"
+          <div className="flex flex-col gap-1 text-sm">
+            <label htmlFor={passwordId}>Password</label>
+            <PasswordInput
+              id={passwordId}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
+              visible={showPassword}
+              onVisibleChange={setShowPassword}
               autoComplete={
                 mode === "signin" ? "current-password" : "new-password"
               }
               minLength={mode === "signin" ? undefined : 12}
               required
             />
-          </label>
+          </div>
           {mode === "setup" ? (
-            <label className="flex flex-col gap-1 text-sm">
-              Confirm password
-              <input
-                className={input}
-                type="password"
+            <div className="flex flex-col gap-1 text-sm">
+              <label htmlFor={confirmId}>Confirm password</label>
+              <PasswordInput
+                id={confirmId}
                 value={confirm}
                 onChange={(e) => setConfirm(e.target.value)}
+                visible={showConfirm}
+                onVisibleChange={setShowConfirm}
+                showLabel="Show confirm password"
+                hideLabel="Hide confirm password"
                 autoComplete="new-password"
                 minLength={12}
                 required
               />
-            </label>
+            </div>
           ) : null}
           {mode !== "signin" ? (
             <p className="text-xs text-muted">At least 12 characters.</p>
