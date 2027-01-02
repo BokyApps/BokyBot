@@ -1861,3 +1861,9 @@ dialog::backdrop {
     height: 2.25rem;
   }
 }
+
+/* Suppress browser-native reveal icons (Edge/WebKit) where PasswordInput renders its own toggle. */
+.password-input-field::-ms-reveal,
+.password-input-field::-ms-clear {
+  display: none;
+}

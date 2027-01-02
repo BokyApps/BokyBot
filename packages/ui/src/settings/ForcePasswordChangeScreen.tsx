@@ -9,10 +9,9 @@
  */
 import { type FormEvent, useId, useState } from "react";
 import { BokyLogo } from "../shared/BokyLogo.tsx";
+import { PasswordInput } from "../shared/PasswordInput.tsx";
 import { type AuthApi, type AuthResult, authError } from "./auth-api";
 
-const input =
-  "min-h-11 w-full rounded-card border border-border bg-bg px-3 py-2 text-sm text-fg placeholder:text-muted";
 const primary =
   "min-h-11 w-full rounded-card bg-accent px-3 py-2 text-sm font-medium text-accent-fg disabled:opacity-60";
 const secondary =
@@ -37,9 +36,14 @@ export function ForcePasswordChangeScreen({
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
   const [confirm, setConfirm] = useState("");
-  const [showPasswords, setShowPasswords] = useState(false);
+  const [showCurrent, setShowCurrent] = useState(false);
+  const [showNext, setShowNext] = useState(false);
+  const [showConfirm, setShowConfirm] = useState(false);
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const currentId = useId();
+  const nextId = useId();
+  const confirmId = useId();
   const hintId = useId();
   const errorId = useId();
 
@@ -64,6 +68,9 @@ export function ForcePasswordChangeScreen({
       setError("The two new passwords don't match.");
       return;
     }
+    setShowCurrent(false);
+    setShowNext(false);
+    setShowConfirm(false);
     setBusy(true);
     try {
       const res = await api.changePassword(current, next);
@@ -89,7 +96,6 @@ export function ForcePasswordChangeScreen({
     onSignedOut(pending, call);
   };
 
-  const fieldType = showPasswords ? "text" : "password";
   const describedBy = error ? `${hintId} ${errorId}` : hintId;
 
   return (
@@ -126,13 +132,16 @@ export function ForcePasswordChangeScreen({
               className="sr-only"
             />
           ) : null}
-          <label className="flex flex-col gap-1 text-sm">
-            Temporary passphrase
-            <input
-              className={input}
-              type={fieldType}
+          <div className="flex flex-col gap-1 text-sm">
+            <label htmlFor={currentId}>Temporary passphrase</label>
+            <PasswordInput
+              id={currentId}
               value={current}
               onChange={(e) => setCurrent(e.target.value)}
+              visible={showCurrent}
+              onVisibleChange={setShowCurrent}
+              showLabel="Show temporary passphrase"
+              hideLabel="Hide temporary passphrase"
               autoComplete="current-password"
               autoCapitalize="none"
               spellCheck={false}
@@ -140,47 +149,44 @@ export function ForcePasswordChangeScreen({
               aria-describedby={error ? errorId : undefined}
               required
             />
-          </label>
-          <label className="flex flex-col gap-1 text-sm">
-            New password
-            <input
-              className={input}
-              type={fieldType}
+          </div>
+          <div className="flex flex-col gap-1 text-sm">
+            <label htmlFor={nextId}>New password</label>
+            <PasswordInput
+              id={nextId}
               value={next}
               onChange={(e) => setNext(e.target.value)}
+              visible={showNext}
+              onVisibleChange={setShowNext}
+              showLabel="Show new password"
+              hideLabel="Hide new password"
               autoComplete="new-password"
               minLength={12}
               aria-invalid={error ? true : undefined}
               aria-describedby={describedBy}
               required
             />
-          </label>
-          <label className="flex flex-col gap-1 text-sm">
-            Confirm new password
-            <input
-              className={input}
-              type={fieldType}
+          </div>
+          <div className="flex flex-col gap-1 text-sm">
+            <label htmlFor={confirmId}>Confirm new password</label>
+            <PasswordInput
+              id={confirmId}
               value={confirm}
               onChange={(e) => setConfirm(e.target.value)}
+              visible={showConfirm}
+              onVisibleChange={setShowConfirm}
+              showLabel="Show confirm new password"
+              hideLabel="Hide confirm new password"
               autoComplete="new-password"
               minLength={12}
               aria-invalid={error ? true : undefined}
               aria-describedby={describedBy}
               required
             />
-          </label>
-          <div className="flex items-center justify-between gap-2 text-xs text-muted">
-            <span id={hintId}>At least 12 characters.</span>
-            <button
-              type="button"
-              className="min-h-9 shrink-0 rounded-card px-2 py-1 text-xs font-medium text-accent hover:bg-surface-2"
-              aria-pressed={showPasswords}
-              aria-label={showPasswords ? "Hide passwords" : "Show passwords"}
-              onClick={() => setShowPasswords((v) => !v)}
-            >
-              {showPasswords ? "Hide" : "Show"}
-            </button>
           </div>
+          <p id={hintId} className="text-xs text-muted">
+            At least 12 characters.
+          </p>
           {error ? (
             <p id={errorId} role="alert" className="text-sm text-danger">
               {error}

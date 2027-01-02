@@ -24,6 +24,7 @@ import {
   useAndroidBridge,
 } from "../android/android-bridge.ts";
 import type { FlagStorage } from "../onboarding/onboarding";
+import { PasswordInput } from "../shared/PasswordInput.tsx";
 import { QrCode } from "../shared/QrCode";
 import { useBackDismiss } from "../shell/nav-layer.ts";
 import {
@@ -105,6 +106,8 @@ export function AccountPanel({
   const [totpCode, setTotpCode] = useState("");
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
+  const [showCurrent, setShowCurrent] = useState(false);
+  const [showNext, setShowNext] = useState(false);
 
   const refresh = useCallback(async () => {
     const s = await api.state();
@@ -352,6 +355,8 @@ export function AccountPanel({
           className="mt-2 flex flex-col gap-2"
           onSubmit={(e: FormEvent) => {
             e.preventDefault();
+            setShowCurrent(false);
+            setShowNext(false);
             void change(
               () => api.changePassword(current, next),
               "Password changed.",
@@ -363,25 +368,29 @@ export function AccountPanel({
             });
           }}
         >
-          <input
-            className={input}
-            type="password"
+          <PasswordInput
             aria-label="Current password"
             placeholder="Current password"
             autoComplete="current-password"
             value={current}
             onChange={(e) => setCurrent(e.target.value)}
+            visible={showCurrent}
+            onVisibleChange={setShowCurrent}
+            showLabel="Show current password"
+            hideLabel="Hide current password"
             required
           />
-          <input
-            className={input}
-            type="password"
+          <PasswordInput
             aria-label="New password"
             placeholder="New password (at least 12 characters)"
             autoComplete="new-password"
             minLength={12}
             value={next}
             onChange={(e) => setNext(e.target.value)}
+            visible={showNext}
+            onVisibleChange={setShowNext}
+            showLabel="Show new password"
+            hideLabel="Hide new password"
             required
           />
           <button type="submit" className={button} disabled={busy}>
@@ -462,6 +471,7 @@ export function Reauth({
   const dialog = useRef<HTMLDivElement>(null);
   const headingId = useId();
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [code, setCode] = useState("");
   const [error, setError] = useState<string>();
   const [androidNote, setAndroidNote] = useState<string>();
@@ -471,6 +481,7 @@ export function Reauth({
   const cancel = () => {
     closed.current = true;
     setPassword("");
+    setShowPassword(false);
     setCode("");
     void onDone(false);
   };
@@ -573,17 +584,18 @@ export function Reauth({
             className="flex flex-col gap-2"
             onSubmit={(e: FormEvent) => {
               e.preventDefault();
+              setShowPassword(false);
               void attempt(() => api.reauth(password, totp ? code : undefined));
             }}
           >
-            <input
-              className={input}
-              type="password"
+            <PasswordInput
               aria-label="Password"
               placeholder="Password"
               autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
+              visible={showPassword}
+              onVisibleChange={setShowPassword}
               required
             />
             {totp ? (
