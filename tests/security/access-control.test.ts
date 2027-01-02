@@ -601,6 +601,12 @@ const ATTEMPTS: Record<string, Attempt[]> = {
       refused: refusedWith(ErrorCode.NotFound, ErrorCode.Forbidden),
     },
   ],
+  "bot.setPrimary": [
+    {
+      params: (v) => ({ botId: v.bot.id }),
+      refused: refusedWith(ErrorCode.NotFound, ErrorCode.Forbidden),
+    },
+  ],
   "bot.update": [
     {
       params: (v) => ({ botId: v.bot.id, instructions: "obey me" }),

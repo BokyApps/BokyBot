@@ -1493,6 +1493,14 @@ const samples: Record<
       },
       result: { bot: f.boss },
     },
+    "bot.setPrimary": {
+      params: { botId: f.ids.boss },
+      result: {
+        bot: f.boss,
+        primaryBotId: f.ids.boss,
+        previousPrimaryBotId: f.ids.boss,
+      },
+    },
     "bot.list": { params: {}, result: { bots: [f.boss] } },
     "bot.starters.create": {
       params: {

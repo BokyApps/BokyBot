@@ -132,7 +132,7 @@ export function DeviceShareModal({
   const [problem, setProblem] = useState<string>();
   const [message, setMessage] = useState<string>();
   const [reauth, setReauth] = useState<() => Promise<void>>();
-  const [reloadTick, setReloadTick] = useState(0);
+  const loadSeq = useRef(0);
   const alive = useRef(true);
   const running = useRef(false);
 
@@ -145,18 +145,18 @@ export function DeviceShareModal({
     };
   }, []);
 
-  useEffect(() => {
-    let active = true;
+  const loadShares = useCallback(() => {
+    const seq = ++loadSeq.current;
     setProblem(undefined);
     setLoadFailed(false);
     void client.deviceShareList(device.id).then(
       (result) => {
-        if (!active) return;
+        if (!alive.current || loadSeq.current !== seq) return;
         setShares(result.shares);
         setRecipients(result.recipients);
       },
       (e) => {
-        if (!active) return;
+        if (!alive.current || loadSeq.current !== seq) return;
         setLoadFailed(true);
         setProblem(
           codeOf(e) === ErrorCode.Forbidden &&
@@ -166,15 +166,19 @@ export function DeviceShareModal({
         );
       },
     );
+  }, [client, device.id]);
+
+  useEffect(() => {
+    loadShares();
     return () => {
-      active = false;
+      loadSeq.current += 1;
     };
-  }, [client, device.id, reloadTick]);
+  }, [loadShares]);
 
   const reload = useCallback(() => {
     setShares(undefined);
-    setReloadTick((n) => n + 1);
-  }, []);
+    loadShares();
+  }, [loadShares]);
 
   const runAction = useCallback(
     async (action: () => Promise<void>, afterReauth = false) => {
