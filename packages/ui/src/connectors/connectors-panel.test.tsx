@@ -2106,7 +2106,7 @@ test("Google Colab preset renders Colab mark, validates Quota Project ID, and su
       "Paste your Client ID, Client Secret, and optional Quota Project ID.",
     ],
     retentionNote:
-      "Colab runtimes and code execution always ask for approval first.",
+      "Starting a new Colab runtime always asks for approval once; follow-up Colab actions follow your normal approval mode.",
   };
   const c = {
     ...client(),

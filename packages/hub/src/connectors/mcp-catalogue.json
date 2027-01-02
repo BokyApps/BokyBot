@@ -365,13 +365,14 @@
         "Enable the Google Colab API (colaboratory.googleapis.com) in that project. Colab does not require Cloud IAM roles like roles/mcp.toolUser.",
         "If you already saved your Google OAuth credentials in the setup card above, just press Connect. (Prefer zero Google Cloud setup? Run Google's separate local googlecolab/colab-mcp browser bridge against an open Colab tab on a desktop device.)"
       ],
-      "retentionNote": "Colab runtimes, runtime inspection, and code execution always ask for approval first, and runtime proxy tokens are redacted before reaching bots. Disconnecting purges cached Colab outputs and vault secrets automatically.",
+      "retentionNote": "Starting a new Colab runtime always asks for approval once; follow-up Colab actions follow your normal approval mode (autopilot in Auto/YOLO), and runtime proxy tokens are redacted before reaching bots. Disconnecting purges cached Colab outputs and vault secrets automatically.",
       "disconnectWarning": "Disconnecting removes BokyBot's saved tokens and cached Colab outputs, but active Colab runtimes stay running and keep using Compute Units until you stop them in Colab. To revoke Google access for all apps sharing this OAuth client, visit myaccount.google.com/permissions.",
       "verifyTool": "get_subscription",
       "toolTimeoutsMs": {
         "create_runtime": 300000,
         "execute_code": 660000
       },
+      "alwaysAskWrites": ["create_runtime"],
       "lockedWrites": [
         "get_runtime",
         "list_runtimes",

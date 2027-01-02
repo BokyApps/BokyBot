@@ -3046,7 +3046,12 @@ function McpServers({
                     <span>{visible(tool.title)}</span>
                     <span className="text-muted">
                       {tool.locked === true
-                        ? "Always asks: the server says it changes things"
+                        ? server.catalogueId === "google_colab" &&
+                          tool.name === "mcp_gcolab_create_runtime"
+                          ? "Always asks once before starting a Colab runtime"
+                          : server.catalogueId === "google_colab"
+                            ? "Locked as write (follows your approval mode)"
+                            : "Always asks: the server says it changes things"
                         : tool.risk === "read"
                           ? "Reads without asking (you marked it read)"
                           : "Asks first, like every write"}

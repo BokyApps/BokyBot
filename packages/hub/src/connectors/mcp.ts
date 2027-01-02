@@ -139,6 +139,10 @@ const CatalogueEntryFile = z.object({
       z.number().int().min(1_000).max(MAX_CALL_TIMEOUT_MS),
     )
     .optional(),
+  alwaysAskWrites: z
+    .array(z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/))
+    .max(128)
+    .optional(),
   lockedWrites: z
     .array(z.string().regex(/^[A-Za-z0-9_.:-]{1,128}$/))
     .max(128)
@@ -159,6 +163,7 @@ const CATALOGUE = (() => {
 export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = CATALOGUE.map(
   ({
     reads: _r,
+    alwaysAskWrites: _aaw,
     lockedWrites: _lw,
     verifyTool: _vt,
     toolTimeoutsMs: _tt,
@@ -167,6 +172,9 @@ export const MCP_CATALOGUE: readonly McpCatalogueEntry[] = CATALOGUE.map(
 );
 const CATALOGUE_READS = new Map<string, ReadonlySet<string>>(
   CATALOGUE.map((e) => [e.id, new Set(e.reads)]),
+);
+const CATALOGUE_ALWAYS_ASK_WRITES = new Map<string, ReadonlySet<string>>(
+  CATALOGUE.map((e) => [e.id, new Set(e.alwaysAskWrites ?? [])]),
 );
 const CATALOGUE_LOCKED_WRITES = new Map<string, ReadonlySet<string>>(
   CATALOGUE.map((e) => [e.id, new Set(e.lockedWrites ?? [])]),
@@ -611,14 +619,26 @@ const effectiveCatalogueId = (
 const serverSaysWrites = (tool: McpRemoteTool) =>
   tool.annotations?.readOnlyHint === false ||
   tool.annotations?.destructiveHint === true;
-const isLockedWrite = (
+const isAlwaysAskWrite = (
   catalogueId: McpCatalogueId,
   host: string,
   tool: McpRemoteTool,
 ) =>
-  CATALOGUE_LOCKED_WRITES.get(effectiveCatalogueId(catalogueId, host))?.has(
+  CATALOGUE_ALWAYS_ASK_WRITES.get(effectiveCatalogueId(catalogueId, host))?.has(
     tool.name,
-  ) === true || serverSaysWrites(tool);
+  ) === true;
+const isLockedWrite = (
+  catalogueId: McpCatalogueId,
+  host: string,
+  tool: McpRemoteTool,
+) => {
+  const effective = effectiveCatalogueId(catalogueId, host);
+  return (
+    CATALOGUE_LOCKED_WRITES.get(effective)?.has(tool.name) === true ||
+    CATALOGUE_ALWAYS_ASK_WRITES.get(effective)?.has(tool.name) === true ||
+    serverSaysWrites(tool)
+  );
+};
 const riskOf = (
   catalogueId: McpCatalogueId,
   host: string,
@@ -2760,9 +2780,7 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
           )
         : [];
       const { row, tool, risk, name } = entry;
-      const colabLocked =
-        isColabServer(row.catalogue_id, row.host) &&
-        isLockedWrite(row.catalogue_id, row.host, tool);
+      const alwaysAskWrite = isAlwaysAskWrite(row.catalogue_id, row.host, tool);
       out.push({
         def: {
           spec: {
@@ -2783,7 +2801,7 @@ export function createRemoteMcp(options: RemoteMcpOptions): RemoteMcp {
           (!runBot || runBot.userId === runUserId) &&
           !(runBot?.visibility === "shared" && risk === "write"),
         summarize: () => `Use ${row.name}'s ${titleOf(tool)}`,
-        ...(colabLocked
+        ...(alwaysAskWrite
           ? {
               approvalFor: () => ({
                 alwaysAsk: true as const,

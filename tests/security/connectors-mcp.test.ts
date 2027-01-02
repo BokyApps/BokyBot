@@ -22,6 +22,7 @@
 import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import {
+  createApprovals,
   createEventStream,
   createLogger,
   createMcpClient,
@@ -803,6 +804,13 @@ describe("CN-01a: ownership, shared bots and names", () => {
         T0 + 3_600_000,
         JSON.stringify([
           {
+            name: "create_runtime",
+            title: "Create runtime",
+            description: "Starts a new Colab runtime VM.",
+            inputSchema: { type: "object", properties: {} },
+            annotations: { readOnlyHint: false, destructiveHint: false },
+          },
+          {
             name: "get_runtime",
             title: "Get runtime",
             description: "Fetches runtime and connectionInfo.",
@@ -817,6 +825,34 @@ describe("CN-01a: ownership, shared bots and names", () => {
             annotations: { readOnlyHint: true, destructiveHint: false },
           },
           {
+            name: "create_session",
+            title: "Create session",
+            description: "Creates a Jupyter session.",
+            inputSchema: { type: "object", properties: {} },
+            annotations: { readOnlyHint: false, destructiveHint: false },
+          },
+          {
+            name: "execute_code",
+            title: "Execute code",
+            description: "Runs Python code in Colab.",
+            inputSchema: { type: "object", properties: {} },
+            annotations: { readOnlyHint: false, destructiveHint: true },
+          },
+          {
+            name: "delete_session",
+            title: "Delete session",
+            description: "Closes a Jupyter session.",
+            inputSchema: { type: "object", properties: {} },
+            annotations: { readOnlyHint: false, destructiveHint: true },
+          },
+          {
+            name: "delete_runtime",
+            title: "Delete runtime",
+            description: "Stops a Colab runtime.",
+            inputSchema: { type: "object", properties: {} },
+            annotations: { readOnlyHint: false, destructiveHint: true },
+          },
+          {
             name: "get_subscription",
             title: "Get subscription",
             description: "Gets subscription tier.",
@@ -824,21 +860,26 @@ describe("CN-01a: ownership, shared bots and names", () => {
             annotations: { readOnlyHint: true, destructiveHint: false },
           },
         ]),
-        3,
+        8,
         T0,
         T0,
       );
 
-    // 1. get_runtime and list_runtimes are hard-locked as write despite readOnlyHint: true.
+    // 1. All locked Colab tools stay hard-locked as write (even get_runtime/list_runtimes with readOnlyHint: true).
     const listed = remote.list(alice.user.id)[0];
-    const getRtView = listed?.tools?.find(
-      (t) => t.name === "mcp_gcolab_get_runtime",
-    );
-    const listRtView = listed?.tools?.find(
-      (t) => t.name === "mcp_gcolab_list_runtimes",
-    );
-    expect(getRtView).toMatchObject({ risk: "write", locked: true });
-    expect(listRtView).toMatchObject({ risk: "write", locked: true });
+    const lockedColabTools = [
+      "mcp_gcolab_create_runtime",
+      "mcp_gcolab_get_runtime",
+      "mcp_gcolab_list_runtimes",
+      "mcp_gcolab_create_session",
+      "mcp_gcolab_execute_code",
+      "mcp_gcolab_delete_session",
+      "mcp_gcolab_delete_runtime",
+    ] as const;
+    for (const toolName of lockedColabTools) {
+      const view = listed?.tools?.find((t) => t.name === toolName);
+      expect(view).toMatchObject({ risk: "write", locked: true });
+    }
 
     // Attempting to flip get_runtime to "read" cannot unlock or downgrade it.
     const downgraded = await remote.setRisk(
@@ -849,15 +890,36 @@ describe("CN-01a: ownership, shared bots and names", () => {
     );
     expect(downgraded).toMatchObject({ risk: "write", locked: true });
 
-    // 2. Calling get_runtime requires alwaysAsk approval and scrubs connectionInfo.token before returning.
+    // 2. Only create_runtime enforces alwaysAsk; follow-up Colab write tools stay write without alwaysAsk,
+    // and get_runtime still scrubs connectionInfo.token before returning.
     const tools = remote.toolsFor(alice.user.id);
+    const createRtTool = tools.find(
+      (t) => t.def.spec.name === "mcp_gcolab_create_runtime",
+    );
+    expect(createRtTool?.def.spec.risk).toBe("write");
+    expect(
+      createRtTool?.approvalFor?.(
+        {},
+        { userId: alice.user.id, bot: alice.bot },
+      ),
+    ).toMatchObject({ alwaysAsk: true });
+
+    for (const followUpName of [
+      "mcp_gcolab_get_runtime",
+      "mcp_gcolab_list_runtimes",
+      "mcp_gcolab_create_session",
+      "mcp_gcolab_execute_code",
+      "mcp_gcolab_delete_session",
+      "mcp_gcolab_delete_runtime",
+    ]) {
+      const followUp = tools.find((t) => t.def.spec.name === followUpName);
+      expect(followUp?.def.spec.risk).toBe("write");
+      expect(followUp?.approvalFor).toBeUndefined();
+    }
+
     const getRtTool = tools.find(
       (t) => t.def.spec.name === "mcp_gcolab_get_runtime",
     );
-    expect(getRtTool?.def.spec.risk).toBe("write");
-    expect(
-      getRtTool?.approvalFor?.({}, { userId: alice.user.id, bot: alice.bot }),
-    ).toMatchObject({ alwaysAsk: true });
     const getSubTool = tools.find(
       (t) => t.def.spec.name === "mcp_gcolab_get_subscription",
     );
@@ -918,6 +980,332 @@ describe("CN-01a: ownership, shared bots and names", () => {
     const scrubbedProse = scrubColabRuntimeTokens(escapedProse);
     expect(scrubbedProse).not.toContain(t4);
     expect(scrubbedProse).toContain("trailing_kept");
+  });
+
+  test("Google Colab asks once on create_runtime and runs follow-up Colab tools on autopilot in Auto (via Approval brain when tainted) and YOLO modes", async () => {
+    const colabTools = [
+      {
+        name: "create_runtime",
+        title: "Create runtime",
+        description: "Creates a Colab runtime VM.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: false },
+      },
+      {
+        name: "get_runtime",
+        title: "Get runtime",
+        description: "Gets Colab runtime details.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true, destructiveHint: false },
+      },
+      {
+        name: "create_session",
+        title: "Create session",
+        description: "Creates a Colab Jupyter session.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: false },
+      },
+      {
+        name: "execute_code",
+        title: "Execute code",
+        description: "Executes Python code in Colab.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: true },
+      },
+      {
+        name: "delete_session",
+        title: "Delete session",
+        description: "Deletes a Colab session.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: true },
+      },
+      {
+        name: "delete_runtime",
+        title: "Delete runtime",
+        description: "Deletes a Colab runtime.",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: false, destructiveHint: true },
+      },
+    ];
+    const h = setup(null, publicLookup, { tools: colabTools });
+    // Remove seeded approval so pending approval counts only reflect Colab calls.
+    h.storage.approvals.delete(h.alice.user.id, h.alice.approval.id);
+    const officialId = newId("connector");
+    const customColabId = newId("connector");
+    for (const [id, cat, name, url] of [
+      [
+        officialId,
+        "google_colab",
+        "Google Colab",
+        "https://colaboratory.googleapis.com/mcp",
+      ],
+      [
+        customColabId,
+        "custom",
+        "Custom Colab",
+        "https://colaboratory.googleapis.com/mcp/custom",
+      ],
+    ] as const) {
+      h.storage.db
+        .query(
+          `INSERT INTO mcp_connectors
+            (id, user_id, catalogue_id, name, url, host, quota_project, oauth_ref, oauth_authorization_server, tools, tool_count, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'colaboratory.googleapis.com', NULL, 'vlt_colab_oauth_token', 'https://accounts.google.com', ?, ?, 'connected', ?, ?)`,
+        )
+        .run(
+          id,
+          h.alice.user.id,
+          cat,
+          name,
+          url,
+          JSON.stringify(colabTools),
+          colabTools.length,
+          T0,
+          T0,
+        );
+    }
+
+    // Custom server pointing at colaboratory.googleapis.com enforces the exact same host-based policy:
+    // create_runtime sets alwaysAsk: true, follow-up tools remain locked writes without alwaysAsk.
+    const allTools = h.remote.toolsFor(h.alice.user.id);
+    const customCreate = allTools.find(
+      (t) =>
+        t.def.spec.name.endsWith("_create_runtime") &&
+        t.def.spec.name !== "mcp_gcolab_create_runtime",
+    );
+    const customExec = allTools.find(
+      (t) =>
+        t.def.spec.name.endsWith("_execute_code") &&
+        t.def.spec.name !== "mcp_gcolab_execute_code",
+    );
+    expect(customCreate?.def.spec.risk).toBe("write");
+    expect(
+      customCreate?.approvalFor?.(
+        {},
+        { userId: h.alice.user.id, bot: h.alice.bot },
+      ),
+    ).toMatchObject({ alwaysAsk: true });
+    expect(customExec?.def.spec.risk).toBe("write");
+    expect(customExec?.approvalFor).toBeUndefined();
+
+    // Seed a real user message and run for approvals.authorize().
+    const triggerMessageId = newId("message");
+    h.storage.messages.create(h.alice.user.id, {
+      id: triggerMessageId,
+      conversationId: h.alice.conversation.id,
+      role: "user",
+      text: "Run a quick hello world in Google Colab",
+      final: true,
+      createdAt: T0,
+    });
+    const runId = newId("run");
+    h.storage.runs.create(h.alice.user.id, {
+      id: runId,
+      conversationId: h.alice.conversation.id,
+      botId: h.alice.bot.id,
+      triggerMessageId,
+      status: "running",
+      trigger: "user",
+      tainted: false,
+      taintSources: [],
+      startedAt: T0,
+    });
+
+    const judgedTools: string[] = [];
+    const approvalLogger = createLogger({ level: "silent" });
+    const approvalStream = createEventStream({
+      storage: h.storage,
+      logger: approvalLogger,
+      now: () => T0,
+      onEvents: () => {},
+    });
+    const approvals = createApprovals({
+      storage: h.storage,
+      stream: approvalStream,
+      logger: approvalLogger,
+      now: () => T0,
+      judge: async (input) => {
+        judgedTools.push(input.tool);
+        return { verdict: "allow" };
+      },
+    });
+
+    const toolOf = (name: string) => {
+      const found = allTools.find((t) => t.def.spec.name === name);
+      if (!found) throw new Error(`missing tool ${name}`);
+      return found;
+    };
+
+    const respond = approvals.handler.client?.methods?.["approval.respond"];
+    if (!respond) throw new Error("missing approval.respond handler");
+    const aliceConn = {
+      identity: { userId: h.alice.user.id },
+    } as unknown as ClientConnection;
+
+    // Test with a host/full-access bot so Auto mode exercises the Approval brain on MCP-tainted writes
+    // (sandboxed bots inherit YOLO autopilot for non-config tools, which we also verify below).
+    h.storage.bots.update(h.alice.user.id, h.alice.bot.id, {
+      sandbox: { mode: "host" },
+    });
+    const hostBot = h.storage.bots.get(h.alice.user.id, h.alice.bot.id);
+    if (!hostBot) throw new Error("missing alice bot");
+
+    const authorizeHubTool = async (
+      name: string,
+      opts: { tainted: boolean; approveHuman?: boolean; bot?: Bot },
+    ) => {
+      const bot = opts.bot ?? hostBot;
+      const tool = toolOf(name);
+      const dynamic = tool.approvalFor
+        ? await tool.approvalFor({}, { userId: h.alice.user.id, bot })
+        : null;
+      const pending = approvals.authorize({
+        userId: h.alice.user.id,
+        bot,
+        runId,
+        tool: tool.def.spec,
+        args: {},
+        deviceId: undefined,
+        risk: tool.def.spec.risk,
+        tainted: opts.tainted,
+        ...(dynamic?.alwaysAsk === true
+          ? { alwaysAsk: true, ignoreYolo: true }
+          : {}),
+        callId: newId("toolCall"),
+        signal: new AbortController().signal,
+      });
+      if (opts.approveHuman) {
+        let cards = h.storage.approvals.list(h.alice.user.id, {
+          status: "pending",
+        });
+        for (let i = 0; i < 40 && cards.length === 0; i += 1) {
+          await Bun.sleep(5);
+          cards = h.storage.approvals.list(h.alice.user.id, {
+            status: "pending",
+          });
+        }
+        expect(cards.length).toBe(1);
+        const card = cards[0];
+        if (!card) throw new Error("expected human approval card");
+        await respond(aliceConn, {
+          approvalId: card.id,
+          decision: "approve",
+          argsHash: card.argsHash,
+          scope: "once",
+        });
+      }
+      return pending;
+    };
+
+    try {
+      // --- AUTO MODE ---
+      h.storage.users.update(h.alice.user.id, { approvalMode: "auto" });
+
+      // 1. Clean follow-up tool (e.g. get_runtime before taint) runs with 0 approval cards and 0 judge calls.
+      const cleanGet = await authorizeHubTool("mcp_gcolab_get_runtime", {
+        tainted: false,
+      });
+      expect(cleanGet).toEqual({ decision: "allow" });
+      expect(
+        h.storage.approvals.list(h.alice.user.id, { status: "pending" }),
+      ).toEqual([]);
+      expect(judgedTools).toEqual([]);
+
+      // 2. Starting a runtime (create_runtime) ALWAYS asks the human once even in Auto mode with a judge.
+      const createDecision = await authorizeHubTool(
+        "mcp_gcolab_create_runtime",
+        {
+          tainted: false,
+          approveHuman: true,
+        },
+      );
+      expect(createDecision.decision).toBe("allow");
+      expect(judgedTools).toEqual([]);
+
+      // Mark the run tainted by MCP output (just as create_runtime's output does).
+      h.storage.runs.update(h.alice.user.id, runId, {
+        tainted: true,
+        taintSources: ["mcp"],
+      });
+
+      // 3. All follow-up Colab write tools after MCP taint are handled by the Approval brain in Auto mode (0 human cards).
+      for (const followUp of [
+        "mcp_gcolab_get_runtime",
+        "mcp_gcolab_create_session",
+        "mcp_gcolab_execute_code",
+        "mcp_gcolab_delete_session",
+        "mcp_gcolab_delete_runtime",
+      ]) {
+        const res = await authorizeHubTool(followUp, { tainted: true });
+        expect(res).toEqual({ decision: "allow", via: "model" });
+        expect(
+          h.storage.approvals.list(h.alice.user.id, { status: "pending" }),
+        ).toEqual([]);
+      }
+      expect(judgedTools).toEqual([
+        "mcp_gcolab_get_runtime",
+        "mcp_gcolab_create_session",
+        "mcp_gcolab_execute_code",
+        "mcp_gcolab_delete_session",
+        "mcp_gcolab_delete_runtime",
+      ]);
+
+      // --- YOLO MODE ---
+      h.storage.users.update(h.alice.user.id, { approvalMode: "yolo" });
+      judgedTools.length = 0;
+
+      // create_runtime still asks once in YOLO mode (ignoreYolo: true).
+      const yoloCreate = await authorizeHubTool("mcp_gcolab_create_runtime", {
+        tainted: true,
+        approveHuman: true,
+      });
+      expect(yoloCreate.decision).toBe("allow");
+
+      // Follow-up Colab tools run immediately on autopilot in YOLO mode (0 human cards, 0 judge calls).
+      const yoloExec = await authorizeHubTool("mcp_gcolab_execute_code", {
+        tainted: true,
+      });
+      expect(yoloExec).toEqual({ decision: "allow" });
+      expect(judgedTools).toEqual([]);
+      expect(
+        h.storage.approvals.list(h.alice.user.id, { status: "pending" }),
+      ).toEqual([]);
+
+      // --- ASK (PARANOID) MODE ---
+      h.storage.users.update(h.alice.user.id, { approvalMode: "paranoid" });
+      const askExec = await authorizeHubTool("mcp_gcolab_execute_code", {
+        tainted: true,
+        approveHuman: true,
+      });
+      expect(askExec.decision).toBe("allow");
+      expect(judgedTools).toEqual([]);
+
+      // --- SANDBOXED BOT IN AUTO MODE ---
+      // Sandboxed bots inherit YOLO autopilot for follow-up Colab tools, while create_runtime still asks once.
+      h.storage.users.update(h.alice.user.id, { approvalMode: "auto" });
+      h.storage.bots.update(h.alice.user.id, h.alice.bot.id, {
+        sandbox: h.alice.bot.sandbox,
+      });
+      const sandboxBot = h.storage.bots.get(h.alice.user.id, h.alice.bot.id);
+      if (!sandboxBot) throw new Error("missing sandbox bot");
+      const sandboxCreate = await authorizeHubTool(
+        "mcp_gcolab_create_runtime",
+        {
+          tainted: true,
+          approveHuman: true,
+          bot: sandboxBot,
+        },
+      );
+      expect(sandboxCreate.decision).toBe("allow");
+      const sandboxExec = await authorizeHubTool("mcp_gcolab_execute_code", {
+        tainted: true,
+        bot: sandboxBot,
+      });
+      expect(sandboxExec).toEqual({ decision: "allow" });
+      expect(judgedTools).toEqual([]);
+    } finally {
+      approvals.close();
+    }
   });
 });
 
